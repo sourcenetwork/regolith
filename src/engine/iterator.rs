@@ -1353,14 +1353,14 @@ impl RegolithIterator {
         // `seek_for_prev` bisect onto an empty file and report "no key <=
         // target" while a live key sits in the data file that sorts after
         // it.
-        for level in 1..version.levels.len() {
-            if version.levels[level].is_empty() {
+        for files in version.levels.iter().skip(1) {
+            if files.is_empty() {
                 continue;
             }
-            for file in &version.levels[level] {
+            for file in files {
                 range_tombstones.extend(file.reader.range_tombstones().iter().cloned());
             }
-            let mut sorted: Vec<Arc<LiveSst>> = version.levels[level]
+            let mut sorted: Vec<Arc<LiveSst>> = files
                 .iter()
                 .filter(|f| f.meta.num_entries > 0)
                 .map(Arc::clone)
