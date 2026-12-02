@@ -76,8 +76,9 @@ pub(super) fn fresh_write_error(engine: &RegolithEngine) -> String {
 fn assert_told_the_latch(engine: &RegolithEngine) {
     let told = engine
         .admit_write(false)
-        .expect_err("a latched engine admits no write")
-        .to_string();
+        .expect_err("a latched engine admits no write");
+    assert!(matches!(told, Error::WalLatched { .. }), "{told:?}");
+    let told = told.to_string();
     assert!(told.contains("unknown state"), "{told}");
     assert_eq!(told, fresh_write_error(engine));
 }

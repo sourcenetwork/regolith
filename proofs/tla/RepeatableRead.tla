@@ -428,7 +428,7 @@
 \*   The write-free check, one step here.                 CommitWriteFree(t)
 \*       RegolithEngine::commit_write_free                src/engine/commit/write_free.rs:107-168
 \*     It asks only that the database is open, so a latched database commits it.
-\*       ensure_open (no latch branch but the planted bug) write_free.rs:112, src/engine/mod.rs:1173
+\*       ensure_open (no latch branch but the planted bug) write_free.rs:112, src/engine/mod.rs:1175
 \*     A commit with nothing to check (no read its level checks, no validated
 \*     scan) returns there, before it takes any point: it touches no other
 \*     commit's slot. In the model its KeptReads and ScanDecider are empty,
@@ -443,7 +443,7 @@
 \*     pipeline does, so the decided frontier counts it.
 \*       write_free_points, apply_decided                 write_free.rs:174-197, 203-216
 \*       (the pipeline's own apply: settle, src/engine/commit/pipeline.rs:724;
-\*        the decided frontier: last_decided_seq, src/engine/mod.rs:1269)
+\*        the decided frontier: last_decided_seq, src/engine/mod.rs:1276)
 \*     A read, or a validated scan, made at or after the decided frontier has
 \*     nothing over it and is not looked up.               write_free.rs:121-126
 \*     Each read the level checks (ReadCands, ReadDecider): refused when its
@@ -480,9 +480,9 @@
 \*   A commit that writes, decided and then published.     CommitWriting(t), Publish(t)
 \*       the pipeline: decide and apply, then publish       src/engine/commit/pipeline.rs:724, 911
 \*   A failure that latches the database.                 Latch(l), latched
-\*       RegolithEngine::latch, is_latched                  src/engine/mod.rs:1223, 1229
+\*       RegolithEngine::latch, is_latched                  src/engine/mod.rs:1229, 1235
 \*   A commit that writes, on a latched database.          CommitWriting(t), the `latched` branch
-\*       request_commit's ensure_writable                    src/engine/commit/mod.rs:429 (engine/mod.rs:1185)
+\*       request_commit's ensure_writable                    src/engine/commit/mod.rs:428 (engine/mod.rs:1191)
 \*
 \* Code steps with no step of their own here, and why none is needed:
 \*   - Taking the points before loading the view (write_free.rs:118, 129). A

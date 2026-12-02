@@ -1514,6 +1514,32 @@ impl Db {
         self.engine.statistics_shared()
     }
 
+    /// Why this database refuses writes until it is reopened, or `None`
+    /// while it takes them: the error every write is refused with from now
+    /// on. [`Error::WalLatched`] after a write-ahead-log failure the engine
+    /// could not undo, [`Error::CallbackPanicked`] with `latched` set after
+    /// a panic in the commit's ordered step. One atomic load, no I/O.
+    ///
+    /// A latch is never lifted on an open handle: once this returns `Some`
+    /// it returns the same reason until the handle is dropped, and only a
+    /// reopen takes writes again. `None` promises nothing about a write that
+    /// follows, which may itself meet the failure that latches. The answer
+    /// is about the database, not about a call: a call that failed with
+    /// another error, and after which this returns `Some`, may be the one
+    /// whose failure latched, and whether it committed is known only after
+    /// the reopen.
+    ///
+    /// ```
+    /// # use regolith::{Db, Options};
+    /// let db = Db::open("write-latch-doc", Options::memory())?;
+    /// db.put(b"k", b"v")?;
+    /// assert!(db.write_latch().is_none());
+    /// # Ok::<(), regolith::Error>(())
+    /// ```
+    pub fn write_latch(&self) -> Option<Error> {
+        self.engine.latch_refusal()
+    }
+
     /// What the environment this database was opened on can
     /// actually do.
     ///
