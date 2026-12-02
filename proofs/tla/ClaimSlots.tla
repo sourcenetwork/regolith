@@ -96,7 +96,7 @@
 \*                (138-148)
 \*   Commit       Claim::begin_commit, OPEN -> COMMITTING
 \*                (transaction/claim.rs:90), before release_resources
-\*                (transaction.rs:1983-1993)
+\*                (transaction.rs:1985-1995)
 \*   Swap         remove: `drop(self.take_claim(..))` (162), take_claim's
 \*                swap (256)
 \*   PushLoad     give_back: `self.free.load(Relaxed)` (174)
@@ -104,7 +104,7 @@
 \*   PushCas      give_back: next_word and the compare_exchange_weak
 \*                (177-184)
 \*   Abort        Claim::owner_abort after release_resources on rollback
-\*                (transaction/claim.rs:102, transaction.rs:2065-2068)
+\*                (transaction/claim.rs:102, transaction.rs:2067-2070)
 \*   Close        close: `close_state.store(CLOSE_STATE_CLOSING)`
 \*                (engine/mod.rs:3372-3373)
 \*   Bound        drain: `self.taken.load(Acquire).min(CAPACITY)` (204)

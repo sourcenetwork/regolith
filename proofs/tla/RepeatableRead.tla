@@ -420,10 +420,10 @@
 \* where the program does it.
 \*
 \*   "Writes nothing": no put, delete, merge or append.     WriteFree(t)
-\*       Transaction::drain_for_commit, `write_free`      src/transaction.rs:2123
+\*       Transaction::drain_for_commit, `write_free`      src/transaction.rs:2125
 \*       (a transaction never carries a range delete: delete_range refuses one)
 \*   Which road a commit takes.                           Commit(t): IF WriteFree(t)
-\*       Transaction::commit_inner                        src/transaction.rs:2080-2082
+\*       Transaction::commit_inner                        src/transaction.rs:2082-2084
 \*       Transaction::commit_nowait_inner                 src/transaction/nowait.rs:295-298
 \*   The write-free check, one step here.                 CommitWriteFree(t)
 \*       RegolithEngine::commit_write_free                src/engine/commit/write_free.rs:107-168
@@ -457,26 +457,26 @@
 \*     A refusal names the key, what the transaction did with it and the
 \*     newer write (Abort(t), ReasonOf(t)).                 write_free_conflict, write_free.rs:285
 \*     It takes no sequence: `clock` is unchanged.          write_free.rs:167, Ok { seq: None }
-\*     Its receipt is its snapshot: receipt' = snap.        receipt_of, src/transaction.rs:2532
+\*     Its receipt is its snapshot: receipt' = snap.        receipt_of, src/transaction.rs:2531
 \*   Which reads a level checks.                          KeptReads, ValidatedReads, ForUpdateKept
 \*       Every point read at RepeatableRead, Serializable and DefraLevel; at
 \*       SnapshotIsolation only get_for_update reads; at ReadCommitted only
 \*       keys the commit writes, so none for a write-free commit.
-\*       Transaction::validation_set                      src/transaction.rs:2277-2364 (filter 2296-2307)
+\*       Transaction::validation_set                      src/transaction.rs:2276-2363 (filter 2296-2307)
 \*       scan stretches folded over the reads              scan_range::cover, src/transaction/scan_range.rs:294
 \*       validated ranges                                  validated_range::checks, src/transaction/validated_range.rs:57
 \*   DefraLevel's write-free relaxation.                  ValidatesNothing(t)
 \*       An optimistic DefraLevel transaction that writes nothing keeps only its
 \*       get_for_update reads and no scan.
-\*       drain_for_commit, `relaxed` and the `retain`      src/transaction.rs:2140-2145, 2162, 2181
+\*       drain_for_commit, `relaxed` and the `retain`      src/transaction.rs:2139-2144, 2161, 2180
 \*   The short road when a level checks no read (F2).     (one KeptReads stands for both roads)
-\*       checks_no_read_written_free                       src/transaction.rs:2127, 2218
+\*       checks_no_read_written_free                       src/transaction.rs:2126, 2217
 \*   A transaction's level and flavour.                    LevelOf(t), Pessimistic(t), Classified(t)
 \*       Transaction::isolation, Transaction::mode, projects   src/transaction/projection.rs:259
 \*   A get_for_update read.                               ReadForUpdate(r) (optimistic), Promote(p) (pessimistic)
 \*       Served at the snapshot when optimistic, at the published point with
 \*       the key's lock held when pessimistic, and marked to be checked.
-\*       Transaction::read_for_update, read_horizon        src/transaction.rs:1510-1526, 2387-2397
+\*       Transaction::read_for_update, read_horizon        src/transaction.rs:1512-1528, 2386-2396
 \*   A commit that writes, decided and then published.     CommitWriting(t), Publish(t)
 \*       the pipeline: decide and apply, then publish       src/engine/commit/pipeline.rs:724, 911
 \*   A failure that latches the database.                 Latch(l), latched

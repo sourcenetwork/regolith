@@ -9,6 +9,7 @@ use std::ops::ControlFlow;
 use std::sync::Arc;
 
 use super::policy::classifier_for;
+use super::withdraw::{Queued, walk_pending};
 use super::{KeyClass, KeyClassifier, Transaction, TransactionError, TxResult};
 use crate::engine::PendingAppend;
 use crate::txn_buffer::TxnBuffer;
@@ -59,6 +60,9 @@ impl Transaction {
     ///   themselves, without positions, use [`Transaction::appended`].
     /// - **Rollback.** A savepoint saves the appends made before it, and
     ///   `rollback_to_savepoint` drops those made after.
+    /// - **Withdrawal.** [`Transaction::withdraw_appended`] takes an append
+    ///   back before the commit: it then takes no position and writes
+    ///   nothing, its once key included.
     ///
     /// Durability is the database's. Under
     /// [`DurabilityMode::Eventual`](crate::DurabilityMode::Eventual) a crash
@@ -156,11 +160,11 @@ impl Transaction {
         )?;
         self.appends_buffer().insert(
             (),
-            PendingAppend {
+            Queued::Append(PendingAppend {
                 log: Arc::clone(log),
                 entry: entry.to_vec(),
                 once_key: once_key.map(<[u8]>::to_vec),
-            },
+            }),
         );
         Ok(())
     }
@@ -185,8 +189,10 @@ impl Transaction {
     ///   out.
     /// - **Rollback.** After [`Transaction::rollback_to_savepoint`] only the
     ///   appends kept are returned.
-    /// - **Every append.** An append whose `once_key` the commit will skip,
-    ///   because the key already holds a position, is returned all the same:
+    /// - **Withdrawal.** An append [`Transaction::withdraw_appended`] took
+    ///   back is not returned, unless a rollback undid the withdrawal.
+    /// - **Every pending append.** An append whose `once_key` the commit will
+    ///   skip, because the key already holds a position, is returned all the same:
     ///   the transaction cannot know that before the commit orders it. The
     ///   entry then gets no position of its own.
     /// - **Free of the engine.** It does no I/O, records no read, is never
@@ -314,7 +320,7 @@ impl Transaction {
             return;
         };
         let head = log.head_key();
-        appends.walk_chain(&(), |pending| {
+        walk_pending(appends, |_, pending| {
             if pending.log.head_key() == head {
                 visit(&pending.entry)?;
             }
@@ -335,16 +341,18 @@ impl Transaction {
     }
 
     /// The buffer the appends are queued in, made by the first one.
-    pub(super) fn appends_buffer(&self) -> &TxnBuffer<(), PendingAppend> {
+    pub(super) fn appends_buffer(&self) -> &TxnBuffer<(), Queued> {
         self.appends.get_or_init(|| Box::new(TxnBuffer::new(0)))
     }
 
-    /// How many appends the transaction has made: the mark a savepoint keeps.
+    /// How many entries the append queue holds, appends and withdrawals
+    /// alike: the mark a savepoint keeps.
     pub(super) fn appends_len(&self) -> usize {
         self.appends.get().map_or(0, |appends| appends.len())
     }
 
-    /// Takes back the appends made after a savepoint that marked `len` of them.
+    /// Takes back the appends and withdrawals made after a savepoint that
+    /// marked `len` entries.
     pub(super) fn truncate_appends(&mut self, len: usize) {
         if let Some(appends) = self.appends.get_mut() {
             appends.truncate(len);
