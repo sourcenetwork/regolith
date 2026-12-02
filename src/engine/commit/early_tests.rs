@@ -253,6 +253,7 @@ fn split_commit(
         checks,
         ops,
         appends: Vec::new(),
+        counts: Vec::new(),
         durability: DurabilityMode::Eventual,
         perf: crate::PerfLevel::Disable,
         early,

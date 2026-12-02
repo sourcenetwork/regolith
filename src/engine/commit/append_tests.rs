@@ -682,9 +682,9 @@ fn the_appended_record_is_counted_against_the_wal_limit_before_the_commit_waits(
     // Each entry key counts at its declared bound of 700 MiB, so two do not
     // fit one record of at most 1 GiB, and nothing is allocated for them.
     let one = vec![entry(&log, b"a", None)];
-    engine.validate_append_sizes(&[], &one).unwrap();
+    engine.validate_added_sizes(&[], &one, &[]).unwrap();
     let two = vec![entry(&log, b"a", None), entry(&log, b"b", None)];
-    let err = engine.validate_append_sizes(&[], &two).unwrap_err();
+    let err = engine.validate_added_sizes(&[], &two, &[]).unwrap_err();
     assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
     assert!(err.to_string().contains("too large"), "{err}");
 }

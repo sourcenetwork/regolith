@@ -75,6 +75,7 @@ use crate::{Conflict, IoWait, WouldBlock, WriteBatchOp};
 
 mod allocate;
 mod append;
+mod bounded;
 mod content;
 mod counter;
 mod counters;
@@ -111,6 +112,7 @@ mod write_unit;
 
 use super::wal::MAX_RECORD_LEN;
 pub(crate) use append::PendingAppend;
+pub(crate) use bounded::{PendingCount, settle_count};
 pub(crate) use counters::Counters;
 pub(crate) use descriptor::After;
 use descriptor::{Descriptor, Work};
@@ -160,6 +162,8 @@ pub(crate) struct TxnCommit {
     pub(crate) range_deletes: Vec<(Vec<u8>, Vec<u8>)>,
     pub(crate) merges: Vec<(Vec<u8>, Vec<u8>)>,
     pub(crate) appends: Vec<PendingAppend>,
+    /// Its net change to each bounded count, decided only if it validates.
+    pub(crate) counts: Vec<PendingCount>,
     pub(crate) durability: DurabilityMode,
     /// The queue of the `CacheOnly` handle a `commit_nowait` was made
     /// through: the commit's validation reads then never read the device.
@@ -174,6 +178,7 @@ struct Unchecked {
     progress: Option<EarlyProgress>,
     ops: Vec<WriteBatchOp>,
     appends: Vec<PendingAppend>,
+    counts: Vec<PendingCount>,
     durability: DurabilityMode,
     read_queue: Option<crate::QueueId>,
     /// It carries a write: it passes the write-stall admission before it
@@ -354,15 +359,9 @@ impl RegolithEngine {
         self.submit(request)
     }
 
-    /// Attempt to commit an optimistic transaction's buffered writes.
-    ///
-    /// The commit takes a slot of the ring plain writes use (E10) and shares
-    /// their sync rounds. Its slot is decided in ring order against the
-    /// view, which holds the writes of every slot before it (`txn.rs`), so
-    /// it gets the verdict committing them one at a time would give it. A
-    /// conflict, and every failure of its own check, are its own; a log
-    /// write or sync that fails fails every commit not yet published, a
-    /// transaction's as a plain write's.
+    /// Test-only: [`Self::commit_txn`] of a commit that changes no bounded
+    /// count, from its parts.
+    #[cfg(test)]
     pub(crate) fn commit_optimistic(
         &self,
         checks: ValidationSet,
@@ -372,15 +371,28 @@ impl RegolithEngine {
         appends: Vec<PendingAppend>,
         durability: DurabilityMode,
     ) -> io::Result<CommitOutcome> {
-        let txn = TxnCommit {
+        self.commit_txn(TxnCommit {
             checks,
             point_ops,
             range_deletes,
             merges,
             appends,
+            counts: Vec::new(),
             durability,
             read_queue: None,
-        };
+        })
+    }
+
+    /// Attempt to commit an optimistic transaction's buffered writes.
+    ///
+    /// The commit takes a slot of the ring plain writes use (E10) and shares
+    /// their sync rounds. Its slot is decided in ring order against the
+    /// view, which holds the writes of every slot before it (`txn.rs`), so
+    /// it gets the verdict committing them one at a time would give it. A
+    /// conflict, and every failure of its own check, are its own; a log
+    /// write or sync that fails fails every commit not yet published, a
+    /// transaction's as a plain write's.
+    pub(crate) fn commit_txn(&self, txn: TxnCommit) -> io::Result<CommitOutcome> {
         match self.check_request(self.unchecked(txn)?)? {
             Requested::Decided(outcome) => Ok(outcome),
             Requested::Queued { request, writes } => {
@@ -490,6 +502,7 @@ impl RegolithEngine {
             range_deletes,
             merges,
             appends,
+            counts,
             durability,
             read_queue,
         } = txn;
@@ -498,8 +511,8 @@ impl RegolithEngine {
         // The sizes are refused here, before the commit takes a slot: the
         // record with every append counted at the bound its layout declares.
         self.validate_ops_sizes(&ops, false)?;
-        if !appends.is_empty() {
-            self.validate_append_sizes(&ops, &appends)?;
+        if !appends.is_empty() || !counts.is_empty() {
+            self.validate_added_sizes(&ops, &appends, &counts)?;
         }
 
         // A commit that writes passes the write-stall admission, in the
@@ -510,15 +523,16 @@ impl RegolithEngine {
         // ordered step. A commit that writes nothing (`ops` empty, e.g. a
         // `get_for_update` with no write) takes no capacity and is not held,
         // though its conflict check still takes a slot like any other
-        // commit. An append is a write. The early check (`check_request`)
+        // commit. An append is a write, and so is a count's change. The early check (`check_request`)
         // comes first: a conflict that is already certain needs no capacity,
         // and returns without waiting for a stall.
-        let writes = !ops.is_empty() || !appends.is_empty();
+        let writes = !ops.is_empty() || !appends.is_empty() || !counts.is_empty();
         Ok(Unchecked {
             checks,
             progress: None,
             ops,
             appends,
+            counts,
             durability,
             read_queue,
             writes,
@@ -559,6 +573,7 @@ impl RegolithEngine {
             progress: _,
             ops,
             appends,
+            counts,
             durability,
             read_queue,
             writes,
@@ -568,6 +583,7 @@ impl RegolithEngine {
                 checks,
                 ops,
                 appends,
+                counts,
                 durability,
                 perf: crate::PerfContext::level(),
                 early,
@@ -681,6 +697,8 @@ impl RegolithEngine {
 
 #[cfg(test)]
 mod append_tests;
+#[cfg(test)]
+mod bounded_tests;
 
 #[cfg(test)]
 mod exempt_tests;

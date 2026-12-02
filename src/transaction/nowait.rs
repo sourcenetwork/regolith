@@ -469,14 +469,10 @@ impl Transaction {
         commit.read_queue = read_queue;
         let Some(queue) = queue else {
             // No queue to complete on: the commit syncs inline.
-            let outcome = engine.commit_with_conflict_check(
-                commit.checks,
-                commit.point_ops,
-                commit.range_deletes,
-                commit.merges,
-                commit.appends,
-                commit.durability,
-            );
+            let outcome = engine.commit_txn(crate::engine::TxnCommit {
+                read_queue: None,
+                ..commit
+            });
             return Committed::Done(self.receipt(outcome, scan_runs_dropped));
         };
         self.submitted(

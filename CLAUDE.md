@@ -92,6 +92,7 @@ src/
 ├── transaction.rs      # Optimistic and pessimistic transactions, isolation levels
 ├── transaction/        # policy.rs (KeyClassifier, key classes), txn_options.rs (TxnOptions),
 │                       # scan_range.rs (scan stretches), write_buffer.rs (buffered puts, deletes, merges),
+│                       # bounded.rs (bounded_add, bounded_sub: a count held to a bound),
 │                       # nowait.rs (commit_nowait), retry.rs (transact, transact_async, ready),
 │                       # lock_table.rs (the lock-free pessimistic lock table, a wait kept across calls),
 │                       # locking.rs (a transaction's lock calls: try, blocking with the timeout, release)
@@ -117,7 +118,8 @@ src/
     │                   # (pipeline.rs), the round that syncs or rolls back the log (round.rs), ordered
     │                   # units, rotation and rollback (ordered.rs), whose reads a decision may make
     │                   # (read_mode.rs), commit_nowait after its call returned (resume.rs), transactions
-    │                   # as slots (txn.rs), the check up to a horizon (early.rs), the stall as a unit
+    │                   # as slots (txn.rs), a commit's bounded counts (bounded.rs), the check up to a
+    │                   # horizon (early.rs), the stall as a unit
     │                   # writers wait on (stall.rs), the column-family fence (families.rs), stage hooks
     │                   # for tests (hook.rs)
     ├── flush.rs        # Writing a frozen memtable to L0, shared with the compaction workers

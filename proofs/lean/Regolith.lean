@@ -32,6 +32,8 @@ import Regolith.LogTruncate
 -- A transaction reads its own appends to a log, oldest first, the order the commit numbers them.
 -- Backs `proofs/tla/AppendedEntries.tla`.
 import Regolith.Appended
+-- Backs `proofs/tla/BoundedCount.tla`.
+import Regolith.BoundedCount
 -- Plan 3.7: conflict-free allocation reserves ranges that never overlap,
 -- only grow, and survive crashes. Backs `proofs/tla/Allocate.tla`.
 import Regolith.Allocate

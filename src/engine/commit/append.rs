@@ -33,6 +33,7 @@ use super::super::callback;
 use super::super::memtable::MemTable;
 use super::super::wal::{RecordLen, check_write_len};
 use super::super::{ReadView, RegolithEngine};
+use super::bounded::PendingCount;
 use crate::column_family::{DEFAULT_CF_ID, prefix_key};
 use crate::{Error, LogLayout, WriteBatchOp};
 
@@ -236,9 +237,10 @@ impl AppendOrder {
 }
 
 impl RegolithEngine {
-    /// Refuses a commit whose appends cannot fit, before it waits for a place
-    /// in the pipeline: a key or entry past the configured limits, or a
-    /// record that would pass the WAL limit once the appends are numbered.
+    /// Refuses a commit whose appends and count changes cannot fit, before it
+    /// waits for a place in the pipeline: a key or entry past the configured
+    /// limits, or a record that would pass the WAL limit once the appends are
+    /// numbered and each count's put is added (`bounded.rs`).
     ///
     /// Positions do not exist yet, so each entry key counts at its layout's
     /// declared maximum and each log counts its head put once. The ordered
@@ -247,15 +249,16 @@ impl RegolithEngine {
     ///
     /// Returns the bounds the commit pipeline admits the commit by: the
     /// framed bytes of its record with the appends numbered, and the memtable
-    /// bytes the appends' puts can add.
-    pub(super) fn validate_append_sizes(
+    /// bytes the added puts can take.
+    pub(super) fn validate_added_sizes(
         &self,
         ops: &[WriteBatchOp],
         appends: &[PendingAppend],
+        counts: &[PendingCount],
     ) -> io::Result<(usize, usize)> {
         let mut record = RecordLen::default();
         ops.iter().for_each(|op| record.op(op));
-        let mut cost = 0usize;
+        let mut cost = self.validate_count_sizes(&mut record, counts)?;
         let mut put = |record: &mut RecordLen, key_len: usize, value_len: usize| {
             record.put_sized(key_len, value_len);
             cost = cost.saturating_add(MemTable::max_entry_size(key_len, value_len));

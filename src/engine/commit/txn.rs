@@ -21,6 +21,7 @@ use std::io;
 
 use super::super::{DurabilityMode, ReadView, RegolithEngine, ValidationSet};
 use super::append::PendingAppend;
+use super::bounded::PendingCount;
 use super::early::{Early, Mark};
 use super::replaced::Replaced;
 use super::write_check::WriteCheck;
@@ -35,6 +36,8 @@ pub(crate) struct TxnRequest {
     pub(crate) ops: Vec<WriteBatchOp>,
     /// Its appends, numbered only if it validates.
     pub(crate) appends: Vec<PendingAppend>,
+    /// Its net change to each bounded count, decided only if it validates.
+    pub(crate) counts: Vec<PendingCount>,
     pub(crate) durability: DurabilityMode,
     /// The committing thread's perf level: whichever thread decides the
     /// slot counts the commit's validation at it, on that thread's behalf.

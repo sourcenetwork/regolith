@@ -657,7 +657,8 @@ impl RegolithEngine {
             // above it: the check above the horizon finds nothing, item by
             // item (`RegolithEngine::validate`), so it needs no view. Appends
             // are numbered against the view.
-            if txn.appends.is_empty() && txn.early.is_clean() && ceiling <= txn.early.horizon {
+            let adds = !txn.appends.is_empty() || !txn.counts.is_empty();
+            if !adds && txn.early.is_clean() && ceiling <= txn.early.horizon {
                 let fate = Fate::Commit {
                     merges_commuted: 0,
                     writes_elided: 0,
@@ -678,14 +679,19 @@ impl RegolithEngine {
             };
             // Positions are taken after validation and never before, so a
             // commit that aborted took none (RED AssignBeforeValidation).
-            if txn.appends.is_empty() {
+            if !adds {
                 return Ok((fate, None));
             }
-            // Only the puts the appends add are built here: the slot lands
-            // the request's own operations followed by them (`ops_of`), so
-            // neither the operations nor the appends are copied.
+            // Only the puts the appends and the counts add are built here:
+            // the slot lands the request's own operations followed by them
+            // (`ops_of`), so neither the operations nor the appends are
+            // copied. The counts are decided first: a commit they refuse
+            // numbers nothing.
             let mut added = Vec::new();
-            AppendOrder::default().number(self, &view, &txn.appends, &mut added)?;
+            self.decide_counts(&view, &txn.counts, &mut added)?;
+            if !txn.appends.is_empty() {
+                AppendOrder::default().number(self, &view, &txn.appends, &mut added)?;
+            }
             Ok((fate, Some(added)))
         };
         let decided = if txn.perf == PerfLevel::Disable {

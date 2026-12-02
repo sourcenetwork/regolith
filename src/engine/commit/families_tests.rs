@@ -270,6 +270,7 @@ fn nowait_txn(engine: &RegolithEngine, id: u32, key: &[u8]) -> io::Result<Nowait
         range_deletes: Vec::new(),
         merges: Vec::new(),
         appends: Vec::new(),
+        counts: Vec::new(),
         durability: DurabilityMode::Immediate,
         read_queue: None,
     })

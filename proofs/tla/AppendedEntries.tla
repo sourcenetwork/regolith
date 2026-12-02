@@ -54,13 +54,13 @@
 \*   | Appended(l)       | transaction/append.rs:246 Transaction::appended,    |
 \*   |                   | the reversal, over :309 Transaction::with_appended, |
 \*   |                   | the walk and the head_key filter (newest first)     |
-\*   | Savepoint, mark   | transaction.rs:1772 set_savepoint, which keeps      |
-\*   |                   | append.rs:343 appends_len                           |
-\*   | Rollback          | transaction.rs:1800 rollback_to_savepoint, which    |
-\*   |                   | calls append.rs:348 truncate_appends                |
-\*   | Commit, todo      | engine/commit/append.rs:103 AppendOrder::number:    |
+\*   | Savepoint, mark   | transaction.rs:1793 set_savepoint, which keeps      |
+\*   |                   | append.rs:346 appends_len                           |
+\*   | Rollback          | transaction.rs:1822 rollback_to_savepoint, which    |
+\*   |                   | calls append.rs:351 truncate_appends                |
+\*   | Commit, todo      | engine/commit/append.rs:104 AppendOrder::number:    |
 \*   |                   | the queue taken oldest first                        |
-\*   | Number, store     | engine/commit/append.rs:136 number_appends: each    |
+\*   | Number, store     | engine/commit/append.rs:137 number_appends: each    |
 \*   |                   | append takes the log's next position                |
 \*   | Base              | the head each log has when the transaction commits  |
 \*   | told, saved,      | ghost: what appended returned at commit, and at the |

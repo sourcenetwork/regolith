@@ -14,6 +14,11 @@
 //! - Allocation, at either durability: no value that a surviving commit used
 //!   is returned again, because the allocation record is ordered before the
 //!   commit that uses it (`INV_UseDurable`, `INV_UsesUnique`).
+//! - Bounded count, at either durability: the recovered count is the number
+//!   of entries the recovered commits hold, and within its bound, because a
+//!   commit's count and its entries are one record (`BoundedCount.tla`,
+//!   `INV_CrashAtomic`). At Immediate an acknowledged entry that no later
+//!   commit removed is there.
 //!
 //! # Linux only
 //!
@@ -38,6 +43,9 @@ use tempfile::TempDir;
 const THREADS: usize = 3;
 const APPEND: &str = "append_commits";
 const ALLOCATE: &str = "allocate_and_use";
+const COUNT: &str = "count_entries";
+/// The most entries the counted workload may hold.
+const COUNT_BOUND: u64 = 7;
 const CHILD_TIMEOUT: Duration = Duration::from_secs(180);
 
 /// Child process entry point. Returns immediately unless this process was
@@ -51,6 +59,7 @@ fn dispatch(spec: &ChildSpec) {
     match &spec.phase {
         Phase::Custom(name) if name == APPEND => append_child(spec),
         Phase::Custom(name) if name == ALLOCATE => allocate_child(spec),
+        Phase::Custom(name) if name == COUNT => count_child(spec),
         _ => fault::builtin_workload(spec),
     }
 }
@@ -148,6 +157,60 @@ fn allocate_child(spec: &ChildSpec) {
                         tx.commit()
                     });
                     acks.ack_all(range.map(|v| [v]));
+                }
+            })
+        })
+        .collect();
+    for handle in handles {
+        handle.join().unwrap();
+    }
+}
+
+/// Writers add entries under a bounded count and remove their own oldest
+/// one whenever the count has no room: adds, refusals and removals all
+/// happen, and every commit carries its entry and the count together.
+fn count_child(spec: &ChildSpec) {
+    let db = Arc::new(open(&spec.db_path, spec.durability));
+    let handles: Vec<_> = (0..THREADS)
+        .map(|t| {
+            let db = Arc::clone(&db);
+            let mut acks = fault::Acks::open(&spec.ack_path);
+            let rounds = spec.ops;
+            std::thread::spawn(move || {
+                let mut oldest = 0;
+                for i in 0..rounds {
+                    let tx = db.begin(&TxnOptions::new());
+                    let key = format!("entry/{t}-{i:06}");
+                    let added = tx
+                        .bounded_add(b"entries", 1, COUNT_BOUND)
+                        .and_then(|_| tx.put(key.as_bytes(), b"v"))
+                        .and_then(|()| tx.commit());
+                    match added {
+                        // Acknowledged as added: 1 in the last place.
+                        Ok(_) => acks.ack([t as u64, i as u64, 1]),
+                        Err(TransactionError::Engine(regolith::Error::BoundExceeded {
+                            ..
+                        })) => {
+                            if oldest == i {
+                                continue;
+                            }
+                            // No room: remove this writer's oldest entry, if
+                            // it still has one, and count it out.
+                            let gone = format!("entry/{t}-{oldest:06}");
+                            commit_through_stalls(|| {
+                                let tx = db.begin(&TxnOptions::new());
+                                if tx.get_for_update(gone.as_bytes()).unwrap().is_some() {
+                                    tx.delete(gone.as_bytes()).unwrap();
+                                    tx.bounded_sub(b"entries", 1).unwrap();
+                                }
+                                tx.commit()
+                            });
+                            // Acknowledged as removed: 0 in the last place.
+                            acks.ack([t as u64, oldest as u64, 0]);
+                            oldest += 1;
+                        }
+                        Err(other) => panic!("child: commit: {other}"),
+                    }
                 }
             })
         })
@@ -377,8 +440,116 @@ fn a_power_cut_never_returns_a_value_a_surviving_commit_used_at_eventual_durabil
     }
 }
 
+fn check_recovered_count(out: &ChildOutcome, durability: DurabilityMode) {
+    let db = open(&out.spec.db_path, durability);
+    let entries: BTreeSet<Vec<u8>> = db
+        .db()
+        .scan(Some(b"entry/"), Some(b"entry0"))
+        .unwrap()
+        .into_iter()
+        .map(|(key, _)| key)
+        .collect();
+    let count = db.db().get(b"entries").unwrap().map_or(0, be);
+    assert_eq!(
+        count,
+        entries.len() as u64,
+        "the recovered count and the entries it counts must commit together"
+    );
+    assert!(count <= COUNT_BOUND, "the count {count} passed its bound");
+
+    // Immediate: an entry acknowledged as added, and not acknowledged as
+    // removed or about to be (a writer removes only its oldest, in order),
+    // survives any cut. A removal may have landed without its
+    // acknowledgement, so one entry per writer may be missing: its oldest.
+    if durability == DurabilityMode::Immediate {
+        let mut added: BTreeMap<u64, BTreeSet<u64>> = BTreeMap::new();
+        let mut removed: BTreeMap<u64, u64> = BTreeMap::new();
+        for [t, i, kind] in out.acks.of() {
+            if kind == 1 {
+                added.entry(t).or_default().insert(i);
+            } else {
+                let next = removed.entry(t).or_default();
+                *next = (*next).max(i + 1);
+            }
+        }
+        for (t, made) in added {
+            let from = removed.get(&t).copied().unwrap_or(0);
+            // The oldest left may have been removed without its acknowledgement.
+            for i in made.into_iter().filter(|i| *i >= from).skip(1) {
+                let key = format!("entry/{t}-{i:06}").into_bytes();
+                assert!(
+                    entries.contains(&key),
+                    "acknowledged entry {t}-{i} was lost"
+                );
+            }
+        }
+    }
+
+    // The count goes on from what was recovered: it fills to its bound and
+    // refuses the next.
+    for n in count..COUNT_BOUND {
+        let tx = db.begin(&TxnOptions::new());
+        tx.bounded_add(b"entries", 1, COUNT_BOUND).unwrap();
+        tx.put(format!("entry/after-{n}").as_bytes(), b"v").unwrap();
+        tx.commit().unwrap();
+    }
+    let full = db.begin(&TxnOptions::new());
+    assert!(matches!(
+        full.bounded_add(b"entries", 1, COUNT_BOUND),
+        Err(TransactionError::Engine(
+            regolith::Error::BoundExceeded { .. }
+        ))
+    ));
+}
+
+/// Rounds per writer for the cuts at the nth log write: every round commits
+/// an add or a removal, each a record, so this many rounds make at least 90
+/// log writes.
+const COUNT_ROUNDS: usize = 120;
+
+#[test]
+fn a_power_cut_keeps_a_count_equal_to_what_it_counts() {
+    for durability in [DurabilityMode::Immediate, DurabilityMode::Eventual] {
+        for nth in [4, 17, 40, 90] {
+            for tear in TEARS {
+                let (_dir, out) = crash_and_cut(
+                    COUNT,
+                    durability,
+                    Trigger::wal_write(nth),
+                    tear,
+                    COUNT_ROUNDS,
+                );
+                check_recovered_count(&out, durability);
+            }
+        }
+    }
+}
+
+#[test]
+fn a_power_cut_at_an_fsync_keeps_the_count_equal_to_what_it_counts() {
+    for nth in [3, 12, 30] {
+        let (_dir, out) = crash_and_cut(
+            COUNT,
+            DurabilityMode::Immediate,
+            Trigger::wal_fsync(nth),
+            TearMode::Truncate,
+            60,
+        );
+        check_recovered_count(&out, DurabilityMode::Immediate);
+    }
+}
+
 #[test]
 fn the_clean_run_of_each_workload_is_what_the_cut_runs_are_prefixes_of() {
+    {
+        let dir = TempDir::new().unwrap();
+        let spec = ChildSpec::new(Phase::Custom(COUNT.to_string()), dir.path().join("db"))
+            .ops(10)
+            .durability(DurabilityMode::Immediate);
+        let out = CrashRun::new(spec).trigger(Trigger::None).run();
+        out.assert_clean();
+        check_recovered_count(&out, DurabilityMode::Immediate);
+    }
     for phase in [APPEND, ALLOCATE] {
         let dir = TempDir::new().unwrap();
         let spec = ChildSpec::new(Phase::Custom(phase.to_string()), dir.path().join("db"))

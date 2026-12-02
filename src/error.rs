@@ -130,6 +130,27 @@ pub enum Error {
         /// The key id the provider returned no key for.
         id: crate::KeyId,
     },
+    /// A bounded count has no room for what a transaction adds
+    /// ([`crate::Transaction::bounded_add`]): the count would pass its bound.
+    /// Nothing was applied, and the same call or commit succeeds once other
+    /// commits have lowered the count, so the caller may try again later.
+    ///
+    /// Returned by `bounded_add`, which then buffered nothing and left the
+    /// transaction as it was, with `count` the count as the transaction
+    /// reads it, its own earlier changes included; and by the commit, which
+    /// then applied none of the transaction's writes, with `count` the count
+    /// every earlier commit left. The message names no key.
+    #[error(
+        "a bounded count holds {count} and cannot take {added} more within its bound of {bound}"
+    )]
+    BoundExceeded {
+        /// The count the refusal was decided against.
+        count: u64,
+        /// What the call or the commit would have added to it.
+        added: u64,
+        /// The bound the sum would have passed.
+        bound: u64,
+    },
     /// An underlying I/O error from the filesystem or operating system.
     #[error("I/O error: {0}")]
     Io(#[source] std::io::Error),
@@ -184,6 +205,16 @@ impl std::fmt::Debug for Error {
             }
             Self::KeyProviderRequired => f.write_str("KeyProviderRequired"),
             Self::UnknownKey { id } => f.debug_struct("UnknownKey").field("id", id).finish(),
+            Self::BoundExceeded {
+                count,
+                added,
+                bound,
+            } => f
+                .debug_struct("BoundExceeded")
+                .field("count", count)
+                .field("added", added)
+                .field("bound", bound)
+                .finish(),
             Self::Io(source) => f.debug_tuple("Io").field(source).finish(),
         }
     }
@@ -254,7 +285,8 @@ impl Error {
             | Self::ContentMismatch
             | Self::CallbackPanicked { .. }
             | Self::KeyProviderRequired
-            | Self::UnknownKey { .. }) => std::io::Error::other(typed),
+            | Self::UnknownKey { .. }
+            | Self::BoundExceeded { .. }) => std::io::Error::other(typed),
             other => std::io::Error::other(other.to_string()),
         }
     }
@@ -284,6 +316,15 @@ fn carried(err: &std::io::Error) -> Option<Error> {
         }),
         Error::KeyProviderRequired => Some(Error::KeyProviderRequired),
         Error::UnknownKey { id } => Some(Error::UnknownKey { id: *id }),
+        Error::BoundExceeded {
+            count,
+            added,
+            bound,
+        } => Some(Error::BoundExceeded {
+            count: *count,
+            added: *added,
+            bound: *bound,
+        }),
         Error::BackgroundFailed {
             job,
             hazard,
@@ -350,6 +391,15 @@ impl Error {
             Self::WouldBlock(would_block) => Self::WouldBlock(would_block.clone()),
             Self::KeyProviderRequired => Self::KeyProviderRequired,
             Self::UnknownKey { id } => Self::UnknownKey { id: *id },
+            Self::BoundExceeded {
+                count,
+                added,
+                bound,
+            } => Self::BoundExceeded {
+                count: *count,
+                added: *added,
+                bound: *bound,
+            },
             Self::Io(err) => Self::Io(Self::clone_io(err)),
         }
     }
@@ -440,6 +490,11 @@ mod tests {
             Error::KeyProviderRequired,
             Error::UnknownKey {
                 id: crate::KeyId(9),
+            },
+            Error::BoundExceeded {
+                count: 3,
+                added: 2,
+                bound: 4,
             },
             Error::BackgroundFailed {
                 job: "flush",

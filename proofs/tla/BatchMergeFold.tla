@@ -9,7 +9,7 @@
 \* Each operand also names its touched parts, as MergeOperator requires.
 \* Correspondence (source lines at this change):
 \* original: the unfolded reference stream, checked by transaction_merge_folding.rs.
-\* stored, Commit: transaction.rs:2105, Transaction::drain_for_commit owns the drained writes.
+\* stored, Commit: transaction.rs:2120, Transaction::drain_for_commit owns the drained writes.
 \* Fold: fold_merges groups only repeated keys; fold_run replaces adjacent balanced subtrees.
 \* A unique-key buffer skips folding, the identity step. merge_call.rs dispatches the callback.
 \* INV_Reads: the callback's exactness law, proved for every surrounding list in BatchMergeFold.lean.

@@ -1195,6 +1195,25 @@ tla:
     check MC_AppendedEntries_Red_NewestFirst           RED INV_AppendedIsCommitOrder
     check MC_AppendedEntries_Red_OtherLog              RED INV_AppendedIsCommitOrder
     check MC_AppendedEntries_Red_RollbackKeeps         RED INV_RollbackRestores
+    # A bounded count (Transaction::bounded_add, bounded_sub): the commit
+    # decides each count in its turn of the ordered step, from the count the
+    # commits before it left, so the count never passes its bound, equals
+    # what the committed writes hold, and is logged in their record; the
+    # call checks early against the transaction's snapshot and its own
+    # changes. Lean: Regolith/BoundedCount.lean, settle_is_the_sum,
+    # settle_within_bound, commits_keep_count_equal_pile,
+    # commits_stay_within_bound, rollback_restores_net, alone_commit_passes
+    # and the REDs early_only_passes_the_bound, from_snapshot_loses_a_commit.
+    spec=BoundedCount
+    check MC_BoundedCount_Green                        GREEN
+    check MC_BoundedCount_Green_Three                  GREEN
+    check MC_BoundedCount_Red_EarlyOnly                RED INV_Bound
+    check MC_BoundedCount_Red_FromSnapshot             RED INV_CountIsPile
+    check MC_BoundedCount_Red_CountsAborted            RED INV_CountIsPile
+    check MC_BoundedCount_Red_ClampAtZero              RED INV_CountIsPile
+    check MC_BoundedCount_Red_RollbackKeeps            RED INV_RollbackRestores
+    check MC_BoundedCount_Red_SeparateRecords          RED INV_CrashAtomic
+    check MC_BoundedCount_Red_EarlyIgnoresOwn          RED INV_RefusedOnlyAfterARace
     # Phase 7 integration: with no worker and inline compaction on, no
     # stopped writer waits on a relief nobody runs. Every piece of progress
     # lands the stall's unit (relief handed back), a contended writer reads

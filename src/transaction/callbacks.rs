@@ -51,6 +51,7 @@
 
 use std::sync::Arc;
 
+use super::bounded::Step;
 use super::claim::Claim;
 use super::exclusive::Exclusive;
 use super::in_place::{BeforeCommit, OnAbort, OnCommit};
@@ -291,9 +292,11 @@ struct Undo {
     /// The buffers' lengths right after the rollback or release.
     writes_len: usize,
     appends_len: usize,
+    counts_len: usize,
     /// The entries the rollback took, newest first.
     writes: Vec<(Vec<u8>, Write)>,
     appends: Vec<((), PendingAppend)>,
+    counts: Vec<(Vec<u8>, Step)>,
 }
 
 /// The `before_commit` and `on_commit` callbacks one transaction registered,
@@ -363,6 +366,7 @@ pub(super) enum Prepare {
 struct Mark {
     writes: usize,
     appends: usize,
+    counts: usize,
     savepoints: usize,
     before_commit: usize,
     on_commit: usize,
@@ -613,6 +617,7 @@ impl Transaction {
         Mark {
             writes: self.writes.len(),
             appends: self.appends_len(),
+            counts: self.counts_len(),
             savepoints: self.savepoints.len(),
             before_commit,
             on_commit,
@@ -628,7 +633,8 @@ impl Transaction {
     pub(super) fn roll_back_to(&mut self, savepoint: Savepoint) {
         if self.callbacks.running == 0 {
             self.writes.truncate(savepoint.writes);
-            self.truncate_appends(savepoint.appends);
+            self.truncate_appends(savepoint.appends());
+            self.truncate_counts(savepoint.counts());
             return;
         }
         let mut writes = Vec::new();
@@ -636,16 +642,20 @@ impl Transaction {
             .truncate_into(savepoint.writes, |entry| writes.push(entry));
         let mut appends = Vec::new();
         if let Some(buffer) = self.appends.get_mut() {
-            buffer.truncate_into(savepoint.appends, |entry| appends.push(entry));
+            buffer.truncate_into(savepoint.appends(), |entry| appends.push(entry));
         }
-        self.keep_undo(savepoint, writes, appends);
+        let mut counts = Vec::new();
+        if let Some(buffer) = self.counts.get_mut() {
+            buffer.truncate_into(savepoint.counts(), |entry| counts.push(entry));
+        }
+        self.keep_undo(savepoint, writes, appends, counts);
     }
 
     /// The caller just released `savepoint`: inside a `before_commit`
     /// callback it is kept, for the callback failing to put back.
     pub(super) fn released(&mut self, savepoint: Savepoint) {
         if self.callbacks.running > 0 {
-            self.keep_undo(savepoint, Vec::new(), Vec::new());
+            self.keep_undo(savepoint, Vec::new(), Vec::new(), Vec::new());
         }
     }
 
@@ -654,14 +664,17 @@ impl Transaction {
         savepoint: Savepoint,
         writes: Vec<(Vec<u8>, Write)>,
         appends: Vec<((), PendingAppend)>,
+        counts: Vec<(Vec<u8>, Step)>,
     ) {
         let undo = Undo {
             savepoint,
             depth: self.savepoints.len(),
             writes_len: self.writes.len(),
             appends_len: self.appends_len(),
+            counts_len: self.counts_len(),
             writes,
             appends,
+            counts,
         };
         self.callbacks.queues().undo.push(undo);
     }
@@ -698,11 +711,19 @@ impl Transaction {
                     buffer.insert(unit, append);
                 }
             }
+            self.truncate_counts(undo.counts_len);
+            if !undo.counts.is_empty() {
+                let buffer = self.counts_buffer();
+                for (key, step) in undo.counts.into_iter().rev() {
+                    buffer.insert(key, step);
+                }
+            }
             self.savepoints.truncate(undo.depth);
             self.savepoints.push(undo.savepoint);
         }
         self.writes.truncate(mark.writes);
         self.truncate_appends(mark.appends);
+        self.truncate_counts(mark.counts);
         self.savepoints.truncate(mark.savepoints);
         if let Some(queues) = self.callbacks.existing() {
             queues.before_commit.truncate(mark.before_commit);

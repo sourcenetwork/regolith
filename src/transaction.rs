@@ -154,6 +154,7 @@ use crate::engine::{
 use crate::{Access, Conflict, Db, DbSlice, Error, Options, QueueId, ReadMode, Result};
 
 mod append;
+mod bounded;
 mod callbacks;
 mod claim;
 mod cursor;
@@ -1017,6 +1018,11 @@ pub struct Transaction {
     /// pays nothing for it. A buffer rather than a queue so a savepoint can
     /// take the appends made after it back.
     appends: OnceLock<Box<TxnBuffer<(), PendingAppend>>>,
+    /// The `bounded_add` and `bounded_sub` calls, by key. Not part of
+    /// `writes`: what a count becomes is decided when the commit is ordered.
+    /// Allocated by the first such call, and boxed as `appends` is. A buffer
+    /// so a savepoint can take the changes made after it back.
+    counts: OnceLock<Box<TxnBuffer<Vec<u8>, bounded::Step>>>,
     /// The stretches of snapshot keys this transaction's scans yielded, one
     /// record per stretch rather than one per key. Allocated by the first
     /// scan that yields a snapshot key. Never rewound, like `tracked`.
@@ -1052,7 +1058,21 @@ pub struct Transaction {
 #[derive(Clone, Copy)]
 struct Savepoint {
     writes: usize,
-    appends: usize,
+    /// The appends and the count changes share one word, so a savepoint
+    /// costs what it did before a transaction could change counts. Neither
+    /// queue can hold 2^32 entries: each is a heap node of its own.
+    appends: u32,
+    counts: u32,
+}
+
+impl Savepoint {
+    fn appends(&self) -> usize {
+        self.appends as usize
+    }
+
+    fn counts(&self) -> usize {
+        self.counts as usize
+    }
 }
 
 /// What one transaction knows about one key it has read.
@@ -1138,6 +1158,7 @@ impl Transaction {
             policy,
             writes: TxnBuffer::new(keys_inline),
             appends: OnceLock::new(),
+            counts: OnceLock::new(),
             tracked: TxnBuffer::new(keys_inline),
             scan_runs: OnceLock::new(),
             scan_ranges: OnceLock::new(),
@@ -1776,7 +1797,8 @@ impl Transaction {
         // buffering is not.
         self.savepoints.push(Savepoint {
             writes: self.writes.len(),
-            appends: self.appends_len(),
+            appends: u32::try_from(self.appends_len()).unwrap_or(u32::MAX),
+            counts: u32::try_from(self.counts_len()).unwrap_or(u32::MAX),
         });
     }
 
@@ -2048,6 +2070,7 @@ impl Transaction {
             prepare_state: Prepare::Pending,
             savepoints: Vec::new(),
             appends: OnceLock::new(),
+            counts: OnceLock::new(),
             scan_runs: OnceLock::new(),
             scan_ranges: OnceLock::new(),
             held_locks: TxnBuffer::new(0),
@@ -2083,15 +2106,7 @@ impl Transaction {
             // A blocking commit does its own I/O: no cache-only scope.
             self.engine.commit_write_free(&drained.commit.checks, None)
         } else {
-            let commit = drained.commit;
-            self.engine.commit_with_conflict_check(
-                commit.checks,
-                commit.point_ops,
-                commit.range_deletes,
-                commit.merges,
-                commit.appends,
-                commit.durability,
-            )
+            self.engine.commit_txn(drained.commit)
         };
         receipt_of(
             self.engine.statistics(),
@@ -2125,12 +2140,17 @@ impl Transaction {
             made.reverse();
             made.into_iter().map(|(_, append)| append).collect()
         });
-        // A commit with no put, delete, merge or append writes nothing, at
+        let counts = self
+            .counts
+            .take()
+            .map_or_else(Vec::new, |mut buffer| bounded::net_changes(&mut buffer));
+        // A commit with no put, delete, merge, append or count change writes nothing, at
         // any level and in either flavour: it takes no part in the commit
         // pipeline and checks what its level checks at the published horizon
         // (`commit_write_free`, plan 3.8). A transaction never carries a
         // range delete (`delete_range` refuses a non-empty range).
-        let write_free = writes.is_empty() && merges.is_empty() && appends.is_empty();
+        let write_free =
+            writes.is_empty() && merges.is_empty() && appends.is_empty() && counts.is_empty();
         // F2: when the level checks none of this transaction's reads, the set
         // holds none: it is built from no read, and no scan stretch, which
         // only widens reads and adds written keys, is folded into it.
@@ -2207,6 +2227,7 @@ impl Transaction {
                 range_deletes: Vec::new(),
                 merges,
                 appends,
+                counts,
                 durability: self.durability,
                 read_queue: None,
             },

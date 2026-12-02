@@ -285,6 +285,14 @@ before it still reads every entry it dropped.
 is never a conflict, never waits on a write stall, and is logged before any commit that
 uses one of its values, so after a crash no value a surviving commit used is returned
 again. Values reserved by a transaction that aborts are skipped.
+`Transaction::bounded_add(key, n, bound)` and `Transaction::bounded_sub(key, n)` change a
+count that never passes its bound. The change is queued, and the commit decides it in the
+same ordered step, from the count the commits before it left: it writes the new count in
+the commit's own record, or fails the commit with `Error::BoundExceeded` and applies
+nothing. A change is never validated, so transactions that change one count never conflict
+while there is room, and the call itself answers early, from the transaction's snapshot and
+its own changes, with nothing buffered when it refuses. `Transaction::bounded_count(key)`
+reads the count without recording the read.
 
 A transaction reads its own puts, deletes and merges in the order it made them, and the
 commit applies them in that order: an operand applies to the put or delete before it, and a

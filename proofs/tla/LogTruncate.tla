@@ -57,7 +57,7 @@
 \* WHAT IS MODELLED, and the code each piece mirrors (src/ unless named):
 \*   | Model            | Rust                                                   |
 \*   |------------------|--------------------------------------------------------|
-\*   | Begin, snap      | transaction.rs:393 and :511, register_snapshot_at_     |
+\*   | Begin, snap      | transaction.rs:394 and :511, register_snapshot_at_     |
 \*   |                  | horizon: the snapshot_seq every read is served at      |
 \*   | AppendOp         | transaction/append.rs:146 Transaction::append: queued  |
 \*   |                  | only, numbered at commit                               |
@@ -67,25 +67,25 @@
 \*   | the guard        | truncate.rs:240 `end > head` -> Error::InvalidArgument |
 \*   | dels             | truncate.rs:250 the Write::Delete of each entry key in |
 \*   |                  | the write buffer (`self.writes`)                       |
-\*   | Rollback         | transaction.rs:1800 rollback_to_savepoint, callbacks.  |
+\*   | Rollback         | transaction.rs:1822 rollback_to_savepoint, callbacks.  |
 \*   |                  | rs:628 roll_back_to: the buffer shrinks to the mark    |
-\*   | Commit, conflict | engine/commit/txn.rs:272 the write loop calling        |
+\*   | Commit, conflict | engine/commit/txn.rs:275 the write loop calling        |
 \*   |  test (clash)    | check_write, engine/commit/write_check.rs:47: a newer  |
 \*   |                  | version of a written key conflicts unless the write    |
 \*   |                  | stores what the key holds (:87 WriteCheck::Elided,     |
-\*   |                  | counted at txn.rs:282)                                 |
-\*   | Commit, numbering| engine/commit/append.rs:103 AppendOrder::number, :216  |
+\*   |                  | counted at txn.rs:285)                                 |
+\*   | Commit, numbering| engine/commit/append.rs:104 AppendOrder::number, :216  |
 \*   |  (fresh, head)   | head_of: the next position after the newest head, in   |
 \*   |                  | the ordered step                                       |
 \*   | vers, headVers   | the versions of each entry key and of the head key in  |
-\*   |                  | the memtables and tables (engine/mod.rs:2735           |
+\*   |                  | the memtables and tables (engine/mod.rs:2717           |
 \*   |                  | latest_version_in_view walks them newest first)        |
 \*   | Pin, ReadEntry,  | Db::snapshot, Snapshot::get: the newest version at or  |
 \*   |  VisibleAt       | below the snapshot's sequence                          |
 \*   | Compact, Floor   | engine/compaction/ keeps the newest version at or      |
 \*   |                  | below the oldest live snapshot, engine/snapshot_       |
 \*   |                  | registry.rs:321 oldest_live_seq                        |
-\*   | PlainPut         | transaction.rs:1568 Transaction::put, refused by       |
+\*   | PlainPut         | transaction.rs:1589 Transaction::put, refused by       |
 \*   |                  | transaction/append.rs:328 refuse_log_key               |
 \*   | hist, wanted,    | ghost: the log as of each sequence, what the caller    |
 \*   |  got, conflicted | still wants dropped, what the commit dropped, whether  |

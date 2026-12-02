@@ -101,6 +101,7 @@ use background_health::{BackgroundHealth, Job};
 use block_cache::BlockCache;
 pub(crate) use commit::PendingAppend;
 pub(crate) use commit::{NowaitCommit, OwedCommit, PendingCommit, TxnCommit, conclude_settled};
+pub(crate) use commit::{PendingCount, settle_count};
 use commit::{Pipeline, StallSignal};
 use compaction::{Claims, CompactionOptions, CompactionOutcome, CompactionScheduler};
 use compaction_gate::{CompactionGate, Exclusive};
@@ -1283,7 +1284,7 @@ impl RegolithEngine {
 
     /// [`Self::validate_prefixed_key_size`] for a key known by its length,
     /// without the column-family prefix.
-    fn validate_user_key_len(&self, user_key_len: usize) -> std::io::Result<()> {
+    pub(crate) fn validate_user_key_len(&self, user_key_len: usize) -> std::io::Result<()> {
         if user_key_len <= self.options.max_key_size {
             return Ok(());
         }
@@ -2598,25 +2599,6 @@ impl RegolithEngine {
             s.add(crate::statistics::Ticker::WriteStallMicros, micros);
         }
         relieved
-    }
-
-    pub(crate) fn commit_with_conflict_check(
-        &self,
-        checks: ValidationSet,
-        point_ops: BTreeMap<Vec<u8>, Option<Vec<u8>>>,
-        range_deletes: Vec<(Vec<u8>, Vec<u8>)>,
-        merges: Vec<(Vec<u8>, Vec<u8>)>,
-        appends: Vec<PendingAppend>,
-        durability: DurabilityMode,
-    ) -> std::io::Result<CommitOutcome> {
-        self.commit_optimistic(
-            checks,
-            point_ops,
-            range_deletes,
-            merges,
-            appends,
-            durability,
-        )
     }
 
     /// Whether this commit's write for `key` would store exactly what `key`

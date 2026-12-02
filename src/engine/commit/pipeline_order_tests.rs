@@ -522,6 +522,7 @@ proptest! {
                                         checks,
                                         ops,
                                         appends: Vec::new(),
+                                        counts: Vec::new(),
                                         durability,
                                         perf: crate::PerfLevel::Disable,
                                         early,

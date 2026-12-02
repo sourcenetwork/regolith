@@ -5,7 +5,7 @@ THE STORY. A database that has a merge operator answers a read of a key by
 collecting the key's visible versions, newest first, down to the first one
 that is a whole value or a deletion: those are the "chain". Merge operands
 above that version are then folded onto it, oldest first
-(`RegolithEngine::get_with_merge`, src/engine/mod.rs:1885). The chain used
+(`RegolithEngine::get_with_merge`, src/engine/mod.rs:1886). The chain used
 to be a plain growable list (`Vec<KeyVersion>`), which allocates memory for
 every read. Nearly every key's chain is one version long (its value, with
 no operand above it), so the chain now keeps its first version in place and
@@ -16,7 +16,7 @@ Tiny example: versions 9, 7, 5 pushed in that order sit as `first = 9`,
 `rest = [7, 5]`; the list they stand for is `[9, 7, 5]`. Truncating to 2
 keeps `[9, 7]`; popping takes 7, the oldest.
 
-The read also gained a fast path (src/engine/mod.rs:1896): when the chain
+The read also gained a fast path (src/engine/mod.rs:1897): when the chain
 holds at most one version and it is not a merge operand, that version is the
 answer (its value, or nothing for a deletion or an empty chain), and the
 operand fold is skipped.
@@ -294,7 +294,7 @@ theorem pop_inv {α : Type} (c : Chain α) (h : c.Inv) : c.pop.1.Inv := by
 
 /-- The operations a read makes on a chain: `push` (each version a key walk
 collects, merge_chain.rs:66 `push_version`, and the range tombstone's stand-in,
-src/engine/mod.rs:1859), `truncate` (mod.rs:1858) and `pop` (mod.rs:1903, 1936). -/
+src/engine/mod.rs:1860), `truncate` (mod.rs:1858) and `pop` (mod.rs:1903, 1936). -/
 inductive Op (α : Type) where
   /-- Push one version. -/
   | push (v : α)
@@ -400,7 +400,7 @@ theorem run_reads_as_vector {α : Type} (ops : List (Op α)) :
   -- The walk is the list itself.
   · exact ht
 
-/-- The range-tombstone check (src/engine/mod.rs:1853) searched the list's
+/-- The range-tombstone check (src/engine/mod.rs:1854) searched the list's
 slice `chain[start..]` for the first version a tombstone hides; it now
 skips the first `start` versions of the chain's walk. Both search the same
 versions, so they find the same position. (`start` is the chain's length

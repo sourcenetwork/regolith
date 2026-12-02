@@ -91,6 +91,7 @@ fn decide(
             checks,
             ops,
             appends: Vec::new(),
+            counts: Vec::new(),
             durability: DurabilityMode::Eventual,
             perf: PerfLevel::Disable,
             early,
