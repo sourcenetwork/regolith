@@ -5,7 +5,7 @@ THE STORY. A database that has a merge operator answers a read of a key by
 collecting the key's visible versions, newest first, down to the first one
 that is a whole value or a deletion: those are the "chain". Merge operands
 above that version are then folded onto it, oldest first
-(`RegolithEngine::get_with_merge`, src/engine/mod.rs:1889). The chain used
+(`RegolithEngine::get_with_merge`, src/engine/mod.rs:1893). The chain used
 to be a plain growable list (`Vec<KeyVersion>`), which allocates memory for
 every read. Nearly every key's chain is one version long (its value, with
 no operand above it), so the chain now keeps its first version in place and
@@ -16,7 +16,7 @@ Tiny example: versions 9, 7, 5 pushed in that order sit as `first = 9`,
 `rest = [7, 5]`; the list they stand for is `[9, 7, 5]`. Truncating to 2
 keeps `[9, 7]`; popping takes 7, the oldest.
 
-The read also gained a fast path (src/engine/mod.rs:1900): when the chain
+The read also gained a fast path (src/engine/mod.rs:1906): when the chain
 holds at most one version and it is not a merge operand, that version is the
 answer (its value, or nothing for a deletion or an empty chain), and the
 operand fold is skipped.
@@ -294,7 +294,7 @@ theorem pop_inv {α : Type} (c : Chain α) (h : c.Inv) : c.pop.1.Inv := by
 
 /-- The operations a read makes on a chain: `push` (each version a key walk
 collects, merge_chain.rs:66 `push_version`, and the range tombstone's stand-in,
-src/engine/mod.rs:1863), `truncate` (mod.rs:1861) and `pop` (mod.rs:1906, 1939). -/
+src/engine/mod.rs:1867), `truncate` (mod.rs:1866) and `pop` (mod.rs:1911, 1944). -/
 inductive Op (α : Type) where
   /-- Push one version. -/
   | push (v : α)
@@ -400,7 +400,7 @@ theorem run_reads_as_vector {α : Type} (ops : List (Op α)) :
   -- The walk is the list itself.
   · exact ht
 
-/-- The range-tombstone check (src/engine/mod.rs:1857) searched the list's
+/-- The range-tombstone check (src/engine/mod.rs:1861) searched the list's
 slice `chain[start..]` for the first version a tombstone hides; it now
 skips the first `start` versions of the chain's walk. Both search the same
 versions, so they find the same position. (`start` is the chain's length
@@ -430,7 +430,7 @@ def valueT : Nat := 1
 /-- `VALUE_TYPE_MERGE` (internal_key.rs:33). -/
 def mergeT : Nat := 2
 
-/-- What the full path makes of the oldest version (mod.rs:1914-1918): a
+/-- What the full path makes of the oldest version (mod.rs:1919-1923): a
 value is the base and ends the operands, a deletion ends them with no base,
 anything else (an operand, or no version) leaves no base and ends nothing. -/
 def baseOf {V : Type} : Option (Version V) → Option V × Bool
@@ -441,7 +441,7 @@ def baseOf {V : Type} : Option (Version V) → Option V × Bool
   -- Anything else: no base, no terminator.
   | _ => (none, false)
 
-/-- The answer a popped version gives (mod.rs:1906-1909 and 1936-1939): a
+/-- The answer a popped version gives (mod.rs:1911-1914 and 1944-1947): a
 value's bytes, or nothing. -/
 def answerOf {V : Type} : Option (Version V) → Option V
   -- A value: its bytes.
@@ -468,7 +468,7 @@ def fullReadVec {V E : Type} (merge : Option V → List V → Except E V) (l : L
   -- The operator's result, as a found value.
   else (merge bt.1 operands).map some
 
-/-- The full path as it is now (mod.rs:1914-1946), on the list: the same,
+/-- The full path as it is now (mod.rs:1919-1950), on the list: the same,
 with the operands taken in walk order and then reversed
 (`operands_owned.extend(..take(merge_end)..)` then `reverse()`). -/
 def fullRead {V E : Type} (merge : Option V → List V → Except E V) (l : List (Version V)) :
@@ -485,7 +485,7 @@ def fullRead {V E : Type} (merge : Option V → List V → Except E V) (l : List
   -- The operator's result, as a found value.
   else (merge bt.1 operands).map some
 
-/-- When the fast path is taken (mod.rs:1901-1905): at most one version, and
+/-- When the fast path is taken (mod.rs:1906-1910): at most one version, and
 it is not a merge operand (or there is none). -/
 def fastApplies {V : Type} (l : List (Version V)) : Bool :=
   -- `chain.len() <= 1` and `chain.last().is_none_or(|v| v.1 != VALUE_TYPE_MERGE)`.
@@ -493,7 +493,7 @@ def fastApplies {V : Type} (l : List (Version V)) : Bool :=
     | none => true
     | some v => v.vt != mergeT)
 
-/-- The read now, on the list: the fast path's answer (mod.rs:1906-1909)
+/-- The read now, on the list: the fast path's answer (mod.rs:1911-1914)
 when it applies, else the full path. -/
 def read {V E : Type} (merge : Option V → List V → Except E V) (l : List (Version V)) :
     -- The answer: a value, nothing, or the operator's failure.
@@ -567,7 +567,7 @@ theorem fullRead_vec {V E : Type} (merge : Option V → List V → Except E V)
   -- Mapping a reversed list is reversing the mapped list.
   simp only [fullRead, fullReadVec, List.map_reverse]
 
-/-- The full path as the code runs it on the in-place chain (mod.rs:1914-1946):
+/-- The full path as the code runs it on the in-place chain (mod.rs:1919-1950):
 `chain.last()`, `chain.len()`, `chain.iter().take(..)` and `chain.pop()`. -/
 def fullReadChain {V E : Type} (merge : Option V → List V → Except E V)
     -- The in-place chain, and the answer: a value, nothing, or the operator's failure.
@@ -583,7 +583,7 @@ def fullReadChain {V E : Type} (merge : Option V → List V → Except E V)
   -- The operator's result, as a found value.
   else (merge bt.1 operands).map some
 
-/-- The read as the code runs it on the in-place chain (mod.rs:1898-1946):
+/-- The read as the code runs it on the in-place chain (mod.rs:1903-1950):
 the fast path through `len`, `last` and `pop`, else the full path. -/
 def readChain {V E : Type} (merge : Option V → List V → Except E V)
     -- The in-place chain, and the answer: a value, nothing, or the operator's failure.

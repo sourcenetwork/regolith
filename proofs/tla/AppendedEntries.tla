@@ -84,17 +84,17 @@
 \*   | Appended(l)       | transaction/append.rs:252 Transaction::appended,    |
 \*   |                   | the reversal, over :315 Transaction::with_appended, |
 \*   |                   | the walk and the head_key filter (newest first)     |
-\*   | Withdraw(l, S)    | transaction/withdraw.rs:211                         |
+\*   | Withdraw(l, S)    | transaction/withdraw.rs:214                         |
 \*   |                   | Transaction::withdraw_appended: S is the places the |
 \*   |                   | caller's predicate accepted                         |
-\*   | Savepoint, mark   | transaction.rs:1774 set_savepoint, which keeps      |
+\*   | Savepoint, mark   | transaction.rs:1801 set_savepoint, which keeps      |
 \*   |                   | append.rs:350 appends_len                           |
-\*   | Rollback          | transaction.rs:1802 rollback_to_savepoint, which    |
+\*   | Rollback          | transaction.rs:1830 rollback_to_savepoint, which    |
 \*   |                   | calls append.rs:356 truncate_appends                |
 \*   | Commit, todo      | transaction/withdraw.rs:79 pending_in_order, then   |
-\*   |                   | engine/commit/append.rs:103 AppendOrder::number:    |
+\*   |                   | engine/commit/append.rs:104 AppendOrder::number:    |
 \*   |                   | the appends left, taken oldest first                |
-\*   | Number, store     | engine/commit/append.rs:136 number_appends: each    |
+\*   | Number, store     | engine/commit/append.rs:137 number_appends: each    |
 \*   |                   | append takes the log's next position                |
 \*   | Base              | the head each log has when the transaction commits  |
 \*   | told, saved,      | ghost: what appended returned at commit, and at the |

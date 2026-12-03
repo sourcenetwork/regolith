@@ -308,9 +308,9 @@
 \*       commit/turn_wait.rs:56).
 \*   nearMark[i]: order i was told its turn is near. The NEAR flag
 \*       (commit/descriptor.rs:365), set by wake_near's mark
-\*       (commit/pipeline.rs:812).
+\*       (commit/pipeline.rs:815).
 \*   owes[a]: thread a's commit is done and it still has to tell. drive's call
-\*       of wake_near once publish_upto says Published (commit/pipeline.rs:1073).
+\*       of wake_near once publish_upto says Published (commit/pipeline.rs:1076).
 \*   Lead: how far past the next order a thread's own must be before it parks
 \*       far from its turn. Turns::lead (commit/turn_wait.rs:73): LEAD
 \*       (commit/turn_wait.rs:41), and one more for every LEAD_PER_SLEEPER
@@ -321,7 +321,7 @@
 \*
 \*   EncodeStart(a, i), EncodeEnd(a): claim the encoding of a record nobody is
 \*       encoding, encode it, set FILLED and wake the parked. RegolithEngine::fill
-\*       (commit/write_unit.rs:581), called by drive (commit/pipeline.rs:1049) for
+\*       (commit/write_unit.rs:581), called by drive (commit/pipeline.rs:1052) for
 \*       the owner's own record, by the allocations (commit/allocate.rs:91), and
 \*       by bring_written for a record a thread needs that nobody is encoding
 \*       (commit/write_unit.rs:628); Descriptor::fill and its mark
@@ -330,7 +330,7 @@
 \*       hand finds the unit free with no note on it, encodes its record and goes
 \*       to write it by itself; StealStart then counts it in and looks again.
 \*       RegolithEngine::write_alone (commit/write_unit.rs:775), called by drive
-\*       and drive_nowait before the unit's way (commit/pipeline.rs:1029):
+\*       and drive_nowait before the unit's way (commit/pipeline.rs:1032):
 \*       WriteUnit::quiet (commit/write_unit.rs:213), one load; then fill and
 \*       copy_record. The unit does not see such writes, so several owners may
 \*       take the fast path at once, each writing its own record.
@@ -359,9 +359,9 @@
 \*       the note put back on a free unit.
 \*   PubHorizon(a), PubFrontier(a) with PublishesRun(a, p): the holder
 \*       publishes what its run made publishable before it wakes the run's owners
-\*       (WU7). publish_ready (commit/pipeline.rs:943), called after the let go
+\*       (WU7). publish_ready (commit/pipeline.rs:946), called after the let go
 \*       (commit/write_unit.rs:981); each order through publishable_slot and
-\*       publish_slot (commit/pipeline.rs:920), as every publisher does.
+\*       publish_slot (commit/pipeline.rs:923), as every publisher does.
 \*   ParkLook(a), ParkSleep(a): find the record in another's hands, then park
 \*       on it. bring_written's try_batch returns the claim it saw; park_on
 \*       (commit/write_unit.rs:736) then registers on the record
@@ -372,7 +372,7 @@
 \*   CopyOwn(a): a commit that waits for a sync finds its own record in
 \*       another's hands and copies it instead of sleeping on it. drive's
 \*       bring_written with Await::Copy for an Immediate slot
-\*       (commit/pipeline.rs:1063), the same path the round's holder takes.
+\*       (commit/pipeline.rs:1066), the same path the round's holder takes.
 \*   Timeout(a): the park's time runs out. park_timeout in Descriptor::park,
 \*       and out_of_patience (commit/write_unit.rs:708) saying yes.
 \*   StealStart(a): the copy after the patience. copy_record, through
@@ -380,13 +380,13 @@
 \*   WriteStart(a, i): the round's holder copies. sync_written calls
 \*       bring_written with Await::Copy (commit/round.rs:243).
 \*   Need(a): the record a thread needs next. drive's bring_written of its own
-\*       record (commit/pipeline.rs:1068), then publish_upto's of the next to
-\*       publish (commit/pipeline.rs:904).
+\*       record (commit/pipeline.rs:1071), then publish_upto's of the next to
+\*       publish (commit/pipeline.rs:907).
 \*   Usable, RunFrom, Firsts: which records a run takes. The `usable` test of
 \*       the scan and Run::take's same log, same epoch, offset that follows on.
 \*   Pass, Void, DecideNow, UnitRun with Named(i): a frontier pass names the
 \*       orders whose turn is now near. RegolithEngine::pass_decided
-\*       (commit/pipeline.rs:792): Ring::pass_decided (commit/ring.rs:246), then
+\*       (commit/pipeline.rs:795): Ring::pass_decided (commit/ring.rs:246), then
 \*       Turns::name (commit/turn_wait.rs:79); the void path and the ordered units
 \*       pass through the same function.
 \*   RbFinish with Named and its wakes: a rollback's jump names the orders
@@ -396,12 +396,12 @@
 \*   TurnPark(a): a blocking thread far from its turn, finding the next order
 \*       being decided by another (its DECIDING claim taken), parks on its own
 \*       order. help_decide (commit/pipeline.rs:422), then park_far
-\*       (commit/pipeline.rs:822): Turns::count_in (commit/turn_wait.rs:111),
+\*       (commit/pipeline.rs:825): Turns::count_in (commit/turn_wait.rs:111),
 \*       Descriptor::park with Turns::near (commit/turn_wait.rs:125) as its look.
 \*   TurnWake(a): the sleeper wakes: NEAR set, or TURN_PATIENCE passed; then
 \*       Turns::count_out and help_decide looks again.
 \*   WakeNear(a): a finished commit tells the named orders. wake_near
-\*       (commit/pipeline.rs:804): Turns::claim_told (commit/turn_wait.rs:92),
+\*       (commit/pipeline.rs:807): Turns::claim_told (commit/turn_wait.rs:92),
 \*       then mark(NEAR) on each order in the ring.
 \*   PubFrontier waking a told owner from turnAsleep: a blocking slot's
 \*       landing wakes whoever parked on it. Descriptor::land
