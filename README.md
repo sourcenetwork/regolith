@@ -276,6 +276,10 @@ the log's next position, dense from 1, and the entry, its once key and the head 
 written in the same atomic commit. Positions follow commit order, a transaction that
 aborts takes none, an append is never validated so it never conflicts (at every level, for
 both flavours), and an append whose once key already holds a position writes nothing.
+`Transaction::withdraw_appended(&log, |entry, once_key| ..)` takes back the pending appends
+its predicate accepts before the commit: they take no position and nothing is written for
+them, their once keys included, and the appends left stay dense. A rollback to a savepoint
+set before the withdrawal undoes it.
 `Transaction::truncate_log(&log, lo..=hi)` drops the entries at those positions in the same
 atomic commit and leaves the head alone, so positions keep counting from where they were.
 It refuses a range past the head the transaction reads, never conflicts (two truncates of
