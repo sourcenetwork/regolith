@@ -78,7 +78,7 @@
 \*   |  (fresh, head)   | head_of: the next position after the newest head, in   |
 \*   |                  | the ordered step                                       |
 \*   | vers, headVers   | the versions of each entry key and of the head key in  |
-\*   |                  | the memtables and tables (engine/mod.rs:2735           |
+\*   |                  | the memtables and tables (engine/mod.rs:2738           |
 \*   |                  | latest_version_in_view walks them newest first)        |
 \*   | Pin, ReadEntry,  | Db::snapshot, Snapshot::get: the newest version at or  |
 \*   |  VisibleAt       | below the snapshot's sequence                          |

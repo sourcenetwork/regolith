@@ -399,6 +399,15 @@ proves were synced refuses the open instead. Rot inside the last synced group of
 log cannot be told from a torn write, so it is dropped the same way: reported, never
 silent.
 
+A log write or sync that fails fails the commits it left unfinished, and the database goes
+on taking writes. Only a failure the engine cannot undo latches it: the failed records
+could not be cut back out of the log, the sync that seals or closes a log failed, or the
+rollback could not finish. From then on every write is refused with `Error::WalLatched`,
+which carries the failure that latched, until the database is reopened; reads go on. A
+write refused with it changed nothing. The write whose own failure latched is told that
+failure instead, and whether it committed is known only after the reopen.
+`Db::write_latch` reports the latch without a write.
+
 regolith 0.2 opens a database written by 0.1.x, and the open rewrites its log in format 2,
 which 0.1.x refuses to open: the upgrade from 0.1.x to 0.2 is one-way. A database a 0.1.x
 release left with tables of overlapping key ranges in one level opens on 0.2 too: the first

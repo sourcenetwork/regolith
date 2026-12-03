@@ -130,6 +130,29 @@ pub enum Error {
         /// The key id the provider returned no key for.
         id: crate::KeyId,
     },
+    /// The call was refused because an earlier write-ahead-log failure could
+    /// not be undone: failed commits could not be cut back out of the log, a
+    /// sync that sealed or closed the log failed, or the rollback of failed
+    /// commits could not finish. The database takes no write until it is
+    /// reopened, and reads go on. `source` is the failure that latched it,
+    /// the first one, with its kind and OS error code.
+    ///
+    /// A write refused with this variant (a put, a delete, a merge, a batch,
+    /// a transaction commit, an allocation, an ingest, a column-family
+    /// change) applied nothing: no operation of it reached the log or the
+    /// memtable, so it is not committed and a reopen will not show it. A
+    /// flush or a compaction refused with it changes no data a reader sees
+    /// either way. The call whose own failure latched the database is told
+    /// that failure, never this variant: its record may still be in the
+    /// log, and whether a reopen replays it is not known until then.
+    /// [`crate::Db::write_latch`] asks whether the database is latched
+    /// without a write.
+    #[error("write-ahead log left in an unknown state: {source}")]
+    WalLatched {
+        /// The log failure that latched the database.
+        #[source]
+        source: std::io::Error,
+    },
     /// An underlying I/O error from the filesystem or operating system.
     #[error("I/O error: {0}")]
     Io(#[source] std::io::Error),
@@ -184,6 +207,10 @@ impl std::fmt::Debug for Error {
             }
             Self::KeyProviderRequired => f.write_str("KeyProviderRequired"),
             Self::UnknownKey { id } => f.debug_struct("UnknownKey").field("id", id).finish(),
+            Self::WalLatched { source } => f
+                .debug_struct("WalLatched")
+                .field("source", source)
+                .finish(),
             Self::Io(source) => f.debug_tuple("Io").field(source).finish(),
         }
     }
@@ -234,6 +261,12 @@ impl Error {
                     source,
                 },
             ),
+            // Carried typed, under the kind of the failure that latched the
+            // log: a commit refused when it is decided reaches the caller as
+            // this variant, as a write refused at its call does.
+            Self::WalLatched { source } => {
+                std::io::Error::new(source.kind(), Self::WalLatched { source })
+            }
             Self::InvalidArgument(message) => {
                 std::io::Error::new(std::io::ErrorKind::InvalidInput, message)
             }
@@ -293,6 +326,9 @@ fn carried(err: &std::io::Error) -> Option<Error> {
             hazard,
             source: Error::clone_io(source),
         }),
+        Error::WalLatched { source } => Some(Error::WalLatched {
+            source: Error::clone_io(source),
+        }),
         _ => None,
     }
 }
@@ -350,6 +386,9 @@ impl Error {
             Self::WouldBlock(would_block) => Self::WouldBlock(would_block.clone()),
             Self::KeyProviderRequired => Self::KeyProviderRequired,
             Self::UnknownKey { id } => Self::UnknownKey { id: *id },
+            Self::WalLatched { source } => Self::WalLatched {
+                source: Self::clone_io(source),
+            },
             Self::Io(err) => Self::Io(Self::clone_io(err)),
         }
     }
@@ -446,6 +485,9 @@ mod tests {
                 hazard: "disk full",
                 source: std::io::Error::new(std::io::ErrorKind::StorageFull, "no space"),
             },
+            Error::WalLatched {
+                source: std::io::Error::other("the cut failed"),
+            },
         ] {
             let text = typed.to_string();
             let io = typed.into_io_error();
@@ -481,6 +523,42 @@ mod tests {
             back,
             Error::BackgroundFailed { job: "compaction", hazard: "disk full", source }
                 if source.kind() == std::io::ErrorKind::StorageFull
+        ));
+    }
+
+    /// A latch refusal keeps its variant and the latching failure's kind and
+    /// OS error code across the I/O boundary a commit's decision crosses, and
+    /// through the copy handed to a second reader of the same outcome.
+    #[test]
+    fn a_latch_refusal_crosses_an_io_error_with_its_source() {
+        let refusal = || Error::WalLatched {
+            source: std::io::Error::from_raw_os_error(5),
+        };
+        let os = std::io::Error::from_raw_os_error(5);
+        assert_eq!(
+            refusal().to_string(),
+            format!("write-ahead log left in an unknown state: {os}")
+        );
+        assert_eq!(
+            format!("{:?}", refusal()),
+            format!("WalLatched {{ source: {os:?} }}")
+        );
+        let io = refusal().into_io_error();
+        assert_eq!(io.kind(), os.kind());
+        assert!(Error::is_typed(&io));
+        for back in [
+            Error::from(Error::clone_io(&io)),
+            Error::from(io),
+            refusal().duplicate(),
+        ] {
+            assert!(
+                matches!(&back, Error::WalLatched { source } if source.raw_os_error() == Some(5)),
+                "{back:?}"
+            );
+        }
+        assert!(matches!(
+            crate::TransactionError::from(refusal().into_io_error()),
+            crate::TransactionError::Engine(Error::WalLatched { .. })
         ));
     }
 

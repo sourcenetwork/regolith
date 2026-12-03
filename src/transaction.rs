@@ -3365,14 +3365,13 @@ mod tests {
         let tx = db.begin(&TxnOptions::new());
         tx.put(b"txn", b"v").unwrap();
         match tx.commit() {
-            Err(TransactionError::Engine(Error::Io(e))) => {
+            Err(TransactionError::Engine(Error::WalLatched { source })) => {
                 assert!(
-                    e.to_string()
-                        .contains("write-ahead log left in an unknown state"),
-                    "expected the WAL failure reason, got: {e}"
+                    source.to_string().contains("injected"),
+                    "expected the WAL failure reason, got: {source}"
                 );
             }
-            other => panic!("expected an Engine(Io) WAL failure, got {other:?}"),
+            other => panic!("expected an Engine(WalLatched) refusal, got {other:?}"),
         }
     }
 
