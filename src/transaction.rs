@@ -148,8 +148,7 @@ use crate::conflict::RedactedKey;
 use crate::engine::commit::EarlyWrite;
 use crate::engine::io::scope::Scope;
 use crate::engine::{
-    CommitOutcome, ConflictKey, PendingAppend, ReadRule, RegolithEngine, TxnCommit, ValidationSet,
-    callback,
+    CommitOutcome, ConflictKey, ReadRule, RegolithEngine, TxnCommit, ValidationSet, callback,
 };
 use crate::{Access, Conflict, Db, DbSlice, Error, Options, QueueId, ReadMode, Result};
 
@@ -177,6 +176,7 @@ mod scan_range;
 mod truncate;
 mod txn_options;
 mod validated_range;
+mod withdraw;
 mod write_buffer;
 pub use callbacks::{AbortReason, CommitInfo, TransactionHooks};
 use callbacks::{Callbacks, Prepare};
@@ -191,6 +191,7 @@ pub use retry::{RetryPolicy, TransactError, ready};
 use scan_range::ScanRun;
 pub use txn_options::TxnOptions;
 use validated_range::RangeRecord;
+use withdraw::Queued;
 use write_buffer::{Write, fold_merges, read_buffered, settle};
 
 /// Default lock-acquisition timeout for [`TransactionDb`] when the
@@ -1016,8 +1017,9 @@ pub struct Transaction {
     /// in the transaction can read them. Allocated by the first `append`, and
     /// boxed for the reason `scan_runs` is: a transaction that never appends
     /// pays nothing for it. A buffer rather than a queue so a savepoint can
-    /// take the appends made after it back.
-    appends: OnceLock<Box<TxnBuffer<(), PendingAppend>>>,
+    /// take the appends made after it back. A withdrawal is an entry of it
+    /// too (`withdraw.rs`), so the same savepoint takes that back.
+    appends: OnceLock<Box<TxnBuffer<(), Queued>>>,
     /// The `bounded_add` and `bounded_sub` calls, by key. Not part of
     /// `writes`: what a count becomes is decided when the commit is ordered.
     /// Allocated by the first such call, and boxed as `appends` is. A buffer
@@ -2135,10 +2137,7 @@ impl Transaction {
             fold_merges(&mut merges, op, self.engine.max_value_size());
         }
         let appends = self.appends.take().map_or_else(Vec::new, |mut buffer| {
-            // Newest first out of the buffer; the commit wants the order made.
-            let mut made = buffer.drain();
-            made.reverse();
-            made.into_iter().map(|(_, append)| append).collect()
+            withdraw::pending_in_order(&mut buffer)
         });
         let counts = self
             .counts

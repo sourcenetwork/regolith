@@ -59,7 +59,7 @@
 \*   |------------------|--------------------------------------------------------|
 \*   | Begin, snap      | transaction.rs:394 and :511, register_snapshot_at_     |
 \*   |                  | horizon: the snapshot_seq every read is served at      |
-\*   | AppendOp         | transaction/append.rs:146 Transaction::append: queued  |
+\*   | AppendOp         | transaction/append.rs:150 Transaction::append: queued  |
 \*   |                  | only, numbered at commit                               |
 \*   | TruncateOp       | transaction/truncate.rs:229 Transaction::truncate_log  |
 \*   | HeadAt(snap[w])  | truncate.rs:259 read_log_head: an unrecorded read at   |
@@ -67,7 +67,7 @@
 \*   | the guard        | truncate.rs:240 `end > head` -> Error::InvalidArgument |
 \*   | dels             | truncate.rs:250 the Write::Delete of each entry key in |
 \*   |                  | the write buffer (`self.writes`)                       |
-\*   | Rollback         | transaction.rs:1822 rollback_to_savepoint, callbacks.  |
+\*   | Rollback         | transaction.rs:1802 rollback_to_savepoint, callbacks.  |
 \*   |                  | rs:628 roll_back_to: the buffer shrinks to the mark    |
 \*   | Commit, conflict | engine/commit/txn.rs:275 the write loop calling        |
 \*   |  test (clash)    | check_write, engine/commit/write_check.rs:47: a newer  |
@@ -85,8 +85,8 @@
 \*   | Compact, Floor   | engine/compaction/ keeps the newest version at or      |
 \*   |                  | below the oldest live snapshot, engine/snapshot_       |
 \*   |                  | registry.rs:321 oldest_live_seq                        |
-\*   | PlainPut         | transaction.rs:1589 Transaction::put, refused by       |
-\*   |                  | transaction/append.rs:328 refuse_log_key               |
+\*   | PlainPut         | transaction.rs:1570 Transaction::put, refused by       |
+\*   |                  | transaction/append.rs:334 refuse_log_key               |
 \*   | hist, wanted,    | ghost: the log as of each sequence, what the caller    |
 \*   |  got, conflicted | still wants dropped, what the commit dropped, whether  |
 \*   |                  | a commit conflicted; no Rust counterpart               |

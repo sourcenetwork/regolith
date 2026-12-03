@@ -440,9 +440,25 @@ where
         K: core::borrow::Borrow<Q>,
         Q: Hash + Eq + ?Sized,
     {
+        self.walk_chain_placed(key, |_, value| visit(value));
+    }
+
+    /// [`Self::walk_chain`], handing `visit` each value's place in the whole
+    /// list as well: 0 for the oldest entry buffered and one more for each
+    /// newer one, whatever its key. A place names one entry for as long as
+    /// the entry is listed: `truncate` takes the highest places off, and an
+    /// insert after it reuses them.
+    pub(crate) fn walk_chain_placed<'a, Q>(
+        &'a self,
+        key: &Q,
+        mut visit: impl FnMut(usize, &'a V) -> ControlFlow<()>,
+    ) where
+        K: core::borrow::Borrow<Q>,
+        Q: Hash + Eq + ?Sized,
+    {
         let mut node = self.newest(key);
         while let Some(current) = node {
-            if visit(&current.value).is_break() {
+            if visit(current.order, &current.value).is_break() {
                 return;
             }
             // SAFETY: `older` answers null or a listed node, which outlives this borrow.
@@ -608,6 +624,28 @@ mod repeated_key_tests {
         assert!(!buffer.may_have_repeated_keys());
         buffer.insert(32, 32);
         assert!(buffer.may_have_repeated_keys());
+    }
+
+    /// A place counts from the oldest entry, across keys, and a truncate
+    /// hands the places it took to the inserts that follow.
+    #[test]
+    fn places_count_from_the_oldest_entry_and_are_reused_after_a_truncate() {
+        let places = |buffer: &TxnBuffer<(), u8>| {
+            let mut seen = Vec::new();
+            buffer.walk_chain_placed(&(), |place, value| {
+                seen.push((place, *value));
+                std::ops::ControlFlow::Continue(())
+            });
+            seen
+        };
+        let mut buffer = TxnBuffer::new(0);
+        for value in [10, 11, 12] {
+            buffer.insert((), value);
+        }
+        assert_eq!(places(&buffer), [(2, 12), (1, 11), (0, 10)]);
+        buffer.truncate(1);
+        buffer.insert((), 13);
+        assert_eq!(places(&buffer), [(1, 13), (0, 10)]);
     }
 
     #[test]

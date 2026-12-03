@@ -56,12 +56,13 @@ use super::claim::Claim;
 use super::exclusive::Exclusive;
 use super::in_place::{BeforeCommit, OnAbort, OnCommit};
 use super::queue::Queue;
+use super::withdraw::Queued;
 use super::{
     CommitReceipt, Conflict, Error, IsolationLevel, Savepoint, Transaction, TransactionError,
     TxResult, Write,
 };
+use crate::engine::RegolithEngine;
 use crate::engine::callback::{InCommit, contain};
-use crate::engine::{PendingAppend, RegolithEngine};
 
 /// Why a transaction ended without committing, as its
 /// [`Transaction::on_abort`] callbacks and [`TransactionHooks::on_abort`] see
@@ -295,7 +296,7 @@ struct Undo {
     counts_len: usize,
     /// The entries the rollback took, newest first.
     writes: Vec<(Vec<u8>, Write)>,
-    appends: Vec<((), PendingAppend)>,
+    appends: Vec<((), Queued)>,
     counts: Vec<(Vec<u8>, Step)>,
 }
 
@@ -663,7 +664,7 @@ impl Transaction {
         &mut self,
         savepoint: Savepoint,
         writes: Vec<(Vec<u8>, Write)>,
-        appends: Vec<((), PendingAppend)>,
+        appends: Vec<((), Queued)>,
         counts: Vec<(Vec<u8>, Step)>,
     ) {
         let undo = Undo {

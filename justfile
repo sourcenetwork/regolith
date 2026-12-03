@@ -1195,6 +1195,18 @@ tla:
     check MC_AppendedEntries_Red_NewestFirst           RED INV_AppendedIsCommitOrder
     check MC_AppendedEntries_Red_OtherLog              RED INV_AppendedIsCommitOrder
     check MC_AppendedEntries_Red_RollbackKeeps         RED INV_RollbackRestores
+    # Taking appends back (Transaction::withdraw_appended): a withdrawal is
+    # a note on the same queue naming places, so it takes exactly what it
+    # names, an append made after it is kept, the commit numbers only what
+    # is left, and a rollback that drops the note brings its appends back.
+    # Lean: Regolith/Appended.lean, live_push_append, withdraw_takes_named,
+    # withdraw_keeps_unnamed, live_after_rollback and the RED
+    # note_outliving_rollback_hides.
+    check MC_AppendedEntries_Green_Withdrawals         GREEN
+    check MC_AppendedEntries_Red_NumbersWithdrawn      RED INV_AppendedIsCommitOrder
+    check MC_AppendedEntries_Red_NoteOutlivesRollback  RED INV_RollbackRestores
+    check MC_AppendedEntries_Red_PlaceFromNewest       RED INV_AppendAdds
+    check MC_AppendedEntries_Red_WithdrawAllLogs       RED INV_WithdrawTakes
     # A bounded count (Transaction::bounded_add, bounded_sub): the commit
     # decides each count in its turn of the ordered step, from the count the
     # commits before it left, so the count never passes its bound, equals
