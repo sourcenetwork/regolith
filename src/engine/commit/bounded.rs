@@ -28,11 +28,8 @@ use std::io;
 use super::super::memtable::MemTable;
 use super::super::wal::RecordLen;
 use super::super::{ReadView, RegolithEngine};
-use crate::column_family::{DEFAULT_CF_ID, prefix_key};
+use crate::column_family::{CF_PREFIX_LEN, DEFAULT_CF_ID, prefix_key};
 use crate::{Error, WriteBatchOp};
-
-/// Length of the column-family prefix on the keys the engine stores.
-const CF_PREFIX_LEN: usize = 4;
 
 /// One count a transaction's commit changes: the key, as the caller wrote
 /// it, the commit's net change, never zero, and the bound a net increase
@@ -47,6 +44,12 @@ pub(crate) struct PendingCount {
 /// What `held` becomes under `delta` and `bound`: the new count, or why the
 /// change is refused. An increase must end at or below `bound`; a decrease
 /// is held to no bound and must not pass zero.
+///
+/// The call's early check and the commit both decide here, so both refusals
+/// read alike and differ in what they were handed: the call passes the count
+/// as the transaction reads it and one call's change, the commit the count
+/// every earlier commit left and the transaction's net change. `added` is
+/// `delta`, `u64::MAX` when it is larger.
 pub(crate) fn settle_count(held: u64, delta: i128, bound: u64) -> Result<u64, Error> {
     let next = i128::from(held) + delta;
     if delta > 0 && next > i128::from(bound) {
@@ -68,12 +71,21 @@ impl RegolithEngine {
     /// Decides one commit's `counts` against `view` and pushes the put that
     /// writes each new count onto `ops`. On error the commit changes no
     /// count, and the caller drops it with whatever `ops` holds.
+    ///
+    /// `counts` names each key once (`net_changes` hands them over in key
+    /// order): every count is read from `view`, which holds none of the puts
+    /// pushed here, so a key named twice would be decided twice from the
+    /// same number.
     pub(super) fn decide_counts(
         &self,
         view: &ReadView,
         counts: &[PendingCount],
         ops: &mut Vec<WriteBatchOp>,
     ) -> io::Result<()> {
+        debug_assert!(
+            counts.windows(2).all(|pair| pair[0].key < pair[1].key),
+            "a commit's counts are one per key, in key order"
+        );
         for count in counts {
             let key = prefix_key(DEFAULT_CF_ID, &count.key);
             let held = self.read_u64_in_view(&key, view)?.unwrap_or(0);

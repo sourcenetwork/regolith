@@ -1,8 +1,8 @@
 //! Reading a position or a counter in the ordered step.
 //!
-//! A log head, a once key and an allocation counter all hold a `u64` as eight
-//! big-endian bytes, and the ordered step reads each from the view it is
-//! committing against. There is no cache in front of the read: a group that
+//! A log head, a once key, an allocation counter and a bounded count all hold
+//! a `u64` as eight big-endian bytes, and the ordered step reads each from
+//! the view it is committing against. There is no cache in front of the read: a group that
 //! fails leaves nothing behind that a later group could trust.
 
 use std::io;
@@ -30,8 +30,9 @@ impl RegolithEngine {
                     io::Error::new(
                         io::ErrorKind::InvalidInput,
                         format!(
-                            "a log head, once key or allocation counter holds {} bytes where \
-                             an 8-byte big-endian number is required; something else wrote it",
+                            "a log head, once key, allocation counter or bounded count holds \
+                             {} bytes where an 8-byte big-endian number is required; something \
+                             else wrote it",
                             value.len()
                         ),
                     )

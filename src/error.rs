@@ -104,7 +104,9 @@ pub enum Error {
         source: std::io::Error,
     },
     /// A transaction put, deleted or merged a key that its installed
-    /// [`crate::KeyClassifier`] declares [`crate::KeyClass::Log`]. Only
+    /// [`crate::KeyClassifier`] declares [`crate::KeyClass::Log`], or kept a
+    /// bounded count under it ([`crate::Transaction::bounded_add`],
+    /// [`crate::Transaction::bounded_sub`]). Only
     /// [`crate::Transaction::append`] writes the keys of a commit-ordered log.
     #[error("this key belongs to a commit-ordered log; write it with append")]
     LogKeyWrite,
@@ -144,11 +146,16 @@ pub enum Error {
         "a bounded count holds {count} and cannot take {added} more within its bound of {bound}"
     )]
     BoundExceeded {
-        /// The count the refusal was decided against.
+        /// The count the refusal was decided against: as the transaction
+        /// reads it, from the call; as every earlier commit left it, from
+        /// the commit.
         count: u64,
-        /// What the call or the commit would have added to it.
+        /// What would have been added to it: the call's `n`, or the
+        /// commit's net increase on the key (`u64::MAX` when it is larger).
         added: u64,
-        /// The bound the sum would have passed.
+        /// The bound the sum would have passed: the smallest the
+        /// transaction's `bounded_add` calls on the key gave, this call's
+        /// included.
         bound: u64,
     },
     /// The call was refused because an earlier write-ahead-log failure could

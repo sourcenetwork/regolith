@@ -1212,10 +1212,14 @@ tla:
     # commits before it left, so the count never passes its bound, equals
     # what the committed writes hold, and is logged in their record; the
     # call checks early against the transaction's snapshot and its own
-    # changes. Lean: Regolith/BoundedCount.lean, settle_is_the_sum,
+    # changes; and a commit that changes a count conflicts on a write
+    # another commit already made, where one with no count is let through.
+    # Lean: Regolith/BoundedCount.lean, settle_is_the_sum,
     # settle_within_bound, commits_keep_count_equal_pile,
-    # commits_stay_within_bound, rollback_restores_net, alone_commit_passes
-    # and the REDs early_only_passes_the_bound, from_snapshot_loses_a_commit.
+    # commits_stay_within_bound, rollback_restores_net, alone_commit_passes,
+    # repeat_conflicts_keeps_count_equal_pile and the REDs
+    # early_only_passes_the_bound, from_snapshot_loses_a_commit,
+    # elided_repeat_counts_twice.
     spec=BoundedCount
     check MC_BoundedCount_Green                        GREEN
     check MC_BoundedCount_Green_Three                  GREEN
@@ -1226,6 +1230,7 @@ tla:
     check MC_BoundedCount_Red_RollbackKeeps            RED INV_RollbackRestores
     check MC_BoundedCount_Red_SeparateRecords          RED INV_CrashAtomic
     check MC_BoundedCount_Red_EarlyIgnoresOwn          RED INV_RefusedOnlyAfterARace
+    check MC_BoundedCount_Red_ElidesCounted            RED INV_CountIsPile
     # Phase 7 integration: with no worker and inline compaction on, no
     # stopped writer waits on a relief nobody runs. Every piece of progress
     # lands the stall's unit (relief handed back), a contended writer reads

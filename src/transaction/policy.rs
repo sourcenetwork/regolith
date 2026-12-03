@@ -110,9 +110,9 @@ pub enum KeyClass {
     ///   prefix of it, less the positions a commit at or before its snapshot
     ///   truncated, and entries appended or truncated later are not a
     ///   conflict.
-    /// - A `put`, `delete` or `merge` of the key is refused with
-    ///   [`crate::Error::LogKeyWrite`] when it is called, and nothing is
-    ///   buffered.
+    /// - A `put`, `delete`, `merge`, `bounded_add` or `bounded_sub` of the
+    ///   key is refused with [`crate::Error::LogKeyWrite`] when it is
+    ///   called, and nothing is buffered.
     /// - `append` checks that the layout's head and entry keys and the
     ///   `once_key` are all declared `Log`, and refuses the call with
     ///   [`crate::Error::InvalidArgument`] when one is not.

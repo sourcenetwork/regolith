@@ -143,7 +143,10 @@ impl Transaction {
     /// It takes nothing back that a commit already wrote: an entry at a
     /// position is dropped with [`Transaction::truncate_log`], and a once
     /// key a commit wrote stays. It gives no position and reads nothing of
-    /// the log.
+    /// the log. It takes back no other effect of the transaction either: a
+    /// [`Transaction::bounded_add`] made for a withdrawn append stays queued
+    /// until the caller subtracts it or rolls back to a savepoint set before
+    /// both.
     ///
     /// # Misuse
     ///

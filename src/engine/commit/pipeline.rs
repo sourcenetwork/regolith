@@ -667,7 +667,10 @@ impl RegolithEngine {
             }
             hook::at(hook::Stage::Validate);
             let view = self.view.load();
-            let fate = match self.validate(&txn.checks, &txn.ops, &txn.early, &view, ceiling)? {
+            let counted = !txn.counts.is_empty();
+            let verdict =
+                self.validate(&txn.checks, &txn.ops, &txn.early, &view, ceiling, counted)?;
+            let fate = match verdict {
                 Verdict::Conflict(conflict) => return Ok((Fate::Conflict(conflict), None)),
                 Verdict::Accept {
                     merges_commuted,

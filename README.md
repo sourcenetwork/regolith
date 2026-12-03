@@ -296,7 +296,12 @@ the commit's own record, or fails the commit with `Error::BoundExceeded` and app
 nothing. A change is never validated, so transactions that change one count never conflict
 while there is room, and the call itself answers early, from the transaction's snapshot and
 its own changes, with nothing buffered when it refuses. `Transaction::bounded_count(key)`
-reads the count without recording the read.
+reads the count without recording the read. A commit that changes a count conflicts on a
+key it writes that a commit after its snapshot also wrote, even with the same bytes, so two
+transactions that count the same write do not both commit. Counts are decided before appends are
+numbered, so a commit refused for its count takes no log position, and
+`withdraw_appended` takes back appends only: the caller subtracts for an append it had
+counted.
 
 A transaction reads its own puts, deletes and merges in the order it made them, and the
 commit applies them in that order: an operand applies to the put or delete before it, and a

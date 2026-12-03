@@ -33,7 +33,8 @@
 \*   - the count passes the bound (INV_Bound);
 \*   - the count differs from the number of things in the pile, because a
 \*     change of a transaction that did not commit was counted, a change was
-\*     lost, or a count was pushed below zero and clamped (INV_CountIsPile);
+\*     lost, a count was pushed below zero and clamped, or a commit counted
+\*     a write that another commit had already made (INV_CountIsPile);
 \*   - a rollback to a savepoint keeps a change made after it
 \*     (INV_RollbackRestores);
 \*   - after a crash that keeps only the first part of the log, the count on
@@ -42,35 +43,41 @@
 \*     refused at its commit (INV_RefusedOnlyAfterARace).
 \*
 \* The arithmetic for any numbers is proved in
-\* proofs/lean/Regolith/BoundedCount.lean: settle_within_bound,
-\* settle_never_negative, commits_keep_count_equal_pile, rollback_restores_net
-\* and alone_commit_passes. TLC checks the interleavings.
+\* proofs/lean/Regolith/BoundedCount.lean: settle_is_the_sum,
+\* settle_within_bound, commits_keep_count_equal_pile, rollback_restores_net,
+\* alone_commit_passes and repeat_conflicts_keeps_count_equal_pile. TLC checks
+\* the interleavings.
 \*
 \* WHAT IS MODELLED, and the code each piece mirrors (src/ unless named):
 \*   | Model             | Rust                                                |
 \*   |-------------------|-----------------------------------------------------|
 \*   | count             | the 8-byte value under the count's key, as the view |
 \*   |                   | of the ordered step reads it: engine/commit/        |
-\*   |                   | bounded.rs:71 decide_counts, read_u64_in_view       |
+\*   |                   | bounded.rs:79 decide_counts, read_u64_in_view       |
 \*   | pile              | the caller's own writes that the count counts,      |
 \*   |                   | which ride in the same commit (TxnRequest.ops)      |
 \*   | snap[t]           | the count at the transaction's snapshot:            |
-\*   |                   | transaction/bounded.rs:232 read_count               |
+\*   |                   | transaction/bounded.rs:299 read_count               |
 \*   | steps[t]          | transaction.rs `counts` (TxnBuffer<Vec<u8>, Step>), |
-\*   |                   | summed by transaction/bounded.rs:257 queued_change  |
-\*   | Add(t, n)         | transaction/bounded.rs:151 Transaction::bounded_add |
-\*   |                   | through :214 change_count, the early check          |
-\*   | Sub(t, n)         | transaction/bounded.rs:181 Transaction::bounded_sub |
-\*   | Savepoint, mark   | transaction.rs:1793 set_savepoint, which keeps      |
-\*   |                   | transaction/bounded.rs:276 counts_len               |
-\*   | Rollback          | transaction.rs:1822 rollback_to_savepoint, which    |
-\*   |                   | calls transaction/bounded.rs:282 truncate_counts    |
+\*   |                   | summed by transaction/bounded.rs:326 queued_change  |
+\*   | Add(t, n)         | transaction/bounded.rs:210 Transaction::bounded_add |
+\*   |                   | through :280 change_count, the early check          |
+\*   | Sub(t, n)         | transaction/bounded.rs:243 Transaction::bounded_sub |
+\*   | Savepoint, mark   | transaction.rs:1801 set_savepoint, which keeps      |
+\*   |                   | transaction/bounded.rs:345 counts_len               |
+\*   | Rollback          | transaction.rs:1830 rollback_to_savepoint, which    |
+\*   |                   | calls transaction/bounded.rs:351 truncate_counts    |
 \*   | Commit(t)         | transaction/bounded.rs:32 net_changes, then the     |
 \*   |                   | ordered step: engine/commit/pipeline.rs:648         |
-\*   |                   | decide_txn calling :691 decide_counts               |
-\*   | Settle            | engine/commit/bounded.rs:50 settle_count            |
-\*   | Abort(t)          | transaction.rs:2090 Transaction::rollback, a drop,  |
+\*   |                   | decide_txn calling :694 decide_counts               |
+\*   | Settle            | engine/commit/bounded.rs:53 settle_count            |
+\*   | Abort(t)          | transaction.rs:2098 Transaction::rollback, a drop,  |
 \*   |                   | or a commit that fails validation                   |
+\*   | CommitRepeat(t)   | a commit whose counted writes store what their keys |
+\*   |                   | already hold: engine/commit/txn.rs:134 validate,    |
+\*   |                   | with `counted` set (engine/commit/pipeline.rs:670), |
+\*   |                   | takes the conflict where a commit with no count is  |
+\*   |                   | let through (engine/commit/write_check.rs:86)       |
 \*   | log               | the write-ahead log: one record per commit, holding |
 \*   |                   | the count's put and the transaction's other writes  |
 \*   |                   | (decide_txn's `added` joined to the request's ops)  |
@@ -83,7 +90,9 @@
 \*   |                   | race_for_the_last_room_applies_nothing, concurrent_ |
 \*   |                   | writers_fill_the_bound_exactly_and_drain_it         |
 \*   | INV_CountIsPile   | a_transaction_that_does_not_commit_changes_no_count,|
-\*   |                   | a_decrease_makes_room_and_never_passes_zero         |
+\*   |                   | a_decrease_makes_room_and_never_passes_zero,        |
+\*   |                   | a_write_another_commit_already_made_conflicts_      |
+\*   |                   | beside_a_count_change                               |
 \*   | INV_Rollback...   | a_savepoint_rollback_drops_the_changes_made_after_it|
 \*   | INV_CrashAtomic   | a_reopen_finds_the_count_equal_to_the_entries_it_   |
 \*   |                   | counts; tests/append_allocate_power_loss.rs         |
@@ -95,6 +104,19 @@
 \*   - Several counts: each key is decided on its own, from its own value.
 \*   - Validation of the transaction's reads: a commit that fails it reaches
 \*     the ordered step's count decision never, which is Abort here.
+\*   - The keys the pile is made of: a transaction's counted writes either
+\*     change the pile by its net, or repeat what another commit wrote since
+\*     it began and change nothing (CommitRepeat). Which keys, and how a
+\*     write is judged a repeat, is RepeatableReadCommit.tla's Elided; no
+\*     transaction there changes a count, so its rule stands as it is.
+\*   - A key that holds a log's head or once key: bounded_add and bounded_sub
+\*     refuse it where put does (transaction/bounded.rs:280 change_count
+\*     calling refuse_log_key), which is LogTruncate.tla's PlainPut and its
+\*     RED OpenKeys.
+\*   - Appends beside a count: the count is decided before the appends are
+\*     numbered (engine/commit/pipeline.rs:694), so a refused commit is Abort
+\*     for AppendedEntries.tla and CommitOrderedAppend.tla, and a withdrawal
+\*     (Transaction::withdraw_appended) touches the append queue only.
 \*   - Different bounds in one transaction: the commit holds the net increase
 \*     to the smallest, so one bound stands for it. The test
 \*     a_transaction_is_decided_on_its_net_change pins the smallest.
@@ -128,6 +150,9 @@
 \*   MC_BoundedCount_Red_EarlyIgnoresOwn    the call forgets the
 \*                                          transaction's own changes:
 \*                                          INV_RefusedOnlyAfterARace.
+\*   MC_BoundedCount_Red_ElidesCounted      a commit whose counted writes
+\*                                          another commit already made is
+\*                                          let through: INV_CountIsPile.
 
 \* Numbers, sequences and negative numbers.
 EXTENDS Naturals, Integers, Sequences
@@ -149,7 +174,7 @@ CONSTANTS
 
 \* The bug names this model knows.
 ASSUME Mutant \in {"none", "EarlyOnly", "FromSnapshot", "CountsAborted", "ClampAtZero",
-                   "RollbackKeeps", "SeparateRecords", "EarlyIgnoresOwn"}
+                   "RollbackKeeps", "SeparateRecords", "EarlyIgnoresOwn", "ElidesCounted"}
 
 \* The state that changes from step to step.
 VARIABLES
@@ -425,6 +450,30 @@ Abort(t) ==
   \* Nothing else changes.
   /\ UNCHANGED <<pile, snap, steps, calls, mark, log, saved, raced, lonely>>
 
+\* Transaction t commits, and the writes it counts are ones another commit
+\* made since t began: two drains deleted the same entries, or two writers
+\* put the same entry. Its writes store what their keys already hold, so
+\* they change nothing. The real code makes that a conflict for a commit
+\* that changes a count: nothing of t is applied. The bug lets the writes
+\* through as it does for a commit with no count, and the count moves alone.
+CommitRepeat(t) ==
+  \* It is open.
+  /\ phase[t] = "open"
+  \* Another commit changed the count, and so wrote, since t began.
+  /\ raced[t]
+  \* It changes the count: a commit with no count change is not this step.
+  /\ Net(t) # 0
+  \* It is done.
+  /\ phase' = [phase EXCEPT ![t] = "done"]
+  \* The bug applies the change to the count when the decision accepts it.
+  /\ count' = IF Mutant = "ElidesCounted" /\ ~OverBound(t) /\ ~UnderZero(t) THEN NewCount(t)
+              \* The real code conflicts and leaves the count alone.
+              ELSE count
+  \* This is not a rollback.
+  /\ rolled' = "none"
+  \* Nothing else changes: the pile is as the other commit left it.
+  /\ UNCHANGED <<pile, snap, steps, calls, mark, log, saved, raced, lonely>>
+
 \* Any one step.
 Next ==
   \* Some transaction takes a step.
@@ -443,6 +492,8 @@ Next ==
     \/ CommitAccepted(t)
     \* Its commit is refused.
     \/ CommitRefused(t)
+    \* Its commit repeats writes another commit made.
+    \/ CommitRepeat(t)
     \* It ends without committing.
     \/ Abort(t)
 

@@ -1029,6 +1029,9 @@ ReadDecider(r) ==
 \* batch carries; Red_PutMergeElides shows that line only without it. In the
 \* later workloads leaving it out only allows more elisions; every GREEN
 \* config was also run with it, and stays GREEN.
+\* A commit that changes a bounded count is never elided (validate's
+\* `counted`, src/engine/commit/txn.rs). No transaction here changes one;
+\* BoundedCount.tla has that commit as CommitRepeat, with RED ElidesCounted.
 Elided(t, k) ==
   \* The write would store exactly what the key holds now,
   /\ intended[t][k] = store[k]

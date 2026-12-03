@@ -4,7 +4,8 @@
 This file backs `proofs/tla/BoundedCount.tla`, invariants `INV_Bound`,
 `INV_CountIsPile`, `INV_RollbackRestores` and `INV_RefusedOnlyAfterARace`
 (configurations `MC_BoundedCount_Green*`), and the REDs
-`MC_BoundedCount_Red_EarlyOnly` and `MC_BoundedCount_Red_FromSnapshot`.
+`MC_BoundedCount_Red_EarlyOnly`, `MC_BoundedCount_Red_FromSnapshot` and
+`MC_BoundedCount_Red_ElidesCounted`.
 
 ## The story, for a reader who has never seen the code
 
@@ -41,8 +42,11 @@ numbers:
 7. `checked_add_keeps_range`, `checked_sub_keeps_range` and
    `alone_commit_passes`: a transaction whose calls all passed their early
    check commits when no other commit changed the count meanwhile.
-8. `early_only_passes_the_bound` and `from_snapshot_loses_a_commit`: REDs as
-   concrete counterexamples.
+8. `repeat_conflicts_keeps_count_equal_pile`: a commit whose counted writes
+   another commit already made conflicts, and so leaves the count equal to
+   the pile.
+9. `early_only_passes_the_bound`, `from_snapshot_loses_a_commit` and
+   `elided_repeat_counts_twice`: REDs as concrete counterexamples.
 
 How to read the Lean: `def` defines a function, `theorem` states a fact and
 its proof follows `:= by`. Lines starting with `--` are comments. `Nat` is a
@@ -283,6 +287,43 @@ theorem alone_commit_passes (snap bound : Nat) (q : List Int)
   have h2 : ¬((snap : Int) + net q < 0) := by omega
   -- Open the definition and take the last branch.
   simp only [settle, h1, h2, ite_false]
+
+/-- A commit whose counted writes repeat what another commit already wrote:
+they store what their keys hold, so the pile does not change. With `elide`
+false, the real code, the commit conflicts and applies nothing. With `elide`
+true, the bug, the writes are let through as for a commit that changes no
+count, and the count is decided as for any commit. Mirrors `validate` with
+`counted` in src/engine/commit/txn.rs. -/
+def commitRepeat (elide : Bool) (bound : Nat) (s : State) (delta : Int) : State :=
+  -- The real code: a conflict, nothing applied.
+  if elide = false then s
+  -- The bug: decide the count from the committed one.
+  else match settle s.1 delta bound with
+    -- Accepted: the count moves, and the pile stays as the other commit left it.
+    | some next => (next, s.2)
+    -- Refused: nothing is applied.
+    | none => s
+
+/-- A commit that repeats another commit's writes conflicts, and so keeps the
+count equal to the pile. -/
+theorem repeat_conflicts_keeps_count_equal_pile (bound : Nat) (s : State) (delta : Int)
+    -- The count is the pile before.
+    (h : (s.1 : Int) = s.2) :
+    -- The statement: the count is the pile after.
+    ((commitRepeat false bound s delta).1 : Int) = (commitRepeat false bound s delta).2 := by
+  -- The real code applies nothing, so the state is the one before.
+  simpa [commitRepeat] using h
+
+/-- RED: a commit that changes a count is let through when its writes store
+what their keys already hold. With a bound of 5, two transactions put the
+same entry and each queue `+1`. The first commit leaves a count of 1 and a
+pile of 1. The second's put changes nothing; let through, its change takes
+the count to 2 while the pile holds 1. -/
+theorem elided_repeat_counts_twice :
+    -- The statement: after the first commit and the repeat, the count is 2 and the pile 1.
+    commitRepeat true 5 (commit 5 (0, 0) 1) 1 = (2, 1) := by
+  -- Evaluate both commits.
+  decide
 
 /-- RED: a commit that trusts the early answers. With a bound of 2 and a
 count of 0, two transactions are each told `+2` fits. The real second commit

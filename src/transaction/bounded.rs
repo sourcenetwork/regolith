@@ -75,9 +75,22 @@ impl Transaction {
     ///   common, all commit while there is room. This holds at every
     ///   isolation level, for an optimistic and a pessimistic transaction
     ///   alike; the call takes no lock.
+    /// - **A write is counted once.** An optimistic commit that changes no
+    ///   count is let through when a key it wrote without reading it was
+    ///   written by a commit after its snapshot and already holds the bytes
+    ///   it writes. A commit that changes a count is not: it conflicts on
+    ///   that key, as it would had the bytes differed.
+    ///   Such a write changed nothing, so its count change would count a
+    ///   second time what the other commit counted: of two transactions that
+    ///   delete the same entries and subtract for them, or put the same
+    ///   entry and add for it, the second to commit conflicts and can run
+    ///   again. A transaction whose changes to a count cancel changes no
+    ///   count and is validated as it always was. The limits of this are
+    ///   under Preconditions.
     /// - **Refused early.** The call itself checks the count as this
-    ///   transaction reads it (at its snapshot, without recording the read)
-    ///   with the transaction's own earlier changes applied. When `n` more
+    ///   transaction reads it (at its begin snapshot in both flavours,
+    ///   without recording the read) with the transaction's own earlier
+    ///   changes applied. When `n` more
     ///   would pass `bound`, or a smaller bound an earlier `bounded_add` of
     ///   this transaction gave for the key, it returns [`Error::BoundExceeded`] and buffers
     ///   nothing: the transaction is as it was and can go on. A call that
@@ -91,18 +104,50 @@ impl Transaction {
     ///   those writes are both there or both absent.
     /// - **Rollback.** A savepoint saves the changes made before it, and
     ///   `rollback_to_savepoint` drops those made after.
+    /// - **Beside an append.** A commit's counts are decided before its
+    ///   [`append`](Transaction::append)s are numbered, so a commit refused
+    ///   for a count takes no log position and writes no once key. One
+    ///   savepoint marks the appends, the withdrawals and the count changes,
+    ///   and a rollback takes all three back together.
+    ///   [`withdraw_appended`](Transaction::withdraw_appended) takes back
+    ///   appends and no count change: a caller that added for an append
+    ///   subtracts for it when it withdraws it.
     ///
     /// `bounded_add(key, 0, bound)` changes nothing and returns the count.
     ///
     /// # Errors
     ///
-    /// [`Error::BoundExceeded`], retryable, as above. [`Error::InvalidArgument`]
-    /// when `key` is longer than
+    /// [`Error::BoundExceeded`], retryable, as above. From the call, `count`
+    /// is the count as the transaction reads it, `added` is `n` and `bound`
+    /// is the smaller of this call's bound and the smallest an earlier call
+    /// gave; from the commit, `count` is the count every earlier commit
+    /// left, `added` is the transaction's net increase (`u64::MAX` when it
+    /// is larger) and `bound` the smallest bound it named.
+    /// [`Error::InvalidArgument`] when `key` is longer than
     /// [`Options::max_key_size`](crate::Options::max_key_size) or holds
-    /// anything but eight bytes. [`Error::WouldBlock`](crate::Error::WouldBlock)
+    /// anything but eight bytes, at the call for what the snapshot holds and
+    /// at the commit for what an earlier commit left.
+    /// [`Error::LogKeyWrite`], with nothing queued, where a `put` of the key
+    /// is refused with it: the key is declared
+    /// [`KeyClass::Log`](crate::KeyClass::Log) to an optimistic transaction
+    /// at [`IsolationLevel::DefraLevel`](crate::IsolationLevel::DefraLevel).
+    /// [`Error::WouldBlock`](crate::Error::WouldBlock)
     /// as for any read through a
     /// [`ReadMode::CacheOnly`](crate::ReadMode::CacheOnly) transaction: run
-    /// the call again once the wait is ready.
+    /// the call again once the wait is ready. On a database whose
+    /// write-ahead log is latched the call still answers, being a read, and
+    /// the commit is refused with [`Error::WalLatched`] before any count is
+    /// decided, so it changes none.
+    ///
+    /// # Cost
+    ///
+    /// The call makes one point read of the key at the snapshot and walks
+    /// the transaction's own changes to it. The commit makes one point read
+    /// of the key in its turn of the ordered step and adds one 8-byte put to
+    /// its record. That read is served from the memtable while commits
+    /// change the count often; a count no commit has changed since the last
+    /// flush is read from a table, a block read every commit behind this one
+    /// waits for, as for the head of a log.
     ///
     /// # Preconditions
     ///
@@ -114,6 +159,20 @@ impl Transaction {
     /// it creates and subtracts for what it removes. Threads that share one
     /// transaction may call at once; each early check then misses the
     /// others' changes, and the commit decides.
+    ///
+    /// Whether a write creates or removes something is the caller's to
+    /// know, and the commit checks it only as far as it checks the write.
+    /// Two cases are not checked at all, and there the caller reads the key
+    /// it counts with [`get_for_update`](Transaction::get_for_update) before
+    /// it changes the count:
+    ///
+    /// - a pessimistic transaction, whose writes are checked against no
+    ///   newer commit: a `delete` of a key another transaction already
+    ///   deleted commits, and so does the `bounded_sub` beside it;
+    /// - a key the classifier declares
+    ///   [`KeyClass::ContentAddressed`](crate::KeyClass::ContentAddressed),
+    ///   whose put never conflicts: two transactions that create the same
+    ///   key both commit, and both add for it.
     ///
     /// # Example
     ///
@@ -173,11 +232,14 @@ impl Transaction {
     ///
     /// [`Error::InvalidArgument`] when the count as this transaction reads
     /// it, its own earlier changes applied, is below `n`: nothing is
-    /// buffered. The commit fails with the same error, and applies nothing,
+    /// buffered, the transaction goes on, and the message gives that count
+    /// and `n`. The commit fails with the same variant, and applies nothing,
     /// when the count every earlier commit left is below the transaction's
-    /// net decrease: the caller subtracted for something that was not
-    /// counted, or two transactions subtracted for the same thing. The key
-    /// and read errors are those of `bounded_add`.
+    /// net decrease, and the message gives those two numbers: the caller
+    /// subtracted for something that was not counted, or two transactions
+    /// subtracted for the same thing, so running the transaction again
+    /// with the same subtraction fails again. The key, log-key, latch and
+    /// read errors are those of `bounded_add`.
     pub fn bounded_sub(&self, key: &[u8], n: u64) -> TxResult<u64> {
         self.change_count(
             key,
@@ -196,13 +258,16 @@ impl Transaction {
     /// The read is not recorded, so it is never validated and cannot make
     /// the commit conflict, at any isolation level: a plain `get` of the key
     /// at a level that validates reads would conflict with every commit that
-    /// changes the count. The value is what the early check of the next
-    /// `bounded_add` compares; other commits may have changed the count
+    /// changes the count. A plain `get` does not show the transaction's own
+    /// queued changes either, which are no writes of it: it returns what the
+    /// key held at the snapshot. The value is what the early check of the
+    /// next `bounded_add` compares; other commits may have changed the count
     /// since the snapshot.
     ///
     /// # Errors
     ///
-    /// The key and read errors of `bounded_add`.
+    /// The key and read errors of `bounded_add`. Reading is not refused for
+    /// a [`KeyClass::Log`](crate::KeyClass::Log) key.
     pub fn bounded_count(&self, key: &[u8]) -> TxResult<u64> {
         let (delta, _) = self.queued_change(key);
         let held = self.read_count(key)?;
@@ -210,8 +275,10 @@ impl Transaction {
     }
 
     /// Checks `step` against the count as this transaction reads it and
-    /// queues it, or refuses it with nothing queued.
+    /// queues it, or refuses it with nothing queued. A key `put` refuses as
+    /// a log's is refused here too: the commit would write it.
     fn change_count(&self, key: &[u8], step: Step) -> TxResult<u64> {
+        self.refuse_log_key(key)?;
         let held = self.read_count(key)?;
         let (queued, bound) = self.queued_change(key);
         // What the transaction has made of the count so far: held to no
@@ -226,17 +293,19 @@ impl Transaction {
         Ok(now)
     }
 
-    /// The count `key` holds at the snapshot this transaction reads at: 0
-    /// while the key is absent. The read is not recorded, so it is never
+    /// The count `key` holds at this transaction's begin snapshot: 0 while
+    /// the key is absent. The read is not recorded, so it is never
     /// validated, whatever the isolation level.
     fn read_count(&self, key: &[u8]) -> TxResult<u64> {
         self.engine.validate_user_key_len(key.len())?;
         let prefixed = prefix_key(DEFAULT_CF_ID, key);
         let _scope = self.read_scope();
-        let horizon = self.read_horizon(&prefixed, false);
+        // The begin snapshot in both flavours, never `read_horizon`: that is
+        // the published tip for a pessimistic transaction, which holds no
+        // lock on a count, so the count would move under its queued changes.
         let held = self
             .engine
-            .get_slice_at(&prefixed, horizon)
+            .get_slice_at(&prefixed, self.snapshot_seq)
             .map_err(|e| read_error(e, &prefixed))?;
         match held {
             None => Ok(0),

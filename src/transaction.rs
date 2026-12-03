@@ -108,6 +108,12 @@
 //! same constant under a key neither read both commit: writing a sentinel
 //! does not claim the key.
 //!
+//! The one commit this does not hold for is one that changes a bounded count
+//! ([`Transaction::bounded_add`], [`Transaction::bounded_sub`]): its write of
+//! the bytes a key already holds conflicts like any other write of a key
+//! with a newer version, because the count change beside it would count
+//! twice what the other commit already wrote.
+//!
 //! To claim a key, read it with [`Transaction::get_for_update`] first. At
 //! commit that read is validated, so the later committer conflicts; under a
 //! pessimistic transaction the read is taken under the key's lock and sees

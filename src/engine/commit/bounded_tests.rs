@@ -108,6 +108,49 @@ fn a_commit_the_log_fails_leaves_the_count_as_it_was() {
     assert_eq!(db.db().get(b"entry/b").unwrap(), None);
 }
 
+/// On a latched database a count is still read, the call still answers from
+/// it, and the commit is refused with the latch before any count is
+/// decided: told the latch even where the count would have refused it, and
+/// leaving the count as it was for the reopen.
+#[test]
+fn a_latched_log_refuses_the_commit_before_any_count_is_decided() {
+    let dir = TempDir::new().unwrap();
+    {
+        let db = OptimisticTransactionDb::open(dir.path(), Options::default()).unwrap();
+        let fits = db.begin(&TxnOptions::new());
+        fits.bounded_add(b"count", 1, 2).unwrap();
+        fits.commit().unwrap();
+        // Begun with room, and past the bound by the time it commits.
+        let late = db.begin(&TxnOptions::new());
+        assert_eq!(late.bounded_add(b"count", 1, 2).unwrap(), 2);
+        let taken = db.begin(&TxnOptions::new());
+        taken.bounded_add(b"count", 1, 2).unwrap();
+        taken.commit().unwrap();
+
+        let cause = std::io::Error::from_raw_os_error(5);
+        db.db().engine().latch_wal_failure(&cause);
+
+        let reader = db.begin(&TxnOptions::new());
+        assert_eq!(reader.bounded_count(b"count").unwrap(), 2);
+        assert_eq!(reader.bounded_sub(b"count", 1).unwrap(), 1);
+        reader.put(b"entry", b"v").unwrap();
+        for refused in [reader.commit(), late.commit()] {
+            assert!(
+                matches!(
+                    &refused,
+                    Err(TransactionError::Engine(Error::WalLatched { source }))
+                        if source.raw_os_error() == Some(5)
+                ),
+                "{refused:?}"
+            );
+        }
+        assert_eq!(stored(&db, b"count"), 2);
+    }
+    let db = OptimisticTransactionDb::open(dir.path(), Options::default()).unwrap();
+    assert_eq!(stored(&db, b"count"), 2);
+    assert_eq!(db.db().get(b"entry").unwrap(), None);
+}
+
 /// A count key past the size limit is refused before the commit takes a
 /// slot, like any key the commit would write.
 #[test]

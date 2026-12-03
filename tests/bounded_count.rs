@@ -11,6 +11,7 @@
 // the filesystem. The browser suite lives in tests/wasm_opfs*.rs.
 #![cfg(not(target_arch = "wasm32"))]
 
+use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use proptest::prelude::*;
@@ -194,6 +195,116 @@ fn changes_below_the_bound_never_conflict_at_any_level() {
     assert_eq!(stored(db.db(), COUNT), 2);
 }
 
+/// A pessimistic transaction reads a count at its snapshot, as an optimistic
+/// one does: a commit that moves the count after it began does not move what
+/// its calls are checked against, so its own queued change still reads back
+/// and a change that cancels it is taken. The commit decides for good.
+#[test]
+fn a_pessimistic_transaction_reads_the_count_at_its_snapshot() {
+    let dir = TempDir::new().unwrap();
+    let db = TransactionDb::open(dir.path(), Options::default()).unwrap();
+    let begin = || db.begin(&TxnOptions::new());
+    let change = |add: u64, sub: u64| {
+        let tx = begin();
+        tx.bounded_add(COUNT, add, u64::MAX).unwrap();
+        tx.bounded_sub(COUNT, sub).unwrap();
+        tx.commit().unwrap();
+    };
+
+    // At the bottom: the count is 1, and both transactions subtract it.
+    change(1, 0);
+    let first = begin();
+    assert_eq!(first.bounded_sub(COUNT, 1).unwrap(), 0);
+    change(0, 1);
+    assert_eq!(first.bounded_count(COUNT).unwrap(), 0);
+    assert_eq!(first.bounded_add(COUNT, 1, 10).unwrap(), 1);
+    assert_eq!(first.bounded_sub(COUNT, 1).unwrap(), 0);
+    // The commit reads what the other commit left, and refuses.
+    below_zero(first.commit().unwrap_err());
+    assert_eq!(stored(db.db(), COUNT), 0);
+
+    // At the top: one below the largest number, and both add the last one.
+    change(u64::MAX - 1, 0);
+    let first = begin();
+    assert_eq!(first.bounded_add(COUNT, 1, u64::MAX).unwrap(), u64::MAX);
+    change(1, 0);
+    assert_eq!(first.bounded_count(COUNT).unwrap(), u64::MAX);
+    assert_eq!(first.bounded_sub(COUNT, 1).unwrap(), u64::MAX - 1);
+    // Its changes cancel, so it commits and writes no count.
+    first.commit().unwrap();
+    assert_eq!(stored(db.db(), COUNT), u64::MAX);
+}
+
+/// A write that stores what its key already holds commits without a
+/// conflict when nothing else rides on it. Beside a count change it
+/// conflicts: the write changed nothing, so the change that counts it would
+/// count twice. Two drains that delete the same entries, and two writers
+/// that put the same entry, are each decided for the first to commit, at
+/// every level.
+#[test]
+fn a_write_another_commit_already_made_conflicts_beside_a_count_change() {
+    for level in LEVELS {
+        let dir = TempDir::new().unwrap();
+        let db = open(&dir);
+        let options = TxnOptions::new().isolation(level);
+        for name in ["a", "b", "c", "d"] {
+            add_entry(&db, name, 5).unwrap();
+        }
+
+        let drain = || {
+            let tx = db.begin(&options);
+            tx.delete(b"entry/a").unwrap();
+            tx.delete(b"entry/b").unwrap();
+            assert_eq!(tx.bounded_sub(COUNT, 2).unwrap(), 2);
+            tx
+        };
+        let (one, two) = (drain(), drain());
+        one.commit().unwrap();
+        let lost = two.commit();
+        assert!(
+            matches!(lost, Err(TransactionError::Conflict(_))),
+            "{level:?}: the second drain subtracted for entries already gone: {lost:?}"
+        );
+        assert_eq!(stored(db.db(), COUNT), 2, "{level:?}");
+
+        let insert = || {
+            let tx = db.begin(&options);
+            tx.put(b"entry/x", b"same").unwrap();
+            assert_eq!(tx.bounded_add(COUNT, 1, 5).unwrap(), 3);
+            tx
+        };
+        let (one, two) = (insert(), insert());
+        one.commit().unwrap();
+        let lost = two.commit();
+        assert!(
+            matches!(lost, Err(TransactionError::Conflict(_))),
+            "{level:?}: the second writer counted an entry already there: {lost:?}"
+        );
+        assert_eq!(stored(db.db(), COUNT), 3, "{level:?}");
+        assert_eq!(entries(db.db(), b"entry/"), 3, "{level:?}");
+
+        // With no count change the same rewrite commits, as it always did.
+        let rewrite = || {
+            let tx = db.begin(&options);
+            tx.put(b"plain", b"same").unwrap();
+            tx
+        };
+        let (one, two) = (rewrite(), rewrite());
+        one.commit().unwrap();
+        two.commit()
+            .unwrap_or_else(|e| panic!("{level:?}: an identical rewrite conflicted: {e:?}"));
+        // And so does a transaction whose count changes cancel.
+        let (one, two) = (rewrite(), rewrite());
+        two.bounded_add(COUNT, 1, 5).unwrap();
+        two.bounded_sub(COUNT, 1).unwrap();
+        one.put(b"plain", b"again").unwrap();
+        two.put(b"plain", b"again").unwrap();
+        one.commit().unwrap();
+        two.commit()
+            .unwrap_or_else(|e| panic!("{level:?}: cancelled changes count nothing: {e:?}"));
+    }
+}
+
 /// Reading the count through `bounded_count` records no read: a transaction
 /// that read it commits after another commit changed it, at the levels where
 /// a plain `get` of the key conflicts.
@@ -270,6 +381,125 @@ fn a_failed_before_commit_callback_takes_back_its_changes() {
     });
     assert!(tx.prepare().is_err());
     assert_eq!(tx.bounded_count(COUNT).unwrap(), 2);
+}
+
+/// Entries at `<name>/<20 decimal digits>`, head at `<name>-head`.
+struct Journal;
+
+impl LogLayout for Journal {
+    fn head_key(&self) -> &[u8] {
+        b"journal-head"
+    }
+
+    fn entry_key(&self, position: u64, out: &mut Vec<u8>) {
+        out.extend_from_slice(format!("journal/{position:020}").as_bytes());
+    }
+
+    fn max_entry_key_len(&self) -> usize {
+        b"journal/".len() + 20
+    }
+}
+
+/// A withdrawal takes appends back and no count change: the count is the
+/// caller's arithmetic, so a caller that counted an append subtracts for it
+/// when it withdraws it. With both taken back the transaction commits as one
+/// that wrote nothing; with only the append withdrawn the count is written
+/// alone.
+#[test]
+fn withdrawing_an_append_takes_back_no_count_change() {
+    let dir = TempDir::new().unwrap();
+    let db = open(&dir);
+    let log: Arc<dyn LogLayout> = Arc::new(Journal);
+
+    let tx = begin(&db);
+    tx.append(&log, b"e1", Some(b"once/1")).unwrap();
+    assert_eq!(tx.bounded_add(COUNT, 1, 5).unwrap(), 1);
+    assert_eq!(tx.withdraw_appended(&log, |_, _| true), 1);
+    assert_eq!(tx.bounded_count(COUNT).unwrap(), 1);
+    assert_eq!(tx.bounded_sub(COUNT, 1).unwrap(), 0);
+    let before = db.db().latest_sequence();
+    tx.commit().unwrap();
+    assert_eq!(db.db().latest_sequence(), before, "nothing written");
+    assert_eq!(db.db().get(COUNT).unwrap(), None);
+    assert_eq!(db.db().get(b"journal-head").unwrap(), None);
+
+    let tx = begin(&db);
+    tx.append(&log, b"e1", Some(b"once/1")).unwrap();
+    tx.bounded_add(COUNT, 1, 5).unwrap();
+    tx.withdraw_appended(&log, |_, _| true);
+    tx.commit().unwrap();
+    assert_eq!(stored(db.db(), COUNT), 1, "the count change stayed");
+    assert_eq!(db.db().get(b"journal-head").unwrap(), None);
+    assert_eq!(db.db().get(b"once/1").unwrap(), None);
+}
+
+/// One savepoint marks the appends, the withdrawals and the count changes,
+/// so a rollback takes all three back together: the withdrawn append is
+/// pending again and the subtraction made for it is gone. A failed
+/// `before_commit` callback is undone the same way.
+#[test]
+fn a_rollback_undoes_a_withdrawal_and_the_count_change_made_with_it() {
+    let dir = TempDir::new().unwrap();
+    let db = open(&dir);
+    let log: Arc<dyn LogLayout> = Arc::new(Journal);
+    let fail = || TransactionError::Engine(Error::InvalidArgument("the callback fails".into()));
+
+    let mut tx = begin(&db);
+    for entry in [&b"e1"[..], b"e2"] {
+        tx.append(&log, entry, None).unwrap();
+        tx.bounded_add(COUNT, 1, 5).unwrap();
+    }
+    tx.set_savepoint();
+    assert_eq!(tx.withdraw_appended(&log, |entry, _| entry == b"e1"), 1);
+    assert_eq!(tx.bounded_sub(COUNT, 1).unwrap(), 1);
+    tx.rollback_to_savepoint().unwrap();
+    assert_eq!(tx.appended(&log), [b"e1".to_vec(), b"e2".to_vec()]);
+    assert_eq!(tx.bounded_count(COUNT).unwrap(), 2);
+
+    let callback_log = Arc::clone(&log);
+    tx.before_commit(move |tx| {
+        tx.withdraw_appended(&callback_log, |_, _| true);
+        tx.bounded_sub(COUNT, 2)?;
+        Err(fail())
+    });
+    assert!(tx.prepare().is_err());
+    assert_eq!(tx.appended(&log), [b"e1".to_vec(), b"e2".to_vec()]);
+    assert_eq!(tx.bounded_count(COUNT).unwrap(), 2);
+}
+
+/// A commit's counts are decided before its appends are numbered, so a
+/// commit refused for the bound takes no position and writes no once key:
+/// the log is as if it had not appended, and the entry it appends again
+/// later takes the next position.
+#[test]
+fn a_commit_refused_for_the_bound_numbers_no_append() {
+    let dir = TempDir::new().unwrap();
+    let db = open(&dir);
+    let log: Arc<dyn LogLayout> = Arc::new(Journal);
+    let counted_append = |entry: &[u8]| {
+        let tx = begin(&db);
+        tx.bounded_add(COUNT, 1, 1)?;
+        tx.append(&log, entry, Some(b"once/late"))?;
+        Ok::<_, TransactionError>(tx)
+    };
+
+    let late = counted_append(b"late").unwrap();
+    add_entry(&db, "first", 1).unwrap();
+    assert_eq!(exceeded(late.commit().unwrap_err()), (1, 1, 1));
+    assert_eq!(db.db().get(b"journal-head").unwrap(), None);
+    assert_eq!(db.db().get(b"once/late").unwrap(), None);
+
+    let drain = begin(&db);
+    drain.delete(b"entry/first").unwrap();
+    drain.bounded_sub(COUNT, 1).unwrap();
+    drain.commit().unwrap();
+    counted_append(b"late").unwrap().commit().unwrap();
+    assert_eq!(
+        db.db().get(b"journal/00000000000000000001").unwrap(),
+        Some(b"late".to_vec())
+    );
+    assert_eq!(stored(db.db(), b"journal-head"), 1);
+    assert_eq!(stored(db.db(), COUNT), 1);
 }
 
 /// A transaction that does not commit changes no count: one rolled back,

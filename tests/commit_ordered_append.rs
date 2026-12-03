@@ -531,6 +531,49 @@ fn a_refused_write_buffers_nothing() {
     assert_eq!(db.db().get(b"journal-head").unwrap(), None);
 }
 
+/// A count kept under a log key would move a head or free a once key behind
+/// `append`'s back, so `bounded_add` and `bounded_sub` are refused where a
+/// `put` is, and queue nothing: the next append takes the next position and
+/// the once key still skips.
+#[test]
+fn a_bounded_change_of_a_log_key_is_refused_at_defra_level() {
+    let dir = TempDir::new().unwrap();
+    let db = open(dir.path());
+    let log = journal();
+    let first = db.begin(&at(IsolationLevel::DefraLevel));
+    first.append(&log, b"a", Some(b"once/a")).unwrap();
+    first.commit().unwrap();
+
+    let tx = db.begin(&at(IsolationLevel::DefraLevel));
+    for key in [
+        &b"journal-head"[..],
+        b"journal/00000000000000000001",
+        b"once/a",
+    ] {
+        let lowered = tx.bounded_sub(key, 1);
+        assert!(
+            matches!(lowered, Err(TransactionError::Engine(Error::LogKeyWrite))),
+            "{lowered:?}"
+        );
+        let raised = tx.bounded_add(key, 1, 9);
+        assert!(
+            matches!(raised, Err(TransactionError::Engine(Error::LogKeyWrite))),
+            "{raised:?}"
+        );
+    }
+    // Reading a head as a number is a read, and reads of a log key go on.
+    assert_eq!(tx.bounded_count(b"journal-head").unwrap(), 1);
+    tx.append(&log, b"again", Some(b"once/a")).unwrap();
+    tx.append(&log, b"b", None).unwrap();
+    tx.commit().unwrap();
+    assert_eq!(head_of(db.db(), "journal"), 2);
+    assert_eq!(texts(&log_of(db.db(), "journal")), ["a", "b"]);
+
+    // Where no classifier is consulted the call is not refused, as for a put.
+    let other = db.begin(&at(IsolationLevel::Serializable));
+    assert_eq!(other.bounded_add(b"journal-head", 1, 9).unwrap(), 3);
+}
+
 /// Where the classifier does not apply, a write to a log key is not refused:
 /// the other levels, a pessimistic transaction, and a database with no
 /// classifier. That is the caller's contract.

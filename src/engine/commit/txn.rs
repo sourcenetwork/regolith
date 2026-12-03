@@ -124,6 +124,13 @@ impl RegolithEngine {
     /// pipeline's state ([`super::After::next_seq`]: a slot's operations, a
     /// counter reservation, an ingest's, the rollback's floor), so no
     /// version anywhere is newer than `ceiling`.
+    ///
+    /// `counted` says the commit changes a bounded count. Such a commit's
+    /// write of the bytes its key already holds conflicts like any other
+    /// write of a newer key, where a commit without one is let through: the
+    /// write changed nothing, another commit made it and counted it, and the
+    /// count's change would count it a second time
+    /// (`BoundedCount.tla`, RED ElidesCounted).
     pub(super) fn validate(
         &self,
         checks: &ValidationSet,
@@ -131,6 +138,7 @@ impl RegolithEngine {
         early: &Early,
         view: &ReadView,
         ceiling: u64,
+        counted: bool,
     ) -> io::Result<Verdict> {
         let mut merges_commuted = 0u64;
         let mut writes_elided = 0u64;
@@ -278,7 +286,7 @@ impl RegolithEngine {
                     observed_seq,
                     replaced.as_ref(),
                     view,
-                    |theirs| self.write_matches_committed(key, ops, view, theirs),
+                    |theirs| Ok(!counted && self.write_matches_committed(key, ops, view, theirs)?),
                 )? {
                     WriteCheck::Clean => {}
                     WriteCheck::Commuted => merges_commuted += 1,
