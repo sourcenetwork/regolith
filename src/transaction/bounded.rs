@@ -84,8 +84,13 @@ impl Transaction {
     ///   second time what the other commit counted: of two transactions that
     ///   delete the same entries and subtract for them, or put the same
     ///   entry and add for it, the second to commit conflicts and can run
-    ///   again. A transaction whose changes to a count cancel changes no
-    ///   count and is validated as it always was. The limits of this are
+    ///   again. For the same reason a commit that changes a count gets no
+    ///   exemption for a key the classifier declares
+    ///   [`KeyClass::ContentAddressed`](crate::KeyClass::ContentAddressed):
+    ///   its put or merge of such a key is validated as for an ordinary key,
+    ///   so two transactions that create the same key and add for it do not
+    ///   both commit. A transaction whose changes to a count cancel changes
+    ///   no count and is validated as it always was. The limit of this is
     ///   under Preconditions.
     /// - **Refused early.** The call itself checks the count as this
     ///   transaction reads it (at its begin snapshot in both flavours,
@@ -162,17 +167,12 @@ impl Transaction {
     ///
     /// Whether a write creates or removes something is the caller's to
     /// know, and the commit checks it only as far as it checks the write.
-    /// Two cases are not checked at all, and there the caller reads the key
-    /// it counts with [`get_for_update`](Transaction::get_for_update) before
-    /// it changes the count:
-    ///
-    /// - a pessimistic transaction, whose writes are checked against no
-    ///   newer commit: a `delete` of a key another transaction already
-    ///   deleted commits, and so does the `bounded_sub` beside it;
-    /// - a key the classifier declares
-    ///   [`KeyClass::ContentAddressed`](crate::KeyClass::ContentAddressed),
-    ///   whose put never conflicts: two transactions that create the same
-    ///   key both commit, and both add for it.
+    /// One case is not checked at all: a pessimistic transaction, whose
+    /// writes are checked against no newer commit. A `delete` of a key
+    /// another transaction already deleted commits there, and so does the
+    /// `bounded_sub` beside it, so a pessimistic caller reads the key it
+    /// counts with [`get_for_update`](Transaction::get_for_update) before it
+    /// changes the count.
     ///
     /// # Example
     ///

@@ -457,12 +457,12 @@
 \*     A refusal names the key, what the transaction did with it and the
 \*     newer write (Abort(t), ReasonOf(t)).                 write_free_conflict, write_free.rs:285
 \*     It takes no sequence: `clock` is unchanged.          write_free.rs:167, Ok { seq: None }
-\*     Its receipt is its snapshot: receipt' = snap.        receipt_of, src/transaction.rs:2568
+\*     Its receipt is its snapshot: receipt' = snap.        receipt_of, src/transaction.rs:2574
 \*   Which reads a level checks.                          KeptReads, ValidatedReads, ForUpdateKept
 \*       Every point read at RepeatableRead, Serializable and DefraLevel; at
 \*       SnapshotIsolation only get_for_update reads; at ReadCommitted only
 \*       keys the commit writes, so none for a write-free commit.
-\*       Transaction::validation_set                      src/transaction.rs:2313-2390 (filter 2332-2343)
+\*       Transaction::validation_set                      src/transaction.rs:2319-2396 (filter 2338-2349)
 \*       scan stretches folded over the reads              scan_range::cover, src/transaction/scan_range.rs:294
 \*       validated ranges                                  validated_range::checks, src/transaction/validated_range.rs:57
 \*   DefraLevel's write-free relaxation.                  ValidatesNothing(t)
@@ -470,13 +470,13 @@
 \*       get_for_update reads and no scan.
 \*       drain_for_commit, `relaxed` and the `retain`      src/transaction.rs:2175-2180, 2197, 2216
 \*   The short road when a level checks no read (F2).     (one KeptReads stands for both roads)
-\*       checks_no_read_written_free                       src/transaction.rs:2162, 2254
+\*       checks_no_read_written_free                       src/transaction.rs:2162, 2260
 \*   A transaction's level and flavour.                    LevelOf(t), Pessimistic(t), Classified(t)
 \*       Transaction::isolation, Transaction::mode, projects   src/transaction/projection.rs:259
 \*   A get_for_update read.                               ReadForUpdate(r) (optimistic), Promote(p) (pessimistic)
 \*       Served at the snapshot when optimistic, at the published point with
 \*       the key's lock held when pessimistic, and marked to be checked.
-\*       Transaction::read_for_update, read_horizon        src/transaction.rs:1541-1555, 2423-2433
+\*       Transaction::read_for_update, read_horizon        src/transaction.rs:1541-1555, 2429-2439
 \*   A commit that writes, decided and then published.     CommitWriting(t), Publish(t)
 \*       the pipeline: decide and apply, then publish       src/engine/commit/pipeline.rs:733, 923
 \*   A failure that latches the database.                 Latch(l), latched

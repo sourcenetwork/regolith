@@ -4,8 +4,8 @@
 This file backs `proofs/tla/BoundedCount.tla`, invariants `INV_Bound`,
 `INV_CountIsPile`, `INV_RollbackRestores` and `INV_RefusedOnlyAfterARace`
 (configurations `MC_BoundedCount_Green*`), and the REDs
-`MC_BoundedCount_Red_EarlyOnly`, `MC_BoundedCount_Red_FromSnapshot` and
-`MC_BoundedCount_Red_ElidesCounted`.
+`MC_BoundedCount_Red_EarlyOnly`, `MC_BoundedCount_Red_FromSnapshot`,
+`MC_BoundedCount_Red_ElidesCounted` and `MC_BoundedCount_Red_ExemptsCounted`.
 
 ## The story, for a reader who has never seen the code
 
@@ -292,8 +292,12 @@ theorem alone_commit_passes (snap bound : Nat) (q : List Int)
 they store what their keys hold, so the pile does not change. With `elide`
 false, the real code, the commit conflicts and applies nothing. With `elide`
 true, the bug, the writes are let through as for a commit that changes no
-count, and the count is decided as for any commit. Mirrors `validate` with
-`counted` in src/engine/commit/txn.rs. -/
+count, and the count is decided as for any commit. The writes are let
+through for one of two reasons, and the arithmetic is the same for both: the
+bytes are the ones the key holds, or the caller declared the key
+content-addressed. Mirrors `validate` with `counted` in
+src/engine/commit/txn.rs and `exempt_content_addressed` with `counted` in
+src/transaction/policy.rs. -/
 def commitRepeat (elide : Bool) (bound : Nat) (s : State) (delta : Int) : State :=
   -- The real code: a conflict, nothing applied.
   if elide = false then s
@@ -315,8 +319,8 @@ theorem repeat_conflicts_keeps_count_equal_pile (bound : Nat) (s : State) (delta
   simpa [commitRepeat] using h
 
 /-- RED: a commit that changes a count is let through when its writes store
-what their keys already hold. With a bound of 5, two transactions put the
-same entry and each queue `+1`. The first commit leaves a count of 1 and a
+what their keys already hold, or are exempt as content-addressed. With a
+bound of 5, two transactions put the same entry and each queue `+1`. The first commit leaves a count of 1 and a
 pile of 1. The second's put changes nothing; let through, its change takes
 the count to 2 while the pile holds 1. -/
 theorem elided_repeat_counts_twice :

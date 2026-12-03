@@ -2220,7 +2220,13 @@ impl Transaction {
         // merged keys are dropped with the rest.
         if let Some(classifier) = classifier {
             self.contain_classifier(|| {
-                policy::exempt_content_addressed(classifier, &mut checks, &writes, &merges)
+                policy::exempt_content_addressed(
+                    classifier,
+                    &mut checks,
+                    &writes,
+                    &merges,
+                    !counts.is_empty(),
+                )
             })?;
         }
         Ok(Drained {

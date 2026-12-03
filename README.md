@@ -258,7 +258,10 @@ four are the relaxations):
   its writes inside it are unique keys or identical rewrites.
 - A key declared `KeyClass::ContentAddressed`, with the same classifier: a put or merge of
   it is never validated, nor is a read of a key the transaction puts or merges, so two
-  transactions that create the same key both commit. A delete of it is validated like a
+  transactions that create the same key both commit. The exception is a commit that changes
+  a bounded count: its put or merge of the key is validated like an ordinary key's, so two
+  transactions that create the same key and add for it do not both commit. A delete of it is
+  validated like a
   delete of an ordinary key. A point read that found it is validated for presence only: it
   conflicts at commit when the key is gone, and not when a newer put or merge left it
   there. A read that found nothing is validated in full, so a newer put conflicts. The
@@ -298,7 +301,8 @@ while there is room, and the call itself answers early, from the transaction's s
 its own changes, with nothing buffered when it refuses. `Transaction::bounded_count(key)`
 reads the count without recording the read. A commit that changes a count conflicts on a
 key it writes that a commit after its snapshot also wrote, even with the same bytes, so two
-transactions that count the same write do not both commit. Counts are decided before appends are
+transactions that count the same write do not both commit; for the same reason it gets no
+`KeyClass::ContentAddressed` exemption. Counts are decided before appends are
 numbered, so a commit refused for its count takes no log position, and
 `withdraw_appended` takes back appends only: the caller subtracts for an append it had
 counted.

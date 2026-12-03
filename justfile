@@ -1213,7 +1213,8 @@ tla:
     # what the committed writes hold, and is logged in their record; the
     # call checks early against the transaction's snapshot and its own
     # changes; and a commit that changes a count conflicts on a write
-    # another commit already made, where one with no count is let through.
+    # another commit already made, where one with no count is let through
+    # for the same bytes or for a key declared content-addressed.
     # Lean: Regolith/BoundedCount.lean, settle_is_the_sum,
     # settle_within_bound, commits_keep_count_equal_pile,
     # commits_stay_within_bound, rollback_restores_net, alone_commit_passes,
@@ -1231,6 +1232,7 @@ tla:
     check MC_BoundedCount_Red_SeparateRecords          RED INV_CrashAtomic
     check MC_BoundedCount_Red_EarlyIgnoresOwn          RED INV_RefusedOnlyAfterARace
     check MC_BoundedCount_Red_ElidesCounted            RED INV_CountIsPile
+    check MC_BoundedCount_Red_ExemptsCounted           RED INV_CountIsPile
     # Phase 7 integration: with no worker and inline compaction on, no
     # stopped writer waits on a relief nobody runs. Every piece of progress
     # lands the stall's unit (relief handed back), a contended writer reads

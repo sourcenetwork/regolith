@@ -97,6 +97,70 @@ fn counter(db: &OptimisticTransactionDb, key: &[u8]) -> i64 {
     i64::from_be_bytes(db.db().get(key).unwrap().unwrap()[..].try_into().unwrap())
 }
 
+/// A commit that changes a bounded count gets no exemption: two transactions
+/// that create the same block and add for it would both commit and count it
+/// twice, so the second to commit conflicts on the block, whether it read
+/// the block first or not, and the count is the number of blocks. Beside no
+/// count change, and beside changes that cancel, both still commit.
+#[test]
+fn a_commit_that_changes_a_count_conflicts_on_a_block_another_commit_created() {
+    let stored = |db: &OptimisticTransactionDb| {
+        db.db()
+            .get(b"blocks")
+            .unwrap()
+            .map_or(0, |bytes| u64::from_be_bytes(bytes.try_into().unwrap()))
+    };
+    for read_first in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let db = open(dir.path());
+        let create = |name: &[u8]| {
+            let tx = begin(&db);
+            if read_first {
+                assert_eq!(tx.get(name).unwrap(), None);
+            }
+            tx.put(name, b"block").unwrap();
+            tx.bounded_add(b"blocks", 1, 9).unwrap();
+            tx
+        };
+        let (one, two) = (create(b"b/x"), create(b"b/x"));
+        one.commit().unwrap();
+        assert_eq!(
+            conflict_key(two.commit()).as_deref(),
+            Some(&b"b/x"[..]),
+            "read first: {read_first}"
+        );
+        assert_eq!(stored(&db), 1);
+        // The loser runs again, finds the block and adds nothing.
+        let again = begin(&db);
+        assert!(again.get(b"b/x").unwrap().is_some());
+        again.commit().unwrap();
+
+        // A merge into a block is counted once too: it commutes with the
+        // other merge and conflicts with a put that replaced the block.
+        let merge = begin(&db);
+        merge.merge(b"b/n", &1i64.to_be_bytes()).unwrap();
+        merge.bounded_add(b"blocks", 1, 9).unwrap();
+        let replace = begin(&db);
+        replace.put(b"b/n", &7i64.to_be_bytes()).unwrap();
+        replace.commit().unwrap();
+        assert_eq!(conflict_key(merge.commit()).as_deref(), Some(&b"b/n"[..]));
+        assert_eq!(stored(&db), 1);
+
+        // Unchanged: no count change, or changes that cancel.
+        let plain = || {
+            let tx = begin(&db);
+            tx.put(b"b/y", b"block").unwrap();
+            tx
+        };
+        let (one, two) = (plain(), plain());
+        two.bounded_add(b"blocks", 1, 9).unwrap();
+        two.bounded_sub(b"blocks", 1).unwrap();
+        one.commit().unwrap();
+        two.commit().unwrap();
+        assert_eq!(stored(&db), 1);
+    }
+}
+
 /// The point reads a transaction has.
 #[derive(Clone, Copy, Debug)]
 enum Read {

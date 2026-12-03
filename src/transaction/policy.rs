@@ -69,7 +69,13 @@ pub enum KeyClass {
     ///   neither does a read of a key the transaction puts or merges, so two
     ///   transactions that create the same key both commit. The newest write
     ///   of a key decides: a key the transaction deletes and then puts or
-    ///   merges counts as put or merged.
+    ///   merges counts as put or merged. The one exception is a transaction
+    ///   whose commit changes a bounded count
+    ///   ([`crate::Transaction::bounded_add`],
+    ///   [`crate::Transaction::bounded_sub`]): its put or merge of the key,
+    ///   and its read of a key it puts or merges, are validated as for an
+    ///   ordinary key, so of two transactions that create the same key and
+    ///   add for it, the second to commit conflicts and the count holds one.
     /// - A delete of the key is validated like a delete of any other key: it
     ///   conflicts with a commit to the key since the transaction began,
     ///   unless the key already holds what the delete would leave.
@@ -298,13 +304,21 @@ pub(super) fn classifier_for(
 ///
 /// A key is classified at most once, however many operands the commit merges
 /// into it or whether it is also read, and only the exempt keys are copied.
+///
+/// `counted` says the commit changes a bounded count. It then exempts no key:
+/// two commits that create the same key would both add for it, so a put or
+/// merge of a content-addressed key, and a read of one it puts or merges, are
+/// validated as for an ordinary key (`BoundedCount.tla`, RED
+/// ExemptsCounted). Its reads of other keys follow the rules above.
 pub(super) fn exempt_content_addressed(
     classifier: &dyn KeyClassifier,
     checks: &mut ValidationSet,
     writes: &BTreeMap<Vec<u8>, Option<Vec<u8>>>,
     merges: &[(Vec<u8>, Vec<u8>)],
+    counted: bool,
 ) {
-    let content_addressed = |key: &[u8]| class_of(classifier, key) == KeyClass::ContentAddressed;
+    let content_addressed =
+        |key: &[u8]| !counted && class_of(classifier, key) == KeyClass::ContentAddressed;
     let is_put = |key: &[u8]| matches!(writes.get(key), Some(Some(_)));
     // The keys merged into, each once however many operands they got.
     let mut merged: Vec<&[u8]> = merges.iter().map(|(key, _)| key.as_slice()).collect();
@@ -439,7 +453,7 @@ mod tests {
             (key(b"m"), b"op".to_vec()),
         ];
 
-        exempt_content_addressed(&ByFirstByte, &mut checks, &writes, &merges);
+        exempt_content_addressed(&ByFirstByte, &mut checks, &writes, &merges, false);
 
         assert_eq!(
             checks.exempt,
@@ -471,7 +485,7 @@ mod tests {
         ]);
         let writes = BTreeMap::from([(key(b"b"), Some(b"v".to_vec()))]);
 
-        exempt_content_addressed(&ByFirstByte, &mut checks, &writes, &[]);
+        exempt_content_addressed(&ByFirstByte, &mut checks, &writes, &[], false);
 
         assert_eq!(kept(&checks), [(key(b"a"), false), (key(b"p"), false)]);
         assert!(
@@ -485,7 +499,7 @@ mod tests {
         let mut checks = checks_of(vec![read(b"a", true), read(b"p", true)]);
         let writes = BTreeMap::from([(key(b"b"), Some(b"v".to_vec()))]);
 
-        exempt_content_addressed(&ByFirstByte, &mut checks, &writes, &[]);
+        exempt_content_addressed(&ByFirstByte, &mut checks, &writes, &[], false);
 
         assert_eq!(kept(&checks), [(key(b"a"), false), (key(b"p"), false)]);
         assert!(checks.exempt.is_empty());
@@ -526,7 +540,7 @@ mod tests {
         ];
         let classifier = Counting(Default::default());
 
-        exempt_content_addressed(&classifier, &mut checks, &writes, &merges);
+        exempt_content_addressed(&classifier, &mut checks, &writes, &merges, false);
 
         let calls = classifier.0.lock().unwrap();
         let asked: Vec<Vec<u8>> = calls.keys().cloned().collect();

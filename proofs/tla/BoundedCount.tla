@@ -77,7 +77,10 @@
 \*   |                   | already hold: engine/commit/txn.rs:134 validate,    |
 \*   |                   | with `counted` set (engine/commit/pipeline.rs:670), |
 \*   |                   | takes the conflict where a commit with no count is  |
-\*   |                   | let through (engine/commit/write_check.rs:86)       |
+\*   |                   | let through (engine/commit/write_check.rs:86), and  |
+\*   |                   | where a key the caller declared content-addressed   |
+\*   |                   | is exempt (transaction/policy.rs:313 exempt_content_|
+\*   |                   | addressed, which exempts nothing when `counted`)    |
 \*   | log               | the write-ahead log: one record per commit, holding |
 \*   |                   | the count's put and the transaction's other writes  |
 \*   |                   | (decide_txn's `added` joined to the request's ops)  |
@@ -92,7 +95,9 @@
 \*   | INV_CountIsPile   | a_transaction_that_does_not_commit_changes_no_count,|
 \*   |                   | a_decrease_makes_room_and_never_passes_zero,        |
 \*   |                   | a_write_another_commit_already_made_conflicts_      |
-\*   |                   | beside_a_count_change                               |
+\*   |                   | beside_a_count_change; tests/content_addressed.rs   |
+\*   |                   | a_commit_that_changes_a_count_conflicts_on_a_block_ |
+\*   |                   | another_commit_created                              |
 \*   | INV_Rollback...   | a_savepoint_rollback_drops_the_changes_made_after_it|
 \*   | INV_CrashAtomic   | a_reopen_finds_the_count_equal_to_the_entries_it_   |
 \*   |                   | counts; tests/append_allocate_power_loss.rs         |
@@ -153,6 +158,10 @@
 \*   MC_BoundedCount_Red_ElidesCounted      a commit whose counted writes
 \*                                          another commit already made is
 \*                                          let through: INV_CountIsPile.
+\*   MC_BoundedCount_Red_ExemptsCounted     the same commit, let through
+\*                                          because its keys are declared
+\*                                          content-addressed and exempt
+\*                                          from validation: INV_CountIsPile.
 
 \* Numbers, sequences and negative numbers.
 EXTENDS Naturals, Integers, Sequences
@@ -174,7 +183,8 @@ CONSTANTS
 
 \* The bug names this model knows.
 ASSUME Mutant \in {"none", "EarlyOnly", "FromSnapshot", "CountsAborted", "ClampAtZero",
-                   "RollbackKeeps", "SeparateRecords", "EarlyIgnoresOwn", "ElidesCounted"}
+                   "RollbackKeeps", "SeparateRecords", "EarlyIgnoresOwn", "ElidesCounted",
+                   "ExemptsCounted"}
 
 \* The state that changes from step to step.
 VARIABLES
@@ -454,8 +464,10 @@ Abort(t) ==
 \* made since t began: two drains deleted the same entries, or two writers
 \* put the same entry. Its writes store what their keys already hold, so
 \* they change nothing. The real code makes that a conflict for a commit
-\* that changes a count: nothing of t is applied. The bug lets the writes
-\* through as it does for a commit with no count, and the count moves alone.
+\* that changes a count: nothing of t is applied. Either bug lets the writes
+\* through as the real code does for a commit with no count, ElidesCounted
+\* because the bytes are the same and ExemptsCounted because the keys are
+\* declared content-addressed, and the count moves alone.
 CommitRepeat(t) ==
   \* It is open.
   /\ phase[t] = "open"
@@ -466,7 +478,9 @@ CommitRepeat(t) ==
   \* It is done.
   /\ phase' = [phase EXCEPT ![t] = "done"]
   \* The bug applies the change to the count when the decision accepts it.
-  /\ count' = IF Mutant = "ElidesCounted" /\ ~OverBound(t) /\ ~UnderZero(t) THEN NewCount(t)
+  /\ count' = IF Mutant \in {"ElidesCounted", "ExemptsCounted"} /\ ~OverBound(t) /\ ~UnderZero(t)
+              \* The decision accepted it: the count moves.
+              THEN NewCount(t)
               \* The real code conflicts and leaves the count alone.
               ELSE count
   \* This is not a rollback.
