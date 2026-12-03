@@ -78,6 +78,8 @@ pub(crate) mod wal;
 mod wal_close_tests;
 pub(crate) mod wal_frame;
 mod wal_gate;
+#[cfg(test)]
+mod wal_latch_tests;
 pub(crate) mod wal_log;
 #[cfg(test)]
 mod wal_order_tests;
@@ -154,7 +156,7 @@ pub(crate) enum CommitOutcome {
 /// Why the engine stopped taking writes, see `RegolithEngine::write_latch`.
 enum WriteLatch {
     /// Failed commits could not be rolled back out of the log.
-    Wal(std::io::ErrorKind, String),
+    Wal(std::io::Error),
     /// A caller's code of this trait panicked inside the ordered step.
     CallbackPanicked(&'static str),
 }
@@ -1189,8 +1191,8 @@ impl RegolithEngine {
 
     pub(crate) fn ensure_writable(&self) -> std::io::Result<()> {
         self.ensure_open()?;
-        if self.is_latched() {
-            return Err(self.latched_error());
+        if let Some(latched) = self.latch_refusal() {
+            return Err(latched.into_io_error());
         }
         if self.is_read_only() {
             Err(Self::read_only_error())
@@ -1203,7 +1205,7 @@ impl RegolithEngine {
     /// on its own, so every later write fails loud with the reason
     /// rather than appending after a tail nobody can account for.
     pub(crate) fn latch_wal_failure(&self, err: &std::io::Error) {
-        self.latch(WriteLatch::Wal(err.kind(), err.to_string()));
+        self.latch(WriteLatch::Wal(crate::Error::clone_io(err)));
     }
 
     /// Latch the engine read-only because a caller's `callback` panicked
@@ -1253,19 +1255,20 @@ impl RegolithEngine {
         self.compaction_claims.is_idle()
     }
 
-    fn latched_error(&self) -> std::io::Error {
-        match self.write_latch.get() {
-            Some(WriteLatch::Wal(kind, message)) => std::io::Error::new(
-                *kind,
-                format!("write-ahead log left in an unknown state: {message}"),
-            ),
-            Some(WriteLatch::CallbackPanicked(callback)) => crate::Error::CallbackPanicked {
+    /// What a latched engine tells every call it refuses, `None` while it is
+    /// not latched: [`crate::Error::WalLatched`] with the failure that
+    /// latched it, or [`crate::Error::CallbackPanicked`]. One load on an
+    /// engine that is not latched.
+    pub(crate) fn latch_refusal(&self) -> Option<crate::Error> {
+        Some(match self.write_latch.get()? {
+            WriteLatch::Wal(source) => crate::Error::WalLatched {
+                source: crate::Error::clone_io(source),
+            },
+            WriteLatch::CallbackPanicked(callback) => crate::Error::CallbackPanicked {
                 callback,
                 latched: true,
-            }
-            .into_io_error(),
-            None => std::io::Error::other("write-ahead log left in an unknown state"),
-        }
+            },
+        })
     }
 
     /// The last sequence the commit pipeline decided: every commit decided
@@ -2330,8 +2333,8 @@ impl RegolithEngine {
         // A latched engine takes no write and relieves no stall, so the
         // answer is the latch: what the write is told once it is admitted,
         // told here instead of a wait that would not end (E35).
-        if self.is_latched() {
-            return Err(self.latched_error().into());
+        if let Some(latched) = self.latch_refusal() {
+            return Err(latched);
         }
         match self.stall_state() {
             None => {
@@ -2524,9 +2527,9 @@ impl RegolithEngine {
         // reason before it lands the unit, so either it found this wait
         // there or the reason is read here; the unit is landed again for the
         // writers that registered on it beside this one.
-        if self.is_latched() {
+        if let Some(latched) = self.latch_refusal() {
             self.stall_signal.land();
-            return Some(self.latched_error().into());
+            return Some(latched);
         }
         // The same for a relief that failed: the failure is stored before
         // the unit is landed (`BackgroundHealth::record_failure`). Read as

@@ -66,7 +66,7 @@
 \*                 drain (206-208) and take (227-229) only look with get.
 \*   cell          Chunk::claims (36): a claim's id, or None for null.
 \*   closed        RegolithEngine::close_state != OPEN, read by
-\*                 RegolithEngine::is_closed (engine/mod.rs:1166-1168) in
+\*                 RegolithEngine::is_closed (engine/mod.rs:1168-1170) in
 \*                 Claim::track (transaction/claim.rs:57).
 \*   cstate        Claim::state (transaction/claim.rs:41): open, committing
 \*                 or aborted; "none" before the transaction begins.
@@ -106,7 +106,7 @@
 \*   Abort        Claim::owner_abort after release_resources on rollback
 \*                (transaction/claim.rs:102, transaction.rs:2088-2091)
 \*   Close        close: `close_state.store(CLOSE_STATE_CLOSING)`
-\*                (engine/mod.rs:3354-3355)
+\*                (engine/mod.rs:3357-3358)
 \*   Bound        drain: `self.taken.load(Acquire).min(CAPACITY)` (204)
 \*   Visit        drain: the chunk's get, take_claim's swap (205-215)
 \*   CloseAbort   Claim::abort_for_close (transaction/claim.rs:144), whose
