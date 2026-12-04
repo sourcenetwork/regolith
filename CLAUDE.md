@@ -104,6 +104,7 @@ src/
 │   └── internal.rs     # The engine's private std/loom atomics and Mutex, and how its threads wait on a
 │                       # regolith::sync primitive (block_on, wait_here), releasing held-back views first
 ├── txn_buffer.rs       # Concurrent write and read-set buffer of one transaction
+├── txn_buffer/         # range_index.rs (lazy ordered range index), scan, range and truncate tests
 ├── env/                # Env trait and backends: StdEnv (positional reads and log writes), MemEnv, WASI, OPFS;
 │                       # LogFile, a log written at offsets (serial_log.rs over an append-only file); db_lock.rs
 │   ├── mem_file.rs     # Lock-free in-memory file behind MemEnv and the OPFS mirror

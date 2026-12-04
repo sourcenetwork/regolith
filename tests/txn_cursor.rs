@@ -993,3 +993,116 @@ mod model {
         }
     }
 }
+
+#[test]
+fn large_write_buffer_cursor_matches_model_across_merges_and_savepoints() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = open(dir.path());
+    let mut model: std::collections::HashMap<Vec<u8>, [u64; 3]> = std::collections::HashMap::new();
+    for i in 0..60u64 {
+        let k = format!("k/{i:03}").into_bytes();
+        let parts = [i, 0, 0];
+        db.db().put(&k, &value(parts)).unwrap();
+        model.insert(k, parts);
+    }
+
+    let mut txn = begin(&db, IsolationLevel::SnapshotIsolation);
+    // More than 32 buffered operations so the default threshold indexes the buffer.
+    for i in 0..80u64 {
+        let k = format!("k/{i:03}").into_bytes();
+        match i % 4 {
+            0 => {
+                let parts = [100 + i, 0, 0];
+                txn.put(&k, &value(parts)).unwrap();
+                model.insert(k, parts);
+            }
+            1 => {
+                txn.delete(&k).unwrap();
+                model.remove(&k);
+            }
+            2 => {
+                txn.merge(&k, &add(1, i)).unwrap();
+                let entry = model.entry(k).or_insert([0, 0, 0]);
+                entry[1] += i;
+            }
+            _ => {
+                let mut parts = [200 + i, 0, 0];
+                txn.put(&k, &value(parts)).unwrap();
+                txn.merge(&k, &add(2, i)).unwrap();
+                parts[2] += i;
+                model.insert(k, parts);
+            }
+        }
+    }
+
+    let mut probe = txn.cursor(
+        Some(b"k/020"),
+        Some(b"k/030"),
+        ScanDirection::Forward,
+        ScanCheck::Stretch,
+    );
+    let probe_keys = keys(&mut probe, &txn, 64 * 1024);
+    assert_eq!(probe_keys.len(), 7);
+
+    txn.set_savepoint();
+    for i in 10..25u64 {
+        txn.put(format!("k/{i:03}").as_bytes(), &value([999, 0, 0]))
+            .unwrap();
+    }
+    let mut mid = txn.cursor(
+        Some(b"k/010"),
+        Some(b"k/025"),
+        ScanDirection::Reverse,
+        ScanCheck::Stretch,
+    );
+    assert_eq!(keys(&mut mid, &txn, 16).len(), 15);
+    // Unindexed writes above the savepoint's indexed head, discarded together on rollback.
+    txn.delete(b"k/000").unwrap();
+    txn.put(b"k/099", &value([1, 0, 0])).unwrap();
+    txn.rollback_to_savepoint().unwrap();
+
+    let mut expected_fwd: Vec<(Vec<u8>, Vec<u8>)> = model
+        .iter()
+        .map(|(k, parts)| (k.clone(), value(*parts)))
+        .collect();
+    expected_fwd.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut expected_rev = expected_fwd.clone();
+    expected_rev.reverse();
+
+    for (k, v) in &expected_fwd {
+        assert_eq!(txn.get(k).unwrap().as_deref(), Some(v.as_slice()));
+    }
+    assert_eq!(txn.get(b"k/099").unwrap(), None);
+
+    let collect = |direction: ScanDirection, max_bytes: usize| -> Vec<(Vec<u8>, Vec<u8>)> {
+        let mut cursor = txn.cursor(None, None, direction, ScanCheck::Stretch);
+        let mut out = Vec::new();
+        loop {
+            let page = cursor.next_page(&txn, max_bytes).unwrap();
+            out.extend(page.entries.into_iter().map(|(k, v)| (k, v.to_vec())));
+            if page.done {
+                return out;
+            }
+        }
+    };
+
+    assert_eq!(collect(ScanDirection::Forward, 32), expected_fwd);
+    assert_eq!(collect(ScanDirection::Reverse, 32), expected_rev);
+    assert_eq!(collect(ScanDirection::Forward, 64 * 1024), expected_fwd);
+    assert_eq!(collect(ScanDirection::Reverse, 64 * 1024), expected_rev);
+
+    let mut inverted = txn.cursor(
+        Some(b"k/050"),
+        Some(b"k/010"),
+        ScanDirection::Forward,
+        ScanCheck::Stretch,
+    );
+    assert!(keys(&mut inverted, &txn, 64 * 1024).is_empty());
+    let mut equal = txn.cursor(
+        Some(b"k/020"),
+        Some(b"k/020"),
+        ScanDirection::Reverse,
+        ScanCheck::Stretch,
+    );
+    assert!(keys(&mut equal, &txn, 64 * 1024).is_empty());
+}

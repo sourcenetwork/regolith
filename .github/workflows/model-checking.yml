@@ -130,11 +130,12 @@ jobs:
   # step and the version store on it (`version_store`, whose tests are the
   # step's), the positional log and its gate (`wal_log`, `wal_gate`), the
   # stack, the parked list and the job the queues are built on
-  # (`io::stack`, `io::parked`, `io::job`), the in-memory log with the
-  # append it rests on (`env::mem_log`, two tests of `env::mem_file`), and
-  # a transaction's callbacks kept in place and the first four abort
-  # callbacks a claim holds (`transaction::in_place`,
-  # `transaction::first_four`).
+  # (`io::stack`, `io::parked`, `io::job`), the transaction write buffer
+  # (`txn_buffer::`, its lock-free list, `spill` repair on rollback, and
+  # kovan-published range index), the in-memory log with the append it rests on
+  # (`env::mem_log`, two tests of `env::mem_file`), and a transaction's
+  # callbacks kept in place and the first four abort callbacks a claim holds
+  # (`transaction::in_place`, `transaction::first_four`).
   # Interpreted execution is orders of magnitude slower than native, so
   # the tests that would not finish are scaled down under `cfg(miri)` in
   # the tests themselves, with every assertion left intact: the two
@@ -143,8 +144,10 @@ jobs:
   # smaller budget, the `regolith::sync` loops run tens of rounds, not
   # thousands, the range-tombstone tests append 40 and 100 tombstones
   # under their readers, not thousands, and probe every seventh key after
-  # an append, and the ring, the version store, the skip list and the
-  # in-memory log race a handful of operations a thread, not hundreds.
+  # an append, the `txn_buffer::` bulk and concurrent stress loops run tens
+  # of entries and a couple of rounds rather than thousands, and the ring,
+  # the version store, the skip list and the in-memory log race a handful
+  # of operations a thread, not hundreds.
   #
   # A test listed here keeps off the file system: miri does not sync a
   # directory, which every durable write to a real file ends with. The
@@ -189,7 +192,7 @@ jobs:
       # at 49 minutes for 189 tests on a workstation at load 60 to 380; the
       # 290 tests of the list below took 30 minutes on the CI runner.
       - run: |
-          timeout 110m cargo miri test --lib -- --test-threads=1 engine::arena:: engine::skiplist:: engine::memtable:: engine::block:: slice::tests:: sync:: engine::commit::ring:: engine::commit::spare:: engine::take:: engine::version_store:: engine::wal_log:: engine::wal_gate:: engine::io::stack:: engine::io::parked:: engine::io::job:: transaction::in_place:: transaction::first_four:: env::mem_log:: env::mem_file::tests::an_append_at env::mem_file::tests::two_appends_at || {
+          timeout 110m cargo miri test --lib -- --test-threads=1 engine::arena:: engine::skiplist:: engine::memtable:: engine::block:: slice::tests:: sync:: engine::commit::ring:: engine::commit::spare:: engine::take:: engine::version_store:: engine::wal_log:: engine::wal_gate:: engine::io::stack:: engine::io::parked:: engine::io::job:: txn_buffer:: transaction::in_place:: transaction::first_four:: env::mem_log:: env::mem_file::tests::an_append_at env::mem_file::tests::two_appends_at || {
             code=$?
             [ "$code" -ne 124 ] || echo "::error::miri did not finish within 110 minutes and was stopped"
             exit "$code"

@@ -176,6 +176,16 @@ pub(super) fn fold_by_key(
     reverse: bool,
     merge: Option<&dyn MergeOperator>,
 ) -> Vec<(Vec<u8>, KeyWrites)> {
+    let already_ordered = chains.windows(2).all(|pair| {
+        if reverse {
+            pair[0].0 >= pair[1].0
+        } else {
+            pair[0].0 <= pair[1].0
+        }
+    });
+    if already_ordered {
+        return fold_ordered_chains(chains.into_iter(), merge);
+    }
     // Sorts positions, not entries, with the position breaking ties between
     // writes of one key: an unstable sort that still leaves a key's writes
     // newest first, as `fold` needs, and needs no scratch for the entries.
@@ -188,10 +198,17 @@ pub(super) fn fold_by_key(
         };
         keys.then(a.cmp(&b))
     });
-    let mut chains = order
+    let ordered = order
         .into_iter()
-        .map(|at| std::mem::replace(&mut chains[at], (Vec::new(), Write::Delete)))
-        .peekable();
+        .map(|at| std::mem::replace(&mut chains[at], (Vec::new(), Write::Delete)));
+    fold_ordered_chains(ordered, merge)
+}
+
+fn fold_ordered_chains<I>(chains: I, merge: Option<&dyn MergeOperator>) -> Vec<(Vec<u8>, KeyWrites)>
+where
+    I: Iterator<Item = (Vec<u8>, Write)>,
+{
+    let mut chains = chains.peekable();
     let mut folded = Vec::new();
     while let Some((key, first)) = chains.next() {
         let rest = std::iter::from_fn(|| chains.next_if(|(next, _)| *next == key));

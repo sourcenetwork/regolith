@@ -40,10 +40,14 @@ impl Clone for CountedValue {
 
 #[test]
 fn narrow_snapshot_copies_only_matching_latest_values() {
+    #[cfg(not(miri))]
+    const COUNT: usize = 12_000;
+    #[cfg(miri)]
+    const COUNT: usize = 120;
     for spill_at in [0, 16] {
         let copies = Arc::new(AtomicUsize::new(0));
         let buffer = TxnBuffer::new(spill_at);
-        for key in 0..12_000 {
+        for key in 0..COUNT {
             buffer.insert(
                 key,
                 CountedValue {
@@ -75,11 +79,11 @@ fn narrow_snapshot_copies_only_matching_latest_values() {
         assert_eq!(copies.load(Ordering::Relaxed), 2);
         assert!(
             buffer
-                .chains_matching(|key| *key >= 12_000, |_| true)
+                .chains_matching(|key| *key >= COUNT, |_| true)
                 .is_empty()
         );
         assert_eq!(copies.load(Ordering::Relaxed), 2);
-        assert_eq!(buffer.chains_matching(|_| true, |_| true).len(), 12_000);
+        assert_eq!(buffer.chains_matching(|_| true, |_| true).len(), COUNT);
     }
 }
 
@@ -118,6 +122,14 @@ fn a_chain_runs_newest_first_through_the_last_replacement() {
 
 #[test]
 fn a_chain_among_ten_thousand_unrelated_entries_is_read_whole() {
+    #[cfg(not(miri))]
+    const UNRELATED: i32 = 10_000;
+    #[cfg(miri)]
+    const UNRELATED: i32 = 100;
+    #[cfg(not(miri))]
+    const TRAILING: i32 = 100;
+    #[cfg(miri)]
+    const TRAILING: i32 = 20;
     for spill_at in [0, 2, 16, 100_000] {
         let buffer = TxnBuffer::new(spill_at);
         // The key's first writes lie beneath the unrelated entries, the rest
@@ -125,13 +137,13 @@ fn a_chain_among_ten_thousand_unrelated_entries_is_read_whole() {
         for value in [1, 2] {
             buffer.insert(1, value);
         }
-        for key in 100..10_100 {
+        for key in 100..(100 + UNRELATED) {
             buffer.insert(key, 0);
         }
         for value in [3, 4] {
             buffer.insert(1, value);
         }
-        for key in 10_100..10_200 {
+        for key in (100 + UNRELATED)..(100 + UNRELATED + TRAILING) {
             buffer.insert(key, 0);
         }
         let never = |_: &i32| false;
@@ -276,9 +288,16 @@ fn assert_chains_match_the_list(
 
 #[test]
 fn threads_writing_one_key_leave_its_chain_and_the_index_in_list_order() {
+    #[cfg(not(miri))]
     const WRITES: usize = 200;
+    #[cfg(miri)]
+    const WRITES: usize = 15;
+    #[cfg(not(miri))]
+    const ROUNDS: usize = 50;
+    #[cfg(miri)]
+    const ROUNDS: usize = 2;
     for spill_at in [2, 16] {
-        for round in 0..50 {
+        for round in 0..ROUNDS {
             let buffer = TxnBuffer::new(spill_at);
             // Enough unrelated entries for the index to exist before the
             // threads start, and one more key each of them writes beside the
@@ -307,8 +326,15 @@ fn threads_writing_one_key_leave_its_chain_and_the_index_in_list_order() {
 
 #[test]
 fn threads_writing_one_key_while_the_index_is_built_lose_nothing() {
+    #[cfg(not(miri))]
     const WRITES: usize = 60;
-    for round in 0..100 {
+    #[cfg(miri)]
+    const WRITES: usize = 12;
+    #[cfg(not(miri))]
+    const ROUNDS: usize = 100;
+    #[cfg(miri)]
+    const ROUNDS: usize = 3;
+    for round in 0..ROUNDS {
         let buffer = TxnBuffer::new(8);
         let start = Barrier::new(3);
         std::thread::scope(|scope| {

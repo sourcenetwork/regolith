@@ -45,12 +45,17 @@
 
 #![allow(unsafe_code)]
 
+use core::borrow::Borrow;
 use core::hash::Hash;
-use std::ops::ControlFlow;
+use std::ops::{Bound, ControlFlow};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicUsize, Ordering};
 
 use kovan_map::HopscotchMap as ConcurrentMap;
+
+mod range_index;
+#[cfg(not(loom))]
+use range_index::{RangeIndex, RebuildGuard};
 
 struct Node<K, V> {
     key: K,
@@ -93,7 +98,11 @@ unsafe impl<K: Send + Sync, V: Send + Sync> Send for NodeRef<K, V> {}
 unsafe impl<K: Send + Sync, V: Send + Sync> Sync for NodeRef<K, V> {}
 
 /// A transaction's buffered entries, keyed and lock-free.
-pub(crate) struct TxnBuffer<K: 'static, V: 'static> {
+pub(crate) struct TxnBuffer<K, V>
+where
+    K: Send + Sync + 'static,
+    V: 'static,
+{
     /// Newest first. Null while the buffer is empty, which is the state
     /// that has to cost nothing.
     head: AtomicPtr<Node<K, V>>,
@@ -118,17 +127,49 @@ pub(crate) struct TxnBuffer<K: 'static, V: 'static> {
     /// Set once the spill map has absorbed the entries that predate it,
     /// after which a lookup can trust the map alone.
     spill_seeded: AtomicBool,
+    /// Sorted key runs covering entries with `order < covered`, published
+    /// lazily through kovan on range scans once `len > spill_at`. Empty on
+    /// small and write-only transactions; omitted under `--cfg loom` because
+    /// kovan's epoch collector is not loom-instrumented (same pattern as
+    /// `TombstoneLog`).
+    #[cfg(not(loom))]
+    range_index: kovan::AtomOption<RangeIndex<K>>,
+    /// Mirrors `range_index.covered()` so rebuild checks and exclusive
+    /// rollbacks avoid pinning kovan when no index covers the popped suffix.
+    #[cfg(not(loom))]
+    range_covered: AtomicUsize,
+    /// Single-builder gate for publishing an updated `range_index` snapshot.
+    #[cfg(not(loom))]
+    range_rebuilding: AtomicBool,
 }
 
-// SAFETY: the pointers reach nodes this buffer allocated and never hands
-// out, and nothing is freed until `Drop` takes `&mut self`. Sharing the
-// buffer therefore shares immutable nodes plus atomics (the back-links
-// included), so it is `Send` and `Sync` exactly when the data it holds is.
-unsafe impl<K: Send + Sync + 'static, V: Send + Sync + 'static> Send for TxnBuffer<K, V> {}
+// SAFETY: list pointers reach nodes this buffer allocated and never hands
+// out, and list nodes are immutable until freed under `&mut self`
+// (`truncate_into`, `drain_with`, or `Drop`). Under `#[cfg(not(loom))]`,
+// `range_index` (`kovan::AtomOption<RangeIndex<K>>`) is `Send + Sync` for
+// `K: Send + Sync + 'static` and retires superseded snapshots under `&self`
+// through kovan epoch reclamation. Sharing the buffer therefore shares
+// immutable nodes, atomics (including back-links), and kovan-managed
+// snapshots, so it is `Send` and `Sync` when `K` and `V` are.
+unsafe impl<K, V> Send for TxnBuffer<K, V>
+where
+    K: Send + Sync + 'static,
+    V: Send + Sync + 'static,
+{
+}
 // SAFETY: see the `Send` impl above.
-unsafe impl<K: Send + Sync + 'static, V: Send + Sync + 'static> Sync for TxnBuffer<K, V> {}
+unsafe impl<K, V> Sync for TxnBuffer<K, V>
+where
+    K: Send + Sync + 'static,
+    V: Send + Sync + 'static,
+{
+}
 
-impl<K: 'static, V: 'static> Default for TxnBuffer<K, V> {
+impl<K, V> Default for TxnBuffer<K, V>
+where
+    K: Send + Sync + 'static,
+    V: 'static,
+{
     fn default() -> Self {
         Self {
             head: AtomicPtr::new(core::ptr::null_mut()),
@@ -138,6 +179,12 @@ impl<K: 'static, V: 'static> Default for TxnBuffer<K, V> {
             spill_at: 0,
             spill_published: AtomicBool::new(false),
             spill_seeded: AtomicBool::new(false),
+            #[cfg(not(loom))]
+            range_index: kovan::AtomOption::none(),
+            #[cfg(not(loom))]
+            range_covered: AtomicUsize::new(0),
+            #[cfg(not(loom))]
+            range_rebuilding: AtomicBool::new(false),
         }
     }
 }
@@ -158,6 +205,12 @@ where
             spill_at,
             spill_published: AtomicBool::new(false),
             spill_seeded: AtomicBool::new(false),
+            #[cfg(not(loom))]
+            range_index: kovan::AtomOption::none(),
+            #[cfg(not(loom))]
+            range_covered: AtomicUsize::new(0),
+            #[cfg(not(loom))]
+            range_rebuilding: AtomicBool::new(false),
         }
     }
 
@@ -362,6 +415,25 @@ where
         self.spill.get().is_some()
     }
 
+    /// Whether the lazy ordered range index is built.
+    #[cfg(test)]
+    pub(crate) fn is_range_indexed(&self) -> bool {
+        #[cfg(not(loom))]
+        {
+            self.range_index.is_some()
+        }
+        #[cfg(loom)]
+        {
+            false
+        }
+    }
+
+    /// Number of entries covered by the current range index snapshot.
+    #[cfg(all(test, not(loom)))]
+    pub(crate) fn range_covered_for_test(&self) -> usize {
+        self.range_covered.load(Ordering::Acquire)
+    }
+
     /// Publish the spill map, then link in everything already listed.
     ///
     /// Order matters: publishing first means every insert that follows
@@ -479,6 +551,7 @@ where
     /// materializing the database side would not be. `include` runs before
     /// anything is copied, so a narrow scan does not clone unrelated
     /// buffered values, especially during a large history replay.
+    #[cfg(test)]
     pub(crate) fn chains_matching(
         &self,
         include: impl Fn(&K) -> bool,
@@ -515,30 +588,44 @@ where
     /// [`Self::truncate`], handing each entry it takes off to `taken`, newest
     /// first, instead of dropping it: what a rollback inside a transaction
     /// callback keeps, so the callback failing can put it back.
-    pub(crate) fn truncate_into(&mut self, len: usize, mut taken: impl FnMut((K, V))) {
-        let before = *self.len.get_mut();
-        let mut remaining = before;
-        let mut head = *self.head.get_mut();
-        while remaining > len && !head.is_null() {
-            // SAFETY: `&mut self` makes this thread the only one that can reach
-            // the list, and `head` is a node `push` allocated by `Box::into_raw`.
-            let node = unsafe { Box::from_raw(head) };
-            if let Some(spill) = self.spill.get() {
-                // The head is the newest node of its key, so the index holds
-                // it. Its older node, if any, is the key's newest now.
-                let older = Self::older(&node);
-                spill.compute(node.key.clone(), |_| {
+    pub(crate) fn truncate_into<F>(&mut self, len: usize, mut taken: F)
+    where
+        F: FnMut((K, V)),
+    {
+        while *self.len.get_mut() > len && !self.head.get_mut().is_null() {
+            if let Some(spill) = self.spill.get()
+                && let Some(head_ref) = self.nodes().next()
+            {
+                // Repair `spill` while `head` is still owned by the list so a
+                // panic in `K::eq`, `K::hash`, or `K::clone` cannot free `head`
+                // while the map still names it.
+                let older = Self::older(head_ref);
+                spill.compute(head_ref.key.clone(), |_| {
                     (!older.is_null()).then_some(NodeRef(older))
                 });
             }
-            head = node.next;
-            remaining -= 1;
+
+            let head = *self.head.get_mut();
+            // SAFETY: `&mut self` makes this thread the only one that can reach
+            // the list, and `head` is a node `push` allocated by `Box::into_raw`.
+            let node = unsafe { Box::from_raw(head) };
+            *self.head.get_mut() = node.next;
+            let len_mut = self.len.get_mut();
+            *len_mut -= 1;
+            #[cfg(not(loom))]
+            let remaining = *len_mut;
+            self.removed += 1;
+            #[cfg(not(loom))]
+            if remaining < *self.range_covered.get_mut() {
+                // Rollback crossed into the indexed prefix: drop the snapshot
+                // so reused `order` positions are never skipped as covered.
+                *self.range_covered.get_mut() = 0;
+                self.range_index = kovan::AtomOption::none();
+            }
+
             let Node { key, value, .. } = *node;
             taken((key, value));
         }
-        *self.head.get_mut() = head;
-        *self.len.get_mut() = remaining;
-        self.removed += (before - remaining) as u64;
     }
 
     /// Rule out repeated keys without allocating; large unindexed buffers stay conservative.
@@ -574,25 +661,252 @@ where
     /// Each node leaves the list before `f` sees it, so a panic in `f` leaves
     /// the rest listed, and the buffer's `Drop` frees them.
     pub(crate) fn drain_with(&mut self, mut f: impl FnMut(K, V)) {
-        // The index points into the list, so it goes first.
-        self.spill = OnceLock::new();
+        // Clear publication flags before dropping the indexes so an unwind
+        // from a key destructor cannot leave `spill_seeded` set without a map.
         *self.spill_published.get_mut() = false;
         *self.spill_seeded.get_mut() = false;
-        let taken = *self.len.get_mut();
-        *self.len.get_mut() = 0;
-        self.removed += taken as u64;
+        self.spill = OnceLock::new();
+        #[cfg(not(loom))]
+        {
+            *self.range_covered.get_mut() = 0;
+            self.range_index = kovan::AtomOption::none();
+        }
         while !self.head.get_mut().is_null() {
             // SAFETY: `&mut self` makes this thread the only one that can reach
             // the list, and the head is a node `push` allocated by `Box::into_raw`.
             let node = unsafe { Box::from_raw(*self.head.get_mut()) };
             *self.head.get_mut() = node.next;
+            let len_mut = self.len.get_mut();
+            *len_mut = len_mut.saturating_sub(1);
+            self.removed += 1;
             let Node { key, value, .. } = *node;
             f(key, value);
         }
     }
 }
 
-impl<K: 'static, V: 'static> Drop for TxnBuffer<K, V> {
+impl<K, V> TxnBuffer<K, V>
+where
+    K: Hash + Eq + Ord + Clone + Send + Sync + 'static,
+    V: Clone + Send + Sync + 'static,
+{
+    /// The entries of keys in `bounds`, ordered ascending (or descending when
+    /// `reverse` is true), with each key's entries newest first through the
+    /// first value `done` accepts.
+    ///
+    /// `done` must depend only on the value it receives, not on the order in
+    /// which keys are visited.
+    ///
+    /// Below `spill_at` entries (or when `spill_at == 0`) this walks the list
+    /// inline with no ordered-index allocation. Past `spill_at` (once `spill`
+    /// is seeded), a lock-free sorted snapshot published through
+    /// [`kovan::AtomOption`] covers the indexed prefix and is unioned with the
+    /// short unindexed tail, reading each matching key's chain via
+    /// [`Self::walk_chain_placed`] capped at the sampled head order. Because
+    /// [`Self::link`] splices each key's chain in list order, chains are
+    /// always emitted newest-first. Every write completed before the scan
+    /// starts is visible, and per-key walks stop at the sampled head cutoff.
+    /// Matching [`Self::get`], an in-flight write not yet linked into `spill`
+    /// can be skipped under a newer completed write of the same key;
+    /// [`Self::generation`] advances only after linking, so cursors refold.
+    pub(crate) fn chains_in_range<Q, F>(
+        &self,
+        bounds: (Bound<&Q>, Bound<&Q>),
+        reverse: bool,
+        done: F,
+    ) -> Vec<(K, V)>
+    where
+        K: Borrow<Q>,
+        Q: Ord + ?Sized,
+        F: Fn(&V) -> bool,
+    {
+        let (start, end) = bounds;
+        if range_index::is_empty_range(start, end) {
+            return Vec::new();
+        }
+        if self.spill_at == 0
+            || self.len() <= self.spill_at
+            || !self.spill_seeded.load(Ordering::Acquire)
+        {
+            return self.chains_in_range_linear(start, end, reverse, &done);
+        }
+        #[cfg(loom)]
+        {
+            self.chains_in_range_linear(start, end, reverse, &done)
+        }
+        #[cfg(not(loom))]
+        {
+            self.chains_in_range_indexed(start, end, reverse, &done)
+        }
+    }
+
+    #[cfg(not(loom))]
+    fn chains_in_range_indexed<Q, F>(
+        &self,
+        start: Bound<&Q>,
+        end: Bound<&Q>,
+        reverse: bool,
+        done: &F,
+    ) -> Vec<(K, V)>
+    where
+        K: Borrow<Q>,
+        Q: Ord + ?Sized,
+        F: Fn(&V) -> bool,
+    {
+        let covered_hint = self.range_covered.load(Ordering::Acquire);
+        let head_len = self.nodes().next().map_or(0, |node| node.order + 1);
+        if head_len == 0 {
+            return Vec::new();
+        }
+        if covered_hint == 0 || head_len.saturating_sub(covered_hint) >= range_index::REBUILD_DELTA
+        {
+            self.maybe_rebuild_range_index();
+        }
+
+        // Load the snapshot before walking `self.nodes()` so `self.head` is
+        // always at or past `covered` and the snapshot plus tail cover every
+        // entry in the buffer. Copy only matching `Arc<K>` handles and drop
+        // the kovan guard before walking chains or invoking `done`.
+        let snapshot = self.range_index.load();
+        let covered = snapshot.as_ref().map_or(0, |index| index.covered());
+
+        let mut matched: Vec<range_index::MatchedKey<'_, K>> = Vec::new();
+        if let Some(index) = snapshot.as_deref() {
+            index.collect_matching_keys(start, end, &mut matched);
+        }
+        drop(snapshot);
+
+        // Record the sampled head order so every per-key chain walk below is
+        // capped at one head cutoff rather than observing writes pushed later.
+        let mut cutoff_order = head_len - 1;
+        for (seen, node) in self.nodes().enumerate() {
+            if seen == 0 {
+                cutoff_order = node.order;
+            }
+            if node.order < covered {
+                break;
+            }
+            if range_index::in_bounds(&node.key, start, end) {
+                matched.push(range_index::MatchedKey::Tail(&node.key));
+            }
+        }
+        if matched.is_empty() {
+            return Vec::new();
+        }
+        if matched.len() > 1 {
+            if reverse {
+                matched.sort_unstable_by(|a, b| b.cmp(a));
+            } else {
+                matched.sort_unstable();
+            }
+            matched.dedup();
+        }
+
+        let mut out = Vec::new();
+        for key in &matched {
+            let key = key.as_key();
+            self.walk_chain_placed::<K>(key, |order, value| {
+                if order > cutoff_order {
+                    return ControlFlow::Continue(());
+                }
+                out.push((key.clone(), value.clone()));
+                if done(value) {
+                    ControlFlow::Break(())
+                } else {
+                    ControlFlow::Continue(())
+                }
+            });
+        }
+        out
+    }
+
+    /// Publish an updated sorted key snapshot covering the unindexed tail when
+    /// no other thread is already rebuilding.
+    #[cfg(not(loom))]
+    fn maybe_rebuild_range_index(&self) {
+        if self
+            .range_rebuilding
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return;
+        }
+        let _guard = RebuildGuard(&self.range_rebuilding);
+
+        let current = self.range_index.load();
+        let covered = current.as_ref().map_or(0, |index| index.covered());
+        let prev_runs = current
+            .as_deref()
+            .map_or_else(Vec::new, |index| index.runs().to_vec());
+        // Drop the guard before cloning keys, sorting, or publishing so kovan
+        // is never pinned across user `Clone`/`Ord` code or the retiring store.
+        drop(current);
+        let mut head_covered = covered;
+        let mut fresh: Vec<K> = Vec::new();
+        for node in self.nodes() {
+            if node.order < covered {
+                break;
+            }
+            if fresh.is_empty() {
+                head_covered = node.order + 1;
+            }
+            fresh.push(node.key.clone());
+        }
+        if head_covered == covered {
+            return;
+        }
+        if covered > 0 && head_covered - covered < range_index::REBUILD_DELTA {
+            return;
+        }
+        fresh.sort();
+        fresh.dedup();
+
+        let next = RangeIndex::with_merged(head_covered, &prev_runs, fresh);
+        self.range_index.store_some(next);
+        self.range_covered.store(head_covered, Ordering::Release);
+        crate::engine::reclaim::submit();
+    }
+
+    fn chains_in_range_linear<Q, F>(
+        &self,
+        start: Bound<&Q>,
+        end: Bound<&Q>,
+        reverse: bool,
+        done: &F,
+    ) -> Vec<(K, V)>
+    where
+        K: Borrow<Q>,
+        Q: Ord + ?Sized,
+        F: Fn(&V) -> bool,
+    {
+        let mut out = Vec::new();
+        let mut finished: std::collections::HashSet<&K> = std::collections::HashSet::new();
+        for node in self.nodes() {
+            if range_index::in_bounds(&node.key, start, end) && !finished.contains(&node.key) {
+                if done(&node.value) {
+                    finished.insert(&node.key);
+                }
+                out.push((node.key.clone(), node.value.clone()));
+            }
+        }
+        if out.len() > 1 {
+            out.sort_by(|a, b| {
+                if reverse {
+                    b.0.cmp(&a.0)
+                } else {
+                    a.0.cmp(&b.0)
+                }
+            });
+        }
+        out
+    }
+}
+
+impl<K, V> Drop for TxnBuffer<K, V>
+where
+    K: Send + Sync + 'static,
+    V: 'static,
+{
     fn drop(&mut self) {
         // `&mut self`: a plain read, not a locked exchange.
         let mut cursor = core::mem::replace(self.head.get_mut(), core::ptr::null_mut());
@@ -604,6 +918,9 @@ impl<K: 'static, V: 'static> Drop for TxnBuffer<K, V> {
         }
     }
 }
+
+#[cfg(test)]
+mod range_tests;
 
 #[cfg(test)]
 mod scan_tests;

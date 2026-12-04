@@ -74,7 +74,7 @@
 \*   | buf               | transaction.rs `appends` (OnceLock<Box<TxnBuffer<(),|
 \*   |                   | Queued>>>), made by transaction/append.rs:344       |
 \*   |                   | appends_buffer; walk_chain_placed visits it newest  |
-\*   |                   | first with each place (txn_buffer.rs:451)           |
+\*   |                   | first with each place (txn_buffer.rs:523)           |
 \*   | an append in buf  | transaction/withdraw.rs:27 Queued::Append           |
 \*   | a note in buf     | transaction/withdraw.rs:30 Queued::Withdrawal       |
 \*   | PlaceOf(i)        | txn_buffer.rs Node::order, counted here from 1      |
