@@ -246,3 +246,8 @@ import Regolith.LandingLifetime
 -- A let-go landing frees its block whatever kovan's reclamation schedule:
 -- `proofs/tla/LandingReclaim.tla`.
 import Regolith.LandingReclaim
+-- Geometric sorted runs for lazy uncommitted range scans: two-way merges
+-- preserve strict sorting and the 2x run bound, `partition_point` slicing
+-- returns the exact in-bounds union, and snapshot plus tail covers every
+-- write at every size. Backs `proofs/tla/TxnBufferRangeIndex.tla`.
+import Regolith.TxnBufferRangeIndex

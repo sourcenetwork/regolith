@@ -1453,6 +1453,19 @@ tla:
     check MC_TombstoneLog_Red_HorizonFirst    RED PublishedSeen
     check MC_TombstoneLog_Red_LoadStore       RED OneSlotEach
     check MC_TombstoneLog_Red_LoadStore_Lost  RED PublishedSeen
+    # Lazy kovan-reclaimed sorted range index over `TxnBuffer` for uncommitted
+    # range scans. Lean: Regolith/TxnBufferRangeIndex.lean,
+    # withMerged_preserves_inv, collectMatchingKeys_mem, inv_reachable,
+    # reachable_completed_writes_seen, and cappedWalk_mem.
+    spec=TxnBufferRangeIndex
+    check MC_TxnBufferRangeIndex_Green                 GREEN
+    check MC_TxnBufferRangeIndex_Green_Rollback        GREEN
+    check MC_TxnBufferRangeIndex_Red_NoTailScan        RED CompletedWritesSeen
+    check MC_TxnBufferRangeIndex_Red_NoClearOnRollback RED CompletedWritesSeen
+    check MC_TxnBufferRangeIndex_Red_NoPinReclaim      RED NoUseAfterReclaim
+    check MC_TxnBufferRangeIndex_Red_TwoBuilders       RED IndexMonotone
+    check MC_TxnBufferRangeIndex_Red_BypassSpill       RED ScanAgreesWithSpill
+    check MC_TxnBufferRangeIndex_Red_NoCutoff          RED NoWritesPastCutoff
     # 4.6, Phase 7c1: the open-file slot table under max_open_files. Lean:
     # Regolith/OpenFileTable.lean, open_le_cap, never_closes_in_use,
     # reads_own_file.

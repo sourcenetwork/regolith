@@ -18,7 +18,7 @@
 //! time.
 
 use std::iter::Peekable;
-use std::ops::ControlFlow;
+use std::ops::{Bound, ControlFlow};
 use std::sync::Arc;
 
 use crate::column_family::{DEFAULT_CF_ID, cf_lower_bound, cf_upper_bound, prefix_key};
@@ -469,19 +469,33 @@ impl TxnCursor {
     /// walk has yet to reach.
     fn fold(&mut self, txn: &Transaction) {
         let (lo, hi, position, reverse) = (&self.lo, &self.hi, &self.position, self.reverse);
+        let start = if reverse {
+            lo.as_deref().map_or(Bound::Unbounded, Bound::Included)
+        } else {
+            match (lo.as_deref(), position.as_deref()) {
+                (None, None) => Bound::Unbounded,
+                (Some(lo), None) => Bound::Included(lo),
+                (None, Some(at)) => Bound::Excluded(at),
+                (Some(lo), Some(at)) if at >= lo => Bound::Excluded(at),
+                (Some(lo), Some(_)) => Bound::Included(lo),
+            }
+        };
+        let end = if reverse {
+            match (hi.as_deref(), position.as_deref()) {
+                (None, None) => Bound::Unbounded,
+                (Some(hi), None) => Bound::Excluded(hi),
+                (None, Some(at)) => Bound::Excluded(at),
+                (Some(hi), Some(at)) => Bound::Excluded(hi.min(at)),
+            }
+        } else {
+            hi.as_deref().map_or(Bound::Unbounded, Bound::Excluded)
+        };
         // Read before the buffer is, so a write that lands during the fold
         // makes the next step fold again instead of being taken for folded.
         let generation = txn.write_mark();
-        let chains = txn.writes.chains_matching(
-            |key| {
-                lo.as_ref().is_none_or(|lo| key >= lo)
-                    && hi.as_ref().is_none_or(|hi| key < hi)
-                    && position
-                        .as_ref()
-                        .is_none_or(|at| if reverse { key < at } else { key > at })
-            },
-            Write::is_terminator,
-        );
+        let chains = txn
+            .writes
+            .chains_in_range((start, end), reverse, Write::is_terminator);
         self.buffered = fold_by_key(chains, reverse, txn.engine.merge_operator())
             .into_iter()
             .peekable();

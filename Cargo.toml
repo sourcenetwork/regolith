@@ -10,7 +10,7 @@ resolver = "2"
 
 [package]
 name = "regolith"
-version = "0.2.5"
+version = "0.2.6"
 edition = "2024"
 authors = [
     "Ivan Vercenco <ivan@source.network>",
@@ -277,4 +277,8 @@ harness = false
 
 [[bench]]
 name = "merge_commit"
+harness = false
+
+[[bench]]
+name = "txn_buffer_range"
 harness = false
