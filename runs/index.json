@@ -1,6 +1,26 @@
 {
  "runs": [
   {
+   "file": "6621f2e681e9e49b59c6ba9a5bbbbe9d13611205.json",
+   "commit": "6621f2e681e9e49b59c6ba9a5bbbbe9d13611205",
+   "label": "main",
+   "timestamp": "2026-12-05T16:44:33Z",
+   "toolchain": "rustc 1.100.1 (20ddd0171 2026-11-25)",
+   "loadguard_passed": false,
+   "trust": {
+    "throughput": null,
+    "rss": "clean",
+    "binary_size": "clean",
+    "correctness": "clean",
+    "isolation": "contaminated",
+    "timings": null,
+    "allocs": "clean",
+    "scan_stream": "clean",
+    "viability": "absent"
+   },
+   "peak_ops": null
+  },
+  {
    "file": "7fd0c6fe459b6ff57bb62aa47e1b5ee419705013.json",
    "commit": "7fd0c6fe459b6ff57bb62aa47e1b5ee419705013",
    "label": "main",
