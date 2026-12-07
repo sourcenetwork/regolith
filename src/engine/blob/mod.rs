@@ -1,0 +1,122 @@
+//! Value separation: the blob files large values live in, the pointers the
+//! tree keeps in their place, and the sweeper that reclaims a file's space
+//! once nothing live can read it.
+//!
+//! # The mechanism
+//!
+//! A `put` whose value is at least [`crate::Options::value_separation_threshold`]
+//! bytes is appended to a blob file and the tree stores a
+//! [`pointer::BlobPointer`] instead of the value. Everything downstream of
+//! that choice sees an ordinary small value: the commit fast paths, the
+//! merge folding, recovery, the transaction conflict rules and the
+//! iterator all carry the pointer through unread. It is resolved at the
+//! one place where a resolved value is handed to a caller, so `get`,
+//! `get_slice`, `has`, `get_size`, the merge chain and every iterator
+//! agree by construction rather than by four copies of the same rule.
+//!
+//! Compaction moves pointers, not values. A compaction that rewrites a
+//! table copies the pointer bytes, which is why the bytes written to
+//! compact a separated value do not grow with the value.
+//!
+//! # Why a file per file
+//!
+//! Blob files are [`Version`](super::manifest::Version) members with the
+//! same lifetime rules as the SSTables already there, so the machinery
+//! that already protects a live reader from a concurrent compaction, that
+//! already removes what the manifest does not name at open, and that is
+//! already model-checked, protects blob files too. A single global log
+//! would need a second durable index of its own and a second set of rules
+//! about when a record in it may be dropped, and a snapshot would have to
+//! pin positions in it rather than pinning whole files.
+//!
+//! # Durability
+//!
+//! A value's bytes are appended to its blob file and synced *before* the
+//! write-ahead log record that carries the pointer. A crash between the
+//! two leaves an unreferenced record in the blob file, which the sweeper
+//! finds by asking the tree and drops; the opposite order would leave a
+//! pointer to bytes that were never written, which is data loss. This is
+//! the order WiscKey and BlobDB both use.
+//!
+//! # What the caller must uphold
+//!
+//! Value separation is off in every profile until a workload measures it
+//! on. It is transparent when on: every read API returns the same bytes
+//! whether a value was separated or not, and a database written with it
+//! off is read correctly with it on. A database whose blob files are
+//! damaged reports [`crate::Error::Corruption`]; it never returns another
+//! key's bytes as a value.
+
+// Part of this module is reachable from the engine and part is not. The
+// read half is: `manifest` names blob files, reopens a reader for each on
+// replay, and `orphan_sweep` removes the ones it does not name. The write
+// half — the writer, the pointer encoding, the record framing — has no
+// caller yet: nothing in the commit, flush or compaction paths appends a
+// value to a blob file, so nothing produces a pointer for that half to
+// resolve. The allow is that fact stated once, so the check gate stays clean
+// without pretending the code is reachable. Delete it with the last commit
+// that wires a caller.
+#![allow(dead_code)]
+
+use std::path::{Path, PathBuf};
+
+pub(crate) mod file;
+pub(crate) mod pointer;
+pub(crate) mod record;
+pub(crate) mod write;
+
+/// Bytes of the body a separated value leaves in the tree: the format
+/// version, three 8-byte numbers, and a 4-byte checksum over the first 25.
+pub(crate) const BLOB_POINTER_LEN: usize = 29;
+
+/// Lower bound on a blob file's size. A file smaller than this would be
+/// sealed by nearly every workload before it held enough records to make
+/// a sequential scan worth it.
+pub(crate) const MIN_BLOB_FILE_SIZE: u64 = 1024 * 1024;
+
+/// Name of a blob file inside the database's blob directory.
+pub(crate) fn blob_filename(file_number: u64) -> String {
+    format!("{file_number:06}.blob")
+}
+
+/// The directory a database's blob files live in, given its SSTable
+/// directory: `blobs` beside `sst`, both under the database directory.
+///
+/// Siblings rather than one mixed directory, because the two are walked by
+/// two sweeps with two rules and a `sst` file and a `blob` file are never
+/// opened by the same reader.
+pub(crate) fn blob_dir_for(sst_dir: &Path) -> PathBuf {
+    match sst_dir.parent() {
+        Some(db_dir) => db_dir.join("blobs"),
+        None => sst_dir.join("blobs"),
+    }
+}
+
+/// The file number `name` names, or `None` when it is not a blob file.
+pub(crate) fn blob_file_number(name: &str) -> Option<u64> {
+    name.strip_suffix(".blob")?.parse().ok()
+}
+
+/// An error about the bytes in a blob file or in a pointer.
+///
+/// Corrupt rather than `io::ErrorKind::InvalidData`, because a caller that
+/// reads a damaged value must not confuse it with a disk that refused a
+/// read: the first says the database's bytes are wrong and nothing will
+/// retry, the second says the host failed a read and a retry may work.
+pub(crate) fn corrupt(message: impl Into<String>) -> std::io::Error {
+    std::io::Error::new(std::io::ErrorKind::InvalidData, message.into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn file_names_round_trip() {
+        assert_eq!(blob_filename(7), "000007.blob");
+        assert_eq!(blob_file_number("000007.blob"), Some(7));
+        assert_eq!(blob_file_number("000007.sst"), None);
+        assert_eq!(blob_file_number("000007"), None);
+        assert_eq!(blob_file_number("liveliness.blob"), None);
+    }
+}

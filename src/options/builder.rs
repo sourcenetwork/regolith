@@ -701,6 +701,112 @@ impl Options {
         self.max_open_files = max_open_files;
         self
     }
+
+    /// Keep values of at least [`Options::value_separation_threshold`]
+    /// bytes in append-only blob files and store a 29-byte pointer in
+    /// their place, so compaction rewrites the pointer rather than the
+    /// value.
+    ///
+    /// **Off in every profile.** Separation pays off when values are
+    /// large and the store rewrites them many times over; it costs an
+    /// extra file to keep, an extra read per large value, and a sweeper
+    /// that copies a file's live bytes once they are mostly dead. A
+    /// workload of small values pays all of that and gains nothing. It
+    /// is `false` in [`Options::default`], [`Options::embedded`],
+    /// [`Options::wasm`] and [`Options::memory`], and each of them stays
+    /// that way until a workload measures it on. Turn it on and measure:
+    ///
+    /// - **On, for [`Options::default`],** when the values are at least a
+    ///   few KiB, are mostly overwritten or deleted as whole units, and
+    ///   the store compacts more than once. That is the case the
+    ///   mechanism exists for: on a workload of 64 KiB to 512 KiB pieces
+    ///   written once and deleted whole, every byte of a value is
+    ///   otherwise rewritten on every level it passes.
+    /// - **On, for [`Options::embedded`] and [`Options::memory`],** when
+    ///   the values are large relative to
+    ///   [`Options::write_buffer_size`]. A separated value never enters a
+    ///   memtable, so it also never forces the flush an outsized inline
+    ///   value forces.
+    /// - **Off, for [`Options::wasm`],** until measured there: a blob
+    ///   file is a second file to hold open and a second read per large
+    ///   value, and linear memory never gives a page back.
+    ///
+    /// It is transparent when on: a database written with it off is read
+    /// correctly with it on, and every read API returns the same bytes
+    /// either way. A damaged blob file reports
+    /// [`crate::Error::Corruption`]; it never returns another key's
+    /// bytes as a value.
+    ///
+    /// Default: `false`.
+    #[must_use]
+    pub fn value_separation(mut self, value_separation: bool) -> Self {
+        self.value_separation = value_separation;
+        self
+    }
+
+    /// Values of at least this many bytes are separated into a blob file
+    /// while [`Options::value_separation`] is on. Shorter values stay
+    /// inline.
+    ///
+    /// Must be at least 30, one past the 29-byte pointer a separated
+    /// value leaves behind; [`Options::validate`] rejects anything lower
+    /// while separation is on. The bound exists because the read path
+    /// tells a separated value from an inline one by the stored body's
+    /// length alone, and a caller's value of exactly the pointer's length
+    /// is separated whatever this says, so no inline value is ever that
+    /// long.
+    ///
+    /// Set it to the size below which a value is cheaper inline: the
+    /// pointer, the record header in the blob file and the second read
+    /// are a fixed cost the value has to be worth. Below about a block
+    /// ([`Options::block_size`]) it is rarely worth paying.
+    ///
+    /// Default: 4096.
+    #[must_use]
+    pub fn value_separation_threshold(mut self, value_separation_threshold: usize) -> Self {
+        self.value_separation_threshold = value_separation_threshold;
+        self
+    }
+
+    /// How many bytes a blob file holds before the next separated value
+    /// opens a new one, while [`Options::value_separation`] is on.
+    ///
+    /// A blob file is appended to and never rewritten, so this trades the
+    /// number of files the manifest names and the sweeper keeps against
+    /// the length of a sweep's walk. It does not bound a single write: a
+    /// value larger than this still gets a file of its own rather than
+    /// being split.
+    ///
+    /// Default: 256 MiB.
+    #[must_use]
+    pub fn blob_file_size(mut self, blob_file_size: u64) -> Self {
+        self.blob_file_size = blob_file_size;
+        self
+    }
+
+    /// How large a share of a blob file must be dead before the sweeper
+    /// reclaims it, as a percentage, while
+    /// [`Options::value_separation`] is on.
+    ///
+    /// A sweep copies a file's live values into a new file and removes the
+    /// old one, so it writes the live bytes again. Waiting until the dead
+    /// share is large keeps that rewrite small compared with what it
+    /// reclaims; sweeping too early turns the sweeper into the rewrite the
+    /// separation exists to avoid.
+    ///
+    /// `0` sweeps a file as soon as any byte of it is dead, and `100`
+    /// leaves every file in place. [`Options::validate`] rejects anything
+    /// above 100.
+    ///
+    /// Default: 25.
+    #[must_use]
+    pub fn blob_garbage_collection_age_percent(
+        mut self,
+        blob_garbage_collection_age_percent: u32,
+    ) -> Self {
+        self.blob_garbage_collection_age_percent = blob_garbage_collection_age_percent;
+        self
+    }
 }
 
 #[cfg(test)]
@@ -802,6 +908,10 @@ mod tests {
             max_value_size = 2048,
             transaction_keys_inline = 3,
             max_open_files = 64,
+            value_separation = true,
+            value_separation_threshold = 8192,
+            blob_file_size = 1 << 30,
+            blob_garbage_collection_age_percent = 60,
         }
     }
 

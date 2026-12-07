@@ -3,6 +3,7 @@ pub(crate) mod background_health;
 mod background_step;
 #[cfg(test)]
 mod background_step_tests;
+pub(crate) mod blob;
 pub(crate) mod block;
 pub(crate) mod block_cache;
 #[cfg(all(test, not(loom)))]
@@ -402,6 +403,31 @@ pub(crate) struct EngineOptions {
     pub(crate) read_only: bool,
     pub(crate) max_key_size: usize,
     pub(crate) max_value_size: usize,
+    // The four value-separation knobs below are carried here so the commit,
+    // read and compaction paths have them in hand the moment they are wired
+    // to `blob`. No path reads them yet, which is why each carries the allow
+    // that says so; delete an allow with the commit that first reads it.
+    /// Whether a large value is written to a blob file and replaced by a
+    /// [`blob::pointer::BlobPointer`] in the tree. Off in every profile
+    /// until a workload measures it on; see [`crate::Options`].
+    #[allow(dead_code)]
+    pub(crate) value_separation: bool,
+    /// A value at least this many bytes long is separated.
+    ///
+    /// Not consulted unless [`Self::value_separation`] is set. A value of
+    /// exactly [`blob::BLOB_POINTER_LEN`] bytes is separated whatever this
+    /// says: the read path recognises a pointer by its length alone, so an
+    /// inline value of that length would be read as one.
+    #[allow(dead_code)]
+    pub(crate) value_separation_threshold: usize,
+    /// Bytes a blob file holds before the writer seals it and starts the
+    /// next one.
+    #[allow(dead_code)]
+    pub(crate) blob_file_size: u64,
+    /// The share of a blob file's bytes that must be dead before the
+    /// sweeper rewrites it.
+    #[allow(dead_code)]
+    pub(crate) blob_garbage_collection_age_percent: u32,
     /// The host platform this database runs on. Every filesystem,
     /// clock, and thread call the engine makes goes through it.
     pub(crate) env: Arc<dyn Env>,
@@ -510,6 +536,10 @@ impl Default for EngineOptions {
             read_only: false,
             max_key_size: crate::options::DEFAULT_MAX_KEY_SIZE,
             max_value_size: crate::options::DEFAULT_MAX_VALUE_SIZE,
+            value_separation: false,
+            value_separation_threshold: crate::options::DEFAULT_VALUE_SEPARATION_THRESHOLD,
+            blob_file_size: crate::options::DEFAULT_BLOB_FILE_SIZE,
+            blob_garbage_collection_age_percent: crate::options::DEFAULT_BLOB_GC_AGE_PERCENT,
             env: crate::env::std_env(),
         }
     }

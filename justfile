@@ -1608,6 +1608,16 @@ tla:
     check MC_LockTableCalls_Green                      GREEN
     check MC_LockTableCalls_Red_NewestShadows          RED OneQueuedWait
     check MC_LockTableCalls_Red_NoHandBack             RED NobodyStranded
+    # A large value goes once to a blob file and the tree keeps a 29-byte
+    # pointer in its place; blob files are Version members with the tables'
+    # lifetime rules. Lean: Regolith/ValueSeparation.lean,
+    # mem_addFile, mem_removeFile, mem_union, pointer_round_trips.
+    spec=ValueSeparation
+    check MC_ValueSeparation_Green                     GREEN
+    check MC_ValueSeparation_Red_PointerBeforeFile     RED PointerHasBytes
+    check MC_ValueSeparation_Red_SnapshotFileDropped   RED SnapshotFilesKept
+    check MC_ValueSeparation_Red_ReplayForgetsFiles    RED ReplayKeepsFiles
+    check MC_ValueSeparation_Red_GcDuringCompaction    RED NoGcDuringCompaction
     wait
     rm -rf ./*_TTrace_*.tla ./*_TTrace_*.bin
     cat "$results"/*.out

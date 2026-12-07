@@ -47,6 +47,49 @@ pub const DEFAULT_MAX_BACKGROUND_COMPACTIONS: usize = 0;
 #[cfg(not(target_family = "wasm"))]
 pub const DEFAULT_MAX_BACKGROUND_COMPACTIONS: usize = 1;
 
+/// Smallest value [`Options::value_separation_threshold`] accepts while
+/// separation is on: one byte past
+/// [`BLOB_POINTER_LEN`](crate::engine::blob::BLOB_POINTER_LEN).
+///
+/// The read path tells a separated value from an inline one by the
+/// stored body's length alone, so a threshold at or below the pointer's
+/// own length would make a separated 29-byte value indistinguishable
+/// from a caller's inline 29-byte value. The write path separates a
+/// caller's value of exactly that length whatever the threshold says
+/// (`RegolithEngine::separate_value`), which is what keeps the
+/// discrimination exact; this bound is the same rule stated where the
+/// caller can see it.
+pub const MIN_VALUE_SEPARATION_THRESHOLD: usize = crate::engine::blob::BLOB_POINTER_LEN + 1;
+
+/// Default value of [`Options::value_separation_threshold`]: 4096 bytes.
+///
+/// Chosen against the same rule LevelDB's own tuning follows: a value
+/// small enough to share a block with its neighbours is cheaper inline,
+/// because putting it in a blob file costs a pointer in the block, a
+/// record header in the blob file, and a second read to resolve it. At
+/// 4 KiB a block of a few hundred bytes of overhead each way is still a
+/// small fraction of the value, and the compaction saving is the whole
+/// value's rewrite.
+pub const DEFAULT_VALUE_SEPARATION_THRESHOLD: usize = 4096;
+
+/// Default value of [`Options::blob_file_size`]: 256 MiB.
+///
+/// Bigger than [`Options::target_file_size`] on purpose. A blob file is
+/// appended to and never rewritten, so a small one costs a file the
+/// manifest names and the sweeper must keep without ever making a scan
+/// of it cheaper; only a sweep's walk pays for the size, and it pays it
+/// once per file it reclaims.
+pub const DEFAULT_BLOB_FILE_SIZE: u64 = 256 * 1024 * 1024;
+
+/// Default value of [`Options::blob_garbage_collection_age_percent`]:
+/// 25 percent.
+///
+/// A blob file is swept once this share of its bytes is dead. Below a
+/// quarter, the bytes a sweep copies out are a large part of what it
+/// reclaims and the write amplification it adds rivals the rewriting the
+/// separation exists to avoid.
+pub const DEFAULT_BLOB_GC_AGE_PERCENT: u32 = 25;
+
 /// Decision returned by a [`CompactionFilter`] for each entry it sees.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
@@ -880,6 +923,10 @@ pub struct Options {
     pub(crate) transaction_keys_inline: usize,
     pub(crate) env: Arc<dyn crate::env::Env>,
     pub(crate) max_open_files: usize,
+    pub(crate) value_separation: bool,
+    pub(crate) value_separation_threshold: usize,
+    pub(crate) blob_file_size: u64,
+    pub(crate) blob_garbage_collection_age_percent: u32,
 }
 
 impl Default for Options {
@@ -930,6 +977,10 @@ impl Default for Options {
             transaction_keys_inline: DEFAULT_TRANSACTION_KEYS_INLINE,
             env: crate::env::std_env(),
             max_open_files: 0,
+            value_separation: false,
+            value_separation_threshold: DEFAULT_VALUE_SEPARATION_THRESHOLD,
+            blob_file_size: DEFAULT_BLOB_FILE_SIZE,
+            blob_garbage_collection_age_percent: DEFAULT_BLOB_GC_AGE_PERCENT,
         }
     }
 }
@@ -1015,6 +1066,16 @@ impl std::fmt::Debug for Options {
             .field("read_only", &self.read_only)
             .field("max_key_size", &self.max_key_size)
             .field("max_value_size", &self.max_value_size)
+            .field("value_separation", &self.value_separation)
+            .field(
+                "value_separation_threshold",
+                &self.value_separation_threshold,
+            )
+            .field("blob_file_size", &self.blob_file_size)
+            .field(
+                "blob_garbage_collection_age_percent",
+                &self.blob_garbage_collection_age_percent,
+            )
             .field("env", &self.env)
             .finish()
     }
@@ -1427,6 +1488,28 @@ impl Options {
             );
         }
 
+        // A separated value's body is told from an inline body by its
+        // length alone, so the threshold may not sit at or below the
+        // pointer's own length: that would leave two different things
+        // with the same stored length and no way to tell them apart.
+        if self.value_separation {
+            if self.value_separation_threshold < MIN_VALUE_SEPARATION_THRESHOLD {
+                return invalid_option(
+                    "value_separation_threshold",
+                    format!(
+                        "must be >= {MIN_VALUE_SEPARATION_THRESHOLD} while value_separation is on"
+                    ),
+                );
+            }
+            require_nonzero_u64("blob_file_size", self.blob_file_size)?;
+            if self.blob_garbage_collection_age_percent > 100 {
+                return invalid_option(
+                    "blob_garbage_collection_age_percent",
+                    "must be <= 100, a share of a blob file's bytes",
+                );
+            }
+        }
+
         if !(1..=MAX_BLOOM_BITS_PER_KEY).contains(&self.bloom_bits_per_key) {
             return invalid_option(
                 "bloom_bits_per_key",
@@ -1551,6 +1634,10 @@ impl Options {
             read_only: self.read_only,
             max_key_size: self.max_key_size,
             max_value_size: self.max_value_size,
+            value_separation: self.value_separation,
+            value_separation_threshold: self.value_separation_threshold,
+            blob_file_size: self.blob_file_size,
+            blob_garbage_collection_age_percent: self.blob_garbage_collection_age_percent,
             env: if self.max_open_files > 0 {
                 Arc::new(crate::env::OpenFileLimit::new(
                     Arc::clone(&self.env),
@@ -1686,6 +1773,76 @@ mod tests {
             .hard_pending_compaction_bytes_limit(0)
             .max_write_buffer_number(0);
         opts.validate().unwrap();
+    }
+
+    /// Value separation is off in every profile, so no profile carries a
+    /// setting the others would have to match, and turning it on accepts
+    /// the defaults it comes with.
+    #[test]
+    fn value_separation_is_off_in_every_profile() {
+        for (name, options) in [
+            ("default", Options::default()),
+            ("embedded", Options::embedded()),
+            ("wasm", Options::wasm()),
+            ("memory", Options::memory()),
+        ] {
+            assert!(!options.value_separation, "{name}");
+            options.validate().unwrap();
+        }
+        Options::default()
+            .value_separation(true)
+            .validate()
+            .unwrap();
+    }
+
+    /// The threshold is bounded below by the pointer's own length: at or
+    /// below it, a separated value and an inline value would have the same
+    /// stored length.
+    #[test]
+    fn a_separation_threshold_at_or_below_the_pointer_length_is_refused() {
+        let at = |threshold| {
+            Options::default()
+                .value_separation(true)
+                .value_separation_threshold(threshold)
+        };
+        at(MIN_VALUE_SEPARATION_THRESHOLD).validate().unwrap();
+        for too_low in [MIN_VALUE_SEPARATION_THRESHOLD - 1, 0] {
+            let err = at(too_low).validate().unwrap_err();
+            assert!(
+                err.to_string().contains("value_separation_threshold"),
+                "{too_low}: {err}"
+            );
+        }
+        // Off, the number is not consulted: a caller that turns separation
+        // off all at once does not have to fix the threshold in the same
+        // step.
+        Options::default()
+            .value_separation(false)
+            .value_separation_threshold(0)
+            .validate()
+            .unwrap();
+    }
+
+    /// A blob file has to hold bytes, and a dead share is a percentage.
+    #[test]
+    fn a_blob_file_of_no_bytes_and_a_share_above_a_hundred_are_refused() {
+        let err = Options::default()
+            .value_separation(true)
+            .blob_file_size(0)
+            .validate()
+            .unwrap_err();
+        assert!(err.to_string().contains("blob_file_size"), "{err}");
+
+        for (share, valid) in [(0, true), (100, true), (101, false)] {
+            let options = Options::default()
+                .value_separation(true)
+                .blob_garbage_collection_age_percent(share);
+            assert_eq!(
+                options.validate().is_ok(),
+                valid,
+                "a dead share of {share} percent"
+            );
+        }
     }
 
     #[test]

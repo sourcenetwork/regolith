@@ -51,6 +51,7 @@ use std::sync::Arc;
 
 use crate::env::{BufferedWriter, Env, WriteMode};
 
+use super::blob::file::BlobReader;
 use super::checksum;
 use super::seal::Keyring;
 use super::sstable::{
@@ -89,6 +90,16 @@ pub(crate) const MAX_LEVELS: usize = 7;
 #[derive(Clone)]
 pub(crate) struct Version {
     pub(crate) levels: Vec<Vec<Arc<LiveSst>>>,
+    /// The blob files this version's separated values live in, ascending by
+    /// file number.
+    ///
+    /// Held as open readers for the same reason the levels hold
+    /// [`LiveSst`]: a pointer in a table may name a record in one of these
+    /// files, and unlinking a file a live version still names must not
+    /// pull its bytes out from under a reader. The `Arc` keeps the handle
+    /// alive past the unlink, so a version that names a blob file can
+    /// always read it.
+    pub(crate) blob_files: Vec<Arc<BlobReader>>,
     pub(crate) next_file_id: u64,
     /// Upper bound of every sequence in this version's tables, including
     /// ingested global sequences. Installing a table raises it in the same
@@ -105,11 +116,42 @@ impl Version {
     pub(crate) fn new() -> Self {
         Self {
             levels: (0..MAX_LEVELS).map(|_| Vec::new()).collect(),
+            blob_files: Vec::new(),
             next_file_id: 1,
             last_seq: 0,
             min_wal_id: 0,
             uncounted: 0,
         }
+    }
+
+    /// The blob file `file_number`, when this version names it.
+    ///
+    /// `None` means no pointer this version can reach may name it: the
+    /// file was compacted away or never published, so a pointer to it is
+    /// a corruption the read path reports rather than an ordinary miss.
+    // The read path that resolves a pointer through this is not wired yet;
+    // see `engine::blob`'s module comment. Remove this allow with the commit
+    // that calls it from `get`.
+    #[allow(dead_code)]
+    pub(crate) fn blob_file(&self, file_number: u64) -> Option<&Arc<BlobReader>> {
+        self.blob_files
+            .binary_search_by_key(&file_number, |file| file.file_number())
+            .ok()
+            .map(|at| &self.blob_files[at])
+    }
+
+    /// Publish `file` as a member, keeping the list ascending.
+    pub(crate) fn add_blob_file(&mut self, file: Arc<BlobReader>) {
+        let at = self
+            .blob_files
+            .partition_point(|held| held.file_number() < file.file_number());
+        self.blob_files.insert(at, file);
+    }
+
+    /// Take blob file `file_number` out of the version, if it is there.
+    fn remove_blob_file(&mut self, file_number: u64) {
+        self.blob_files
+            .retain(|file| file.file_number() != file_number);
     }
 
     /// Number of SSTables at L0.
@@ -245,6 +287,33 @@ pub(crate) enum VersionEdit {
         file_id: u64,
         deletions: Deletions,
     },
+    /// Publish blob file `file` of `size` bytes as a member: separated
+    /// values in the tables named by the same batch may point into it.
+    ///
+    /// It is a member from the batch that carries it, so a pointer in a
+    /// table installed by a record that becomes durable before this one
+    /// still names a file the version holds.
+    // Nothing constructs this yet: the write path that appends a value to a
+    // blob file and publishes the file is not wired. Everything downstream
+    // of the record is — encode, decode, the live apply arm, and the
+    // open-time sweep over `blobs/` — and the round-trip tests cover it, so
+    // what is missing is a producer, not the record. Remove with the commit
+    // that adds one.
+    #[allow(dead_code)]
+    AddBlobFile {
+        file: Arc<BlobReader>,
+        size: u64,
+    },
+    /// Drop blob file `file_number`: no live table names a record in it.
+    // Nothing constructs this yet: the sweeper that decides a file is dead
+    // and rewrites what survives it is not wired. The record itself is
+    // complete and applied by replay, and `orphan_sweep` already drops a
+    // file no version names at open, so what is missing is a producer.
+    // Remove with the commit that adds one.
+    #[allow(dead_code)]
+    RemoveBlobFile {
+        file_number: u64,
+    },
     SetLastSeq(u64),
     SetNextFileId(u64),
     SetMinWalId(u64),
@@ -268,6 +337,13 @@ enum ManifestRecord {
     TableCounts {
         file_id: u64,
         deletions: Deletions,
+    },
+    AddBlobFile {
+        file_number: u64,
+        size: u64,
+    },
+    RemoveBlobFile {
+        file_number: u64,
     },
     SetLastSeq(u64),
     SetNextFileId(u64),
@@ -306,6 +382,15 @@ const TAG_TABLE_COUNTS: u8 = 8;
 /// A build that predates the record refuses a manifest holding it, naming
 /// the unknown tag.
 const TAG_RANGE_DELETES_CHECKED: u8 = 9;
+/// [`ManifestRecord::AddBlobFile`]: a blob file's number, then its size.
+/// Only a database with value separation writes one. A build that predates
+/// the record refuses a manifest holding it, naming the unknown tag, which
+/// is the right answer: such a build would read a separated value's bytes
+/// as the value itself.
+const TAG_ADD_BLOB_FILE: u8 = 10;
+/// [`ManifestRecord::RemoveBlobFile`]: a blob file's number. A build that
+/// predates the record cannot meet one, since it writes no blob files.
+const TAG_REMOVE_BLOB_FILE: u8 = 11;
 
 impl VersionEdit {
     /// The records this edit is logged as, appended to `records`.
@@ -324,6 +409,13 @@ impl VersionEdit {
             } => ManifestRecord::TableCounts {
                 file_id: *file_id,
                 deletions: *deletions,
+            },
+            VersionEdit::AddBlobFile { file, size } => ManifestRecord::AddBlobFile {
+                file_number: file.file_number(),
+                size: *size,
+            },
+            VersionEdit::RemoveBlobFile { file_number } => ManifestRecord::RemoveBlobFile {
+                file_number: *file_number,
             },
             VersionEdit::SetLastSeq(seq) => ManifestRecord::SetLastSeq(*seq),
             VersionEdit::SetNextFileId(id) => ManifestRecord::SetNextFileId(*id),
@@ -434,6 +526,15 @@ impl ManifestRecord {
                 buf.extend_from_slice(&min_wal_id.to_le_bytes());
             }
             ManifestRecord::RangeDeletesChecked => buf.push(TAG_RANGE_DELETES_CHECKED),
+            ManifestRecord::AddBlobFile { file_number, size } => {
+                buf.push(TAG_ADD_BLOB_FILE);
+                buf.extend_from_slice(&file_number.to_le_bytes());
+                buf.extend_from_slice(&size.to_le_bytes());
+            }
+            ManifestRecord::RemoveBlobFile { file_number } => {
+                buf.push(TAG_REMOVE_BLOB_FILE);
+                buf.extend_from_slice(&file_number.to_le_bytes());
+            }
         }
     }
 
@@ -518,6 +619,15 @@ impl ManifestRecord {
                 }))
             }
             TAG_RANGE_DELETES_CHECKED => Ok(Some(ManifestRecord::RangeDeletesChecked)),
+            TAG_ADD_BLOB_FILE => {
+                let file_number = read_u64(data, pos)?;
+                let size = read_u64(data, pos)?;
+                Ok(Some(ManifestRecord::AddBlobFile { file_number, size }))
+            }
+            TAG_REMOVE_BLOB_FILE => {
+                let file_number = read_u64(data, pos)?;
+                Ok(Some(ManifestRecord::RemoveBlobFile { file_number }))
+            }
             _ => Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!("unknown manifest record tag: {}", tag),
@@ -770,18 +880,32 @@ impl VersionSet {
             // it does not, another one could be flushing into one of these
             // ids right now.
             let replayed_cleanly = !data.is_empty() && replay.valid_len == data.len();
-            let highest_table = if replayed_cleanly && env.capabilities().file_lock {
-                super::orphan_sweep::sweep_unreferenced_tables(&**env, sst_dir, &replay.version)?
-                    .highest_kept
+            let highest_id = if replayed_cleanly && env.capabilities().file_lock {
+                let tables = super::orphan_sweep::sweep_unreferenced_tables(
+                    &**env,
+                    sst_dir,
+                    &replay.version,
+                )?;
+                let blobs = super::orphan_sweep::sweep_unreferenced_blob_files(
+                    &**env,
+                    &super::blob::blob_dir_for(sst_dir),
+                    &replay.version,
+                )?;
+                tables.highest_kept.max(blobs.highest_kept)
             } else {
-                super::orphan_sweep::highest_table_id(&**env, sst_dir)?
+                let tables = super::orphan_sweep::highest_table_id(&**env, sst_dir)?;
+                let blobs = super::orphan_sweep::highest_blob_file_id(
+                    &**env,
+                    &super::blob::blob_dir_for(sst_dir),
+                )?;
+                tables.max(blobs)
             };
-            // Every table left in the directory keeps its id: a table or a
-            // log that took it would be written over the file.
-            replay.version.next_file_id = super::orphan_sweep::next_id_past_tables(
-                replay.version.next_file_id,
-                highest_table,
-            );
+            // Every table and blob file left in the directory keeps its id:
+            // a table, a log or a blob file that took it would be written
+            // over the file. The two directories hold one id space, so the
+            // highest of either bounds it.
+            replay.version.next_file_id =
+                super::orphan_sweep::next_id_past_tables(replay.version.next_file_id, highest_id);
             demotion = replay.demotion;
             unlogged = replay.repair.records;
             range_deletes_checked = replay.range_deletes_checked;
@@ -826,7 +950,12 @@ impl VersionSet {
             let mut version = Version::new();
             version.next_file_id = super::orphan_sweep::next_id_past_tables(
                 version.next_file_id,
-                super::orphan_sweep::highest_table_id(&**env, sst_dir)?,
+                super::orphan_sweep::highest_table_id(&**env, sst_dir)?.max(
+                    super::orphan_sweep::highest_blob_file_id(
+                        &**env,
+                        &super::blob::blob_dir_for(sst_dir),
+                    )?,
+                ),
             );
             (version, file)
         };
@@ -1039,7 +1168,9 @@ impl VersionSet {
                 | VersionEdit::CountFile { level, .. } => {
                     validate_level_index(*level)?;
                 }
-                VersionEdit::SetLastSeq(_)
+                VersionEdit::AddBlobFile { .. }
+                | VersionEdit::RemoveBlobFile { .. }
+                | VersionEdit::SetLastSeq(_)
                 | VersionEdit::SetNextFileId(_)
                 | VersionEdit::SetMinWalId(_)
                 | VersionEdit::Reset { .. } => {}
@@ -1062,6 +1193,17 @@ impl VersionSet {
                     deletions,
                 } => {
                     version.count_file(*level, *file_id, *deletions);
+                }
+                VersionEdit::AddBlobFile { file, size } => {
+                    // `size` is what the manifest records and the file's own
+                    // length is what a reader checks a pointer against; they
+                    // are equal by construction, and the reader's is the one
+                    // that can be read without trusting the log.
+                    debug_assert_eq!(file.len(), *size);
+                    version.add_blob_file(Arc::clone(file));
+                }
+                VersionEdit::RemoveBlobFile { file_number } => {
+                    version.remove_blob_file(*file_number);
                 }
                 VersionEdit::SetLastSeq(seq) => {
                     version.last_seq = raised_last_seq(version.last_seq, *seq);
@@ -1421,6 +1563,12 @@ impl VersionSet {
         let mut next_file_id: u64 = 1;
         let mut min_wal_id: u64 = 0;
         let mut range_deletes_checked = false;
+        // Blob files the log has published and not yet dropped, with the
+        // size their record carried. Like the tables' ids, these are the
+        // *logical* membership: no file is opened until replay ends, so a
+        // file published and dropped by later records costs no open.
+        let mut live_blob_files: std::collections::BTreeMap<u64, u64> =
+            std::collections::BTreeMap::new();
         // The stamp is not a record. `valid_len` starts past it so a
         // clean replay ends exactly at the file length, which is what
         // `judge_end` compares against.
@@ -1470,6 +1618,12 @@ impl VersionSet {
                     ManifestRecord::SetNextFileId(id) => {
                         next_file_id = id;
                     }
+                    ManifestRecord::AddBlobFile { file_number, size } => {
+                        live_blob_files.insert(file_number, size);
+                    }
+                    ManifestRecord::RemoveBlobFile { file_number } => {
+                        live_blob_files.remove(&file_number);
+                    }
                     ManifestRecord::SetMinWalId(id) => {
                         min_wal_id = id;
                     }
@@ -1481,6 +1635,7 @@ impl VersionSet {
                             level.clear();
                         }
                         counts.clear();
+                        live_blob_files.clear();
                         last_seq = 0;
                         next_file_id = reset_next_file_id;
                         min_wal_id = reset_min_wal_id;
@@ -1527,6 +1682,39 @@ impl VersionSet {
                 );
                 version.levels[level].push(LiveSst::new(meta, reader, last_seq));
             }
+        }
+        // The blob files, in the order their numbers sort so
+        // `Version::add_blob_file` keeps the list it searches by. A file
+        // this version names is opened here and never reopened: a
+        // pointer in one of the tables above may name a record in it, and
+        // the open is what keeps its bytes readable past a later unlink.
+        // Every read of a separated value goes through this handle.
+        for (file_number, size) in &live_blob_files {
+            let blob_dir = super::blob::blob_dir_for(sst_dir);
+            let path = blob_dir.join(super::blob::blob_filename(*file_number));
+            let file = BlobReader::open_in(&**env, &blob_dir, *file_number).map_err(|e| {
+                if crate::Error::is_typed(&e) {
+                    return e;
+                }
+                std::io::Error::new(
+                    e.kind(),
+                    format!("open {} named by the manifest: {e}", path.display()),
+                )
+            })?;
+            // The recorded size and the file's own length are what the
+            // manifest and the filesystem each say; a disagreement is a
+            // truncated file, and a pointer into the missing tail would
+            // read as damage at the first read rather than here.
+            if file.len() != *size {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "manifest records blob file {file_number} as {size} bytes but it holds {}",
+                        file.len()
+                    ),
+                ));
+            }
+            version.add_blob_file(file);
         }
         // Every level left below L0 is one sorted run now: the repair above
         // moved the ones that were not. A read finds a key's tables in such
@@ -1583,6 +1771,8 @@ pub(crate) fn forget_counts(db_dir: &Path) {
 
 #[cfg(test)]
 mod atomic_tests;
+#[cfg(test)]
+mod blob_file_tests;
 #[cfg(test)]
 mod buried_delete_tests;
 #[cfg(test)]
@@ -1856,6 +2046,14 @@ mod tests {
                 level: 1,
                 file_id: 7,
             },
+            // A blob file is named by number and size alone: the reader is
+            // reopened against the database directory on replay, so no
+            // handle to it travels in the record.
+            ManifestRecord::AddBlobFile {
+                file_number: 3,
+                size: 1 << 20,
+            },
+            ManifestRecord::RemoveBlobFile { file_number: 3 },
             ManifestRecord::SetLastSeq(999),
             ManifestRecord::SetNextFileId(42),
             ManifestRecord::SetMinWalId(11),
