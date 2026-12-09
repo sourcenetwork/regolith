@@ -548,4 +548,59 @@ mod tests {
             shared.journal()
         );
     }
+
+    /// The `blobs` directory entry is synced on every `create_in`, not only
+    /// on the call that created it: a crash between the create and that sync
+    /// leaves the directory in the OS cache, and no later call would ever
+    /// make it durable, so a power loss after a published batch could take
+    /// the directory that batch names with it.
+    #[test]
+    fn an_existing_blobs_directory_is_synced_into_its_parent_before_the_batch() {
+        let (env, shared) = shim();
+        let dir = std::path::Path::new("/db");
+        let db = Db::open(dir, separating(env.clone())).unwrap();
+
+        // The first flush creates the directory and syncs its entry.
+        shared.watch();
+        db.put(b"first", &large()).unwrap();
+        db.flush().unwrap();
+        assert!(
+            shared.journal().contains(&Step::BlobDirParentSync),
+            "the blobs directory was created without being synced: {:?}",
+            shared.journal()
+        );
+        assert!(
+            env.exists(&dir.join("blobs")),
+            "the first flush created no blobs directory"
+        );
+
+        // A second file in the directory that already exists: the entry is
+        // synced again before the batch that publishes it.
+        let named = named_blob_files(&db);
+        shared.watch();
+        db.put(b"second", &large()).unwrap();
+        db.flush().unwrap();
+
+        let steps = shared.journal();
+        let entry = steps
+            .iter()
+            .position(|step| *step == Step::BlobDirParentSync)
+            .unwrap_or_else(|| {
+                panic!("an existing blobs directory was never synced into its parent: {steps:?}")
+            });
+        let published = steps
+            .iter()
+            .rposition(|step| *step == Step::ManifestWrite)
+            .unwrap_or_else(|| panic!("the flush published no MANIFEST batch: {steps:?}"));
+        assert!(
+            entry < published,
+            "the batch naming a blob file preceded the sync of the directory that names it: \
+             {steps:?}"
+        );
+        assert_eq!(
+            named_blob_files(&db),
+            named + 1,
+            "the second flush published no new blob file"
+        );
+    }
 }

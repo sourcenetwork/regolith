@@ -49,23 +49,16 @@ pub(crate) struct BlobWriter {
 impl BlobWriter {
     /// Start a new blob file `file_number` under `dir`.
     ///
-    /// The file is created empty and both of its directory entries are
-    /// synced: `dir` itself into the database directory, then the file into
-    /// `dir`. A manifest record naming this file can be durable while the
-    /// process dies here, so a `blobs` directory that only reached the
-    /// database directory's cache would leave that record naming a file no
-    /// reopen can find.
+    /// Both directory entries are synced on every call, so a manifest record
+    /// can never name a file whose `blobs` directory a crash left unsynced.
     pub(crate) fn create_in(
         env: &dyn Env,
         dir: &Path,
         file_number: u64,
         target_size: u64,
     ) -> io::Result<Self> {
-        let created = !env.exists(dir);
         env.create_dir_all(dir)?;
-        if created {
-            crate::env::sync_parent_dir(env, dir)?;
-        }
+        crate::env::sync_parent_dir(env, dir)?;
         let path = dir.join(super::blob_filename(file_number));
         let file = env.open_write(&path, WriteMode::Truncate)?;
         crate::env::sync_parent_dir(env, &path)?;
