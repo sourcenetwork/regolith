@@ -3,14 +3,16 @@
 \* A database can store a large value outside its sorted tables, in a "blob
 \* file", and keep a 29-byte pointer in the tree in its place. The bytes are
 \* then written once, and a compaction copies the pointer rather than the
-\* value. This module models the four things that can then go wrong, and
+\* value. This module models the six things that can then go wrong, and
 \* shows what the design does that makes each impossible.
 \*
-\* Tiny example of the first. A request appends a value to blob file 1 and
-\* makes its log record durable, but the bytes of that record never reached
-\* the disk. The power fails. Recovery replays a pointer that names bytes
-\* which were never written: the key exists and its value is unreadable.
-\* The design appends and syncs the record first, so that cannot happen.
+\* Tiny example of the first. A flush appends a value to blob file 1 and
+\* mints the pointer that replaces it in the table, but the file's bytes
+\* never reached the disk. The edit batch that puts that pointer in a table
+\* becomes durable. The power fails. The replayed table holds a pointer that
+\* names bytes which were never written: the key exists and its value is
+\* unreadable. The design finishes and syncs the file before the batch that
+\* publishes the pointer, so that cannot happen.
 \*
 \* THE FILES. src/engine/blob/ holds the mechanism: pointer.rs (the 29-byte
 \* pointer, its checksum, decode/encode), record.rs (the framed record, which
@@ -24,14 +26,18 @@
 \* WHAT THE MODEL IS ABOUT. Blob files are Version members with the same
 \* lifetime rules as the SSTables (src/engine/manifest.rs): a version names a
 \* set of them, a reader holds a version, and the manifest is the durable
-\* record of which files are live. So the four rules this module checks are
+\* record of which files are live. So the six rules this module checks are
 \* the rules the existing table machinery already keeps, applied to a second
 \* directory that src/engine/orphan_sweep.rs walks with its own rule.
 \*
-\* THE FOUR GUARDS, and the invariant each protects.
+\* THE SIX GUARDS, and the invariant each protects.
 \*   PointerHasBytes       a durable pointer names a file whose bytes are on
 \*                         disk. RED PointerBeforeFile writes the pointer
 \*                         before the bytes (write.rs's ordering).
+\*   PointersArePublished  a durable pointer names a file the manifest names,
+\*                         so the version a reopen builds can reach it. RED
+\*                         UnpublishedPointer writes the pointer with no
+\*                         AddBlobFile record behind it.
 \*   SnapshotFilesKept     a live snapshot's version names only files the
 \*                         manifest still names. RED SnapshotFileDropped
 \*                         collects a file under a live snapshot.
@@ -41,6 +47,9 @@
 \*   NoGcDuringCompaction  a running compaction reads only files the manifest
 \*                         names. RED GcDuringCompaction collects one the
 \*                         compaction is reading.
+\*   SweepKeepsNamedFiles  the open-time sweep removes only files the replayed
+\*                         version does not name. RED SweepNamedFile removes
+\*                         one it does.
 \*
 \* THE TWO FIXES THIS STAGE MADE, and where they show here.
 \*   Replay now opens every file the manifest names and adds each to the
@@ -49,9 +58,59 @@
 \*   the open-time sweep deletes every blob file. ReplayKeepsFiles.
 \*   Open now sweeps blob files the way it sweeps tables (orphan_sweep.rs,
 \*   Kind::Blobs, sweep_unreferenced_blob_files), so a file no version names
-\*   is removed and every file one names is kept. The CollectFile step is
-\*   that sweep's decision; SnapshotFilesKept and NoGcDuringCompaction are
-\*   the two conditions it must respect.
+\*   is removed and every file one names is kept. The SweepFile step is that
+\*   sweep; SnapshotFilesKept, ReplayKeepsFiles and SweepKeepsNamedFiles are
+\*   the conditions it must respect. It is NOT CollectFile: the sweep runs
+\*   after the reopen, tests the replayed version rather than the manifest,
+\*   leaves the manifest alone, and takes the bytes away. CollectFile is the
+\*   manifest-based collector, whose record (RemoveBlobFile) has no producer
+\*   yet, so it is modelled and checked but never runs in the code.
+\*
+\* CORRESPONDENCE. Every action, variable and invariant, and the Rust it
+\* mirrors. Line numbers are at this change.
+\*   Init          Version::new, src/engine/manifest.rs:116
+\*   AppendValue   BlobWriter::append + sync, src/engine/blob/write.rs:103,127
+\*   PublishFile   Separation::finish, src/engine/blob/separation.rs:102, then
+\*                 VersionEdit::AddBlobFile in the flush's batch,
+\*                 src/engine/flush.rs:447-453
+\*   WritePointer  the flush's AddFile record in that same batch,
+\*                 src/engine/flush.rs:454; the `pointers` entries a durable
+\*                 table holds. No log record carries a pointer, so the
+\*                 batch is the only way a pointer reaches the disk.
+\*   TakeSnapshot  the Arc<BlobReader> list a pinned Version carries,
+\*                 Version::add_blob_file, src/engine/manifest.rs:102,144
+\*   DropSnapshot  those Arcs going away with the Version that held them,
+\*                 src/engine/manifest.rs:102
+\*   StartCompaction, EndCompaction
+\*                 a compaction reading the tables' blob files, from the
+\*                 version it started on: src/engine/manifest.rs:1111, and
+\*                 src/engine/compaction.rs:713
+\*   DropPointers  the last table holding a pointer being compacted away
+\*   CollectFile   VersionSet::apply of RemoveBlobFile,
+\*                 src/engine/manifest.rs:1198. Gap, explained: nothing
+\*                 constructs that edit yet (src/engine/manifest.rs:301-307),
+\*                 so the action models the machinery, not a call site.
+\*   SweepFile     sweep_unreferenced_blob_files, src/engine/orphan_sweep.rs:120,
+\*                 whose removal is sweep's unlink at :172; called from the
+\*                 open at src/engine/manifest.rs:882, which is after replay.
+\*   Replay        VersionSet::open_with_policy, src/engine/manifest.rs:841,
+\*                 opening each named file at :1685 and adding it at :1710
+\*   onDisk        the `.blob` files the blob directory holds
+\*                 (blob_dir_for, src/engine/blob/mod.rs:95)
+\*   pointers      the pointer bodies durable tables hold (BLOB_POINTER_LEN,
+\*                 src/engine/blob/mod.rs:77)
+\*   manifest      the AddBlobFile records, src/engine/manifest.rs:296
+\*   snapFiles     Version::blob_files, src/engine/manifest.rs:102
+\*   compacting    the files a running compaction's inputs point into
+\*   replayFiles   Version::add_blob_file from replay,
+\*                 src/engine/manifest.rs:1710
+\*   replayed      RegolithEngine::open having returned
+\*   NextFileId    Version::next_file_id, src/engine/manifest.rs:103, the
+\*                 value the sweep tests against at orphan_sweep.rs:166
+\*   TypeOK, PointerHasBytes, PointersArePublished, SnapshotFilesKept,
+\*   ReplayKeepsFiles, NoGcDuringCompaction, SweepKeepsNamedFiles
+\*                 properties of the state above; none is a separate check in
+\*                 the code, each is the contract the code above must keep.
 \*
 \* PROVED FOR EVERY SIZE in Lean, proofs/lean/Regolith/ValueSeparation.lean:
 \*   pointer_round_trips            the encoding loses nothing, for any file
@@ -72,10 +131,18 @@
 \*     pointer still names the file, which is the `pointers` set.
 \*   - The unlink itself: a reader holds an open handle to a file its version
 \*     names, so the bytes stay readable after the name is gone. That is why
-\*     a collected file stays in `onDisk` here rather than disappearing.
-\*   - The crash itself: the durable sets only grow and the crash is a single
-\*     final step, so checking the invariant in every state checks a power
-\*     cut in every state.
+\*     a collected file stays in `onDisk` here rather than disappearing, and
+\*     why only SweepFile takes bytes away: it runs before any reader exists.
+\*   - The crash itself: every durable set only grows before the power cut,
+\*     and the cut is a single final step, so checking the invariant in every
+\*     state checks a power cut in every state. What happens after it is
+\*     modelled as steps of its own (Replay, then SweepFile), each guarded on
+\*     `replayed`, because a reopen is not atomic with respect to a crash.
+\*   - The id arithmetic of `next_file_id`: it is a constant here, not a
+\*     counter, because a `take_file_id` and the record it raises are one
+\*     atomic step in the code (src/engine/version_store.rs:122) and no
+\*     invariant below reads the intermediate value. What matters is only
+\*     the test the sweep makes against it (orphan_sweep.rs:166).
 \*   - A snapshot taken before any file is published: its version names no
 \*     blob file, so no guard here can see it, and TakeSnapshot leaves that
 \*     reader out. The other reader, one that pins a version naming a file
@@ -84,9 +151,11 @@
 \* CONFIGURATIONS.
 \*   MC_ValueSeparation_Green                     Mutant = "none"
 \*   MC_ValueSeparation_Red_PointerBeforeFile     PointerHasBytes fails.
+\*   MC_ValueSeparation_Red_UnpublishedPointer    PointersArePublished fails.
 \*   MC_ValueSeparation_Red_SnapshotFileDropped   SnapshotFilesKept fails.
 \*   MC_ValueSeparation_Red_ReplayForgetsFiles    ReplayKeepsFiles fails.
 \*   MC_ValueSeparation_Red_GcDuringCompaction    NoGcDuringCompaction fails.
+\*   MC_ValueSeparation_Red_SweepNamedFile        SweepKeepsNamedFiles fails.
 
 \* Borrow the standard definitions of numbers and finite sets.
 EXTENDS Naturals, FiniteSets
@@ -103,22 +172,38 @@ CONSTANTS
   \* src/engine/manifest.rs).
   Snaps,
   \* "none" for the design, or the name of a planted bug.
-  Mutant
+  Mutant,
+  \* The id the open hands file ids out from: the last `SetNextFileId` the
+  \* manifest recorded. In the code: `version.next_file_id` as the sweep sees
+  \* it (src/engine/manifest.rs:882 passes the replayed version straight to
+  \* `sweep_unreferenced_blob_files`), which the open only afterwards raises
+  \* past every file it kept (src/engine/manifest.rs:900,
+  \* orphan_sweep::next_id_past_tables). A blob file numbered at or above it
+  \* was never allocated by this database, or its record was lost, so the
+  \* sweep keeps it as well as one the version names.
+  NextFileId
 
 \* TLC refuses a configuration that names no known bug.
-ASSUME Mutant \in {"none", "PointerBeforeFile", "DropUnderSnapshot", "ReplayForgetsFiles", "GcDuringCompaction"}
+ASSUME Mutant \in {"none", "PointerBeforeFile", "UnpublishedPointer", "DropUnderSnapshot", "ReplayForgetsFiles", "GcDuringCompaction", "SweepNamedFile"}
+
+\* The sweep compares a file's number with this one, so it is a positive
+\* number and not something no file can be below.
+ASSUME NextFileId \in Nat
 
 \* The state: everything that changes from one step to the next. Each line
 \* says what the variable stands for in the real program.
 VARIABLES
   \* The blob files whose bytes are durable on disk. In the code: what a
   \* reader finds in the blob directory after a crash, because
-  \* BlobWriter::sync returned (src/engine/blob/write.rs).
+  \* BlobWriter::sync returned (src/engine/blob/write.rs), less the files the
+  \* open-time sweep unlinked (SweepFile).
   onDisk,
   \* The blob files a durable record names: some value the tree will read
-  \* back is stored in one. In the code: the pointers the write-ahead log
-  \* holds and the ones a flush writes into a table, which replay turns into
-  \* table entries (src/engine/flush.rs, src/engine/manifest.rs).
+  \* back is stored in one. In the code: the pointers a flush writes into a
+  \* table, which replay turns into table entries (src/engine/flush.rs,
+  \* src/engine/manifest.rs). No log record carries a pointer: the log and the
+  \* memtable hold each value in full, and a pointer is minted only where the
+  \* value leaves the memtable, in the flush.
   pointers,
   \* The blob files the durable manifest names, so a replayed version reopens
   \* each one. In the code: the AddBlobFile records (ManifestRecord::
@@ -154,7 +239,7 @@ NamedBySnapshot(f) ==
 Init ==
   \* No blob file has its bytes on disk.
   /\ onDisk      = {}
-  \* No log record names a blob file.
+  \* No durable table record names a blob file.
   /\ pointers    = {}
   \* The manifest names no blob file.
   /\ manifest    = {}
@@ -201,10 +286,14 @@ PublishFile(f) ==
   \* Nothing else changes.
   /\ UNCHANGED <<onDisk, pointers, snapFiles, compacting, replayFiles, replayed>>
 
-\* A log record carrying a pointer to a record in blob file f becomes
-\* durable: some key's value now lives in f, and a replay will look it up
-\* there. The design appends and syncs f's record before this; the mutant
-\* "PointerBeforeFile" makes the pointer durable first.
+\* A durable table record carrying a pointer to a record in blob file f is
+\* published: some key's value now lives in f, and a reopen will look it up
+\* there. The flush mints the pointer and names the file in ONE batch, so in
+\* the design a pointer is durable only once the manifest names the file it
+\* points into (flush.rs: the AddBlobFile edits and the AddFile edit are
+\* pushed onto one `edits` vector and applied together). The mutant
+\* "PointerBeforeFile" makes the pointer durable before f's bytes are;
+\* "UnpublishedPointer" makes it durable with no record naming f at all.
 WritePointer(f) ==
   \* When: no power cut has happened yet,
   /\ ~replayed
@@ -212,7 +301,10 @@ WritePointer(f) ==
   /\ f \in Files
   \* and, in the design, its bytes are on disk already.
   /\ (Mutant = "PointerBeforeFile" \/ f \in onDisk)
-  \* A durable log record names it.
+  \* and, in the design, the batch that carries the pointer names the file too,
+  \* which is what makes the version a reopen builds able to reach it.
+  /\ (Mutant \in {"PointerBeforeFile", "UnpublishedPointer"} \/ f \in manifest)
+  \* A durable table record names it.
   /\ pointers' = pointers \cup {f}
   \* Nothing else changes.
   /\ UNCHANGED <<onDisk, manifest, snapFiles, compacting, replayFiles, replayed>>
@@ -282,25 +374,30 @@ EndCompaction(f) ==
 DropPointers(f) ==
   \* When: no power cut has happened yet,
   /\ ~replayed
-  \* and a durable log record names f.
+  \* and a durable table record names f.
   /\ f \in pointers
   \* No durable record names it now.
   /\ pointers' = pointers \ {f}
   \* Nothing else changes.
   /\ UNCHANGED <<onDisk, manifest, snapFiles, compacting, replayFiles, replayed>>
 
-\* The collector drops blob file f. This is the decision
-\* sweep_unreferenced_blob_files makes at open (src/engine/orphan_sweep.rs),
-\* and the design gives it three conditions: nothing durable points into f,
-\* no live snapshot's version names it, and no running compaction reads it.
+\* The collector drops blob file f: the manifest stops naming it. This is
+\* NOT the sweep that runs at open. It is manifest-based collection, whose
+\* producer is not wired: `VersionEdit::RemoveBlobFile` is applied by replay
+\* (src/engine/manifest.rs:1198) and nothing constructs it yet
+\* (src/engine/manifest.rs:300-305), so the sweeper that would decide a file
+\* is dead has no call site. The action is here because the machinery is here
+\* and the two conditions it must respect (SnapshotFilesKept,
+\* NoGcDuringCompaction) are conditions on the manifest the version holds.
 \* The file stays in `onDisk`: a snapshot's reader holds it open, so removing
-\* the name does not take the bytes away from that reader.
+\* the name does not take the bytes away from that reader. The open-time sweep
+\* is SweepFile below, and it is the one that takes bytes away.
 CollectFile(f) ==
   \* When: no power cut has happened yet,
   /\ ~replayed
   \* and the manifest names f,
   /\ f \in manifest
-  \* and no durable log record names it,
+  \* and no durable table record names it,
   /\ f \notin pointers
   \* and, in the design, no live snapshot's version names it. The mutant
   \* "DropUnderSnapshot" collects it anyway, and that reader's next value
@@ -314,6 +411,36 @@ CollectFile(f) ==
   /\ manifest' = manifest \ {f}
   \* Nothing else changes.
   /\ UNCHANGED <<onDisk, pointers, snapFiles, compacting, replayFiles, replayed>>
+
+\* The open-time orphan sweep removes blob file f from the disk. This is
+\* `sweep_unreferenced_blob_files` (src/engine/orphan_sweep.rs:120), called
+\* from the open AFTER the manifest has been replayed
+\* (src/engine/manifest.rs:882). Its four properties, each a conjunct below:
+\* the reopen happened first; f was allocated by this database, so its id is
+\* below the `next_file_id` the reopen hands out from (orphan_sweep.rs:166);
+\* the version the reopen BUILT does not name it (that is the membership test,
+\* and it is not the manifest's); and the removal is physical — the file is
+\* unlinked (orphan_sweep.rs:172) and no manifest edit is written. The bytes
+\* go away, unlike CollectFile's. The mutant "SweepNamedFile" removes a file
+\* the replayed version names, which is the bug that would break every
+\* separated value in it.
+SweepFile(f) ==
+  \* When: the power cut has happened and the reopen has replayed the manifest,
+  /\ replayed
+  \* and f's bytes are still on disk,
+  /\ f \in onDisk
+  \* and f's id is below the one the reopen hands out from, so f was allocated
+  \* before the crash and the manifest's silence about it is the final word.
+  /\ f < NextFileId
+  \* and, in the design, the replayed version does not name it. The mutant
+  \* "SweepNamedFile" sweeps it anyway.
+  /\ (Mutant = "SweepNamedFile" \/ f \notin replayFiles)
+  \* The bytes go away.
+  /\ onDisk' = onDisk \ {f}
+  \* Nothing else changes: the sweep writes no manifest edit, and it runs
+  \* before any reader exists, so no snapshot, compaction or pointer moves and
+  \* the reopen stays done.
+  /\ UNCHANGED <<pointers, manifest, snapFiles, compacting, replayFiles, replayed>>
 
 \* A power cut, then a reopen: the manifest is replayed and the version it
 \* builds is what a reader starts from. The design opens every blob file the
@@ -350,6 +477,8 @@ Next ==
   \/ \E f \in Files : DropPointers(f)
   \* or the collector drops a file nothing names,
   \/ \E f \in Files : CollectFile(f)
+  \* or the open's sweep removes a file the replayed version does not name,
+  \/ \E f \in Files : SweepFile(f)
   \* or the power fails and the database reopens.
   \/ Replay
 
@@ -377,16 +506,32 @@ TypeOK ==
   /\ replayed \in BOOLEAN
 
 \* THE FIRST GUARD. A durable pointer names bytes that are on the disk, so a
-\* reopen can read the value back. Example ruled out: a log record naming blob
-\* file 1 becomes durable while file 1 holds nothing, and a power cut leaves a
-\* key whose value is gone. The program needs this because the pointer is the
-\* only record of where the value is, and the bytes it names cannot be
-\* reconstructed.
+\* reopen can read the value back. Example ruled out: the edit batch carrying a
+\* pointer to a record in blob file 1 becomes durable while file 1 holds
+\* nothing, and a power cut leaves a key whose value is gone. The program needs
+\* this because the pointer is the only record of where the value is, and the
+\* bytes it names cannot be reconstructed.
 PointerHasBytes ==
-  \* Every blob file a durable log record names has its bytes on disk.
+  \* Every blob file a durable table record names has its bytes on disk.
   \A f \in pointers : f \in onDisk
 
-\* THE SECOND GUARD. A live snapshot's version names only files the manifest
+\* THE SECOND GUARD. A durable pointer names a file the manifest names, so the
+\* version a reopen builds from that manifest can reach it. Example ruled out:
+\* a table holding a pointer to a record in blob file 1 becomes durable while no
+\* record names file 1: the reopen does not open it, and every value in it reads
+\* as corruption. The program needs this because the flush mints the pointer and
+\* names the file in one edit batch (src/engine/flush.rs:447-454), so the two
+\* are durable together or not at all.
+PointersArePublished ==
+  \* Every blob file a durable table record names is one the manifest names,
+  /\ pointers \subseteq manifest
+  \* and, once the reopen has replayed that manifest, one the version replay
+  \* builds names too. The second conjunct is the one the omitted-publication
+  \* trace failed: a pointer whose file no record names leaves the reopen with
+  \* nothing to open.
+  /\ (~replayed \/ pointers \subseteq replayFiles)
+
+\* THE THIRD GUARD. A live snapshot's version names only files the manifest
 \* still names, so a reader that pinned a version keeps every value it can
 \* reach. Example ruled out: a reader takes a snapshot naming blob file 1, the
 \* collector drops file 1, the reader reads a key whose value is in it. The
@@ -396,7 +541,7 @@ SnapshotFilesKept ==
   \* Every blob file a live snapshot's version names is in the manifest.
   \A s \in Snaps : snapFiles[s] \subseteq manifest
 
-\* THE THIRD GUARD. Replaying the manifest restores every blob file it names,
+\* THE FOURTH GUARD. Replaying the manifest restores every blob file it names,
 \* so no pointer in a replayed table reads as corruption. Example ruled out:
 \* the manifest names file 1, the reopen's version names nothing, and every
 \* key whose value was separated becomes an error. This is Gap 1 of the stage
@@ -407,7 +552,7 @@ ReplayKeepsFiles ==
   \* or the replayed version names every blob file the manifest names.
   \/ replayFiles = manifest
 
-\* THE FOURTH GUARD. A running compaction reads only files the manifest names,
+\* THE FIFTH GUARD. A running compaction reads only files the manifest names,
 \* so the collector never takes a file out from under it. Example ruled out: a
 \* compaction is copying records out of file 1 when the collector drops file
 \* 1, and the compaction writes a pointer into a file the reopened database
@@ -416,5 +561,18 @@ ReplayKeepsFiles ==
 NoGcDuringCompaction ==
   \* Every blob file a running compaction reads is in the manifest.
   \A f \in compacting : f \in manifest
+
+\* THE SIXTH GUARD. The open-time sweep removes only files the version the
+\* reopen built does not name, so a file some table still points into keeps its
+\* bytes. Example ruled out: the reopen names blob file 1, the sweep unlinks it
+\* anyway, and every separated value in it reads as corruption twice over: the
+\* name is gone from the next reopen's manifest and the bytes are gone from the
+\* disk.
+SweepKeepsNamedFiles ==
+  \* Either no power cut has happened yet, so no sweep has run,
+  \/ ~replayed
+  \* or every blob file the replayed version names is still on disk. The sweep
+  \* is the only step that takes bytes away, and it leaves the named ones.
+  \/ replayFiles \subseteq onDisk
 
 ====

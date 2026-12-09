@@ -582,3 +582,7 @@ mod separation_tests;
 #[cfg(test)]
 #[path = "flush_separation_sync_tests.rs"]
 mod separation_sync_tests;
+
+#[cfg(test)]
+#[path = "flush_separation_fault_tests.rs"]
+mod separation_fault_tests;
