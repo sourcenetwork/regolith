@@ -21,8 +21,8 @@
 //! exact, not a heuristic, because the write path guarantees that no
 //! inline value is ever that long while separation is on: a caller's value
 //! of exactly that length is separated whatever the threshold says
-//! (`RegolithEngine::separate_value`). Every other length is an inline
-//! value and is handed back untouched.
+//! (`blob::separation::Separation::separates`). Every other length is an
+//! inline value and is handed back untouched.
 //!
 //! The alternative, a marker byte inside the body, looks simpler and is
 //! worse: recognising a pointer would then depend on a byte the checksum

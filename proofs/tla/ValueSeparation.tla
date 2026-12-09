@@ -15,7 +15,11 @@
 \* THE FILES. src/engine/blob/ holds the mechanism: pointer.rs (the 29-byte
 \* pointer, its checksum, decode/encode), record.rs (the framed record, which
 \* repeats the key), file.rs (BlobReader, one open handle per file, read at
-\* offsets), write.rs (BlobWriter, which appends the current file).
+\* offsets), write.rs (BlobWriter, which appends the current file), and
+\* separation.rs (the writer one flush fills, sealed and synced at its end).
+\* src/engine/flush.rs is the path that calls it: it appends each large value's
+\* record and puts the pointer in the table, then carries the AddBlobFile edit
+\* in front of the AddFile edit of the table that points into it.
 \*
 \* WHAT THE MODEL IS ABOUT. Blob files are Version members with the same
 \* lifetime rules as the SSTables (src/engine/manifest.rs): a version names a
@@ -111,9 +115,10 @@ VARIABLES
   \* reader finds in the blob directory after a crash, because
   \* BlobWriter::sync returned (src/engine/blob/write.rs).
   onDisk,
-  \* The blob files a durable log record names: some value the tree will read
+  \* The blob files a durable record names: some value the tree will read
   \* back is stored in one. In the code: the pointers the write-ahead log
-  \* holds, which replay turns into table entries (src/engine/manifest.rs).
+  \* holds and the ones a flush writes into a table, which replay turns into
+  \* table entries (src/engine/flush.rs, src/engine/manifest.rs).
   pointers,
   \* The blob files the durable manifest names, so a replayed version reopens
   \* each one. In the code: the AddBlobFile records (ManifestRecord::
@@ -179,7 +184,10 @@ AppendValue(f) ==
   /\ UNCHANGED <<pointers, manifest, snapFiles, compacting, replayFiles, replayed>>
 
 \* Blob file f is sealed, finished and published: its manifest record is
-\* synced, so the manifest names it and a replayed version reopens it.
+\* synced, so the manifest names it and a replayed version reopens it. In the
+\* code: Separation::finish syncs the file and hands back its reader, and the
+\* AddBlobFile edit is the first record of the flush's batch (flush.rs,
+\* src/engine/blob/separation.rs).
 PublishFile(f) ==
   \* When: no power cut has happened yet,
   /\ ~replayed

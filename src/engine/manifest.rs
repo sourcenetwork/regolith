@@ -293,13 +293,6 @@ pub(crate) enum VersionEdit {
     /// It is a member from the batch that carries it, so a pointer in a
     /// table installed by a record that becomes durable before this one
     /// still names a file the version holds.
-    // Nothing constructs this yet: the write path that appends a value to a
-    // blob file and publishes the file is not wired. Everything downstream
-    // of the record is — encode, decode, the live apply arm, and the
-    // open-time sweep over `blobs/` — and the round-trip tests cover it, so
-    // what is missing is a producer, not the record. Remove with the commit
-    // that adds one.
-    #[allow(dead_code)]
     AddBlobFile {
         file: Arc<BlobReader>,
         size: u64,
@@ -1773,6 +1766,8 @@ pub(crate) fn forget_counts(db_dir: &Path) {
 mod atomic_tests;
 #[cfg(test)]
 mod blob_file_tests;
+#[cfg(test)]
+mod blob_flush_tests;
 #[cfg(test)]
 mod buried_delete_tests;
 #[cfg(test)]

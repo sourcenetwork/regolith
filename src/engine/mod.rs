@@ -405,12 +405,12 @@ pub(crate) struct EngineOptions {
     pub(crate) max_value_size: usize,
     // The four value-separation knobs below are carried here so the commit,
     // read and compaction paths have them in hand the moment they are wired
-    // to `blob`. No path reads them yet, which is why each carries the allow
-    // that says so; delete an allow with the commit that first reads it.
+    // to `blob`. The flush path reads the first three; the sweeper that reads
+    // the last one is not wired yet, which is why it carries the allow that
+    // says so; delete an allow with the commit that first reads it.
     /// Whether a large value is written to a blob file and replaced by a
     /// [`blob::pointer::BlobPointer`] in the tree. Off in every profile
     /// until a workload measures it on; see [`crate::Options`].
-    #[allow(dead_code)]
     pub(crate) value_separation: bool,
     /// A value at least this many bytes long is separated.
     ///
@@ -418,11 +418,9 @@ pub(crate) struct EngineOptions {
     /// exactly [`blob::BLOB_POINTER_LEN`] bytes is separated whatever this
     /// says: the read path recognises a pointer by its length alone, so an
     /// inline value of that length would be read as one.
-    #[allow(dead_code)]
     pub(crate) value_separation_threshold: usize,
     /// Bytes a blob file holds before the writer seals it and starts the
     /// next one.
-    #[allow(dead_code)]
     pub(crate) blob_file_size: u64,
     /// The share of a blob file's bytes that must be dead before the
     /// sweeper rewrites it.

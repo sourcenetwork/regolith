@@ -48,21 +48,21 @@
 //! key's bytes as a value.
 
 // Part of this module is reachable from the engine and part is not. The
-// read half is: `manifest` names blob files, reopens a reader for each on
-// replay, and `orphan_sweep` removes the ones it does not name. The write
-// half — the writer, the pointer encoding, the record framing — has no
-// caller yet: nothing in the commit, flush or compaction paths appends a
-// value to a blob file, so nothing produces a pointer for that half to
-// resolve. The allow is that fact stated once, so the check gate stays clean
-// without pretending the code is reachable. Delete it with the last commit
-// that wires a caller.
+// flush path appends separated values through `separation`, and `manifest`
+// names the files it finishes, reopens a reader for each on replay, while
+// `orphan_sweep` removes the ones it does not name. No path resolves a
+// pointer back to its bytes yet: the read half, the pointer decoding a `get`
+// goes through, has no caller, which is what the allow says. Delete it with
+// the commit that wires the read half.
 #![allow(dead_code)]
 
 use std::path::{Path, PathBuf};
 
 pub(crate) mod file;
 pub(crate) mod pointer;
+
 pub(crate) mod record;
+pub(crate) mod separation;
 pub(crate) mod write;
 
 /// Bytes of the body a separated value leaves in the tree: the format

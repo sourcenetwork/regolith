@@ -56,9 +56,8 @@ pub const DEFAULT_MAX_BACKGROUND_COMPACTIONS: usize = 1;
 /// own length would make a separated 29-byte value indistinguishable
 /// from a caller's inline 29-byte value. The write path separates a
 /// caller's value of exactly that length whatever the threshold says
-/// (`RegolithEngine::separate_value`), which is what keeps the
-/// discrimination exact; this bound is the same rule stated where the
-/// caller can see it.
+/// (`Separation::separates`), which is what keeps the discrimination
+/// exact; this bound is the same rule stated where the caller can see it.
 pub const MIN_VALUE_SEPARATION_THRESHOLD: usize = crate::engine::blob::BLOB_POINTER_LEN + 1;
 
 /// Default value of [`Options::value_separation_threshold`]: 4096 bytes.

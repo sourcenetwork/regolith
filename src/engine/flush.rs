@@ -19,8 +19,11 @@ use std::sync::Arc;
 use std::task::Waker;
 
 use super::background_health::{BackgroundHealth, Job};
+use super::blob::separation::Separation;
+use super::blob::{blob_dir_for, pointer::BlobPointer};
 use super::callback::{self, InBackground};
 use super::commit::StallSignal;
+use super::internal_key::user_key_of;
 use super::io::parked::Parked;
 use super::io::scope;
 use super::io::shared::thread_token;
@@ -334,13 +337,41 @@ impl Flusher {
             )));
         }
 
+        // Off means no blob state is touched at all: no directory is
+        // created, no file is opened and no option is read again.
+        let mut separation = self.options.value_separation.then(|| {
+            Separation::new(
+                Arc::clone(&self.env),
+                blob_dir_for(&self.sst_dir),
+                self.options.value_separation_threshold,
+                self.options.blob_file_size,
+            )
+        });
+
         // Walk the memtable in internal-key order and copy every version
         // and tombstone into the SSTable unchanged, preserving MVCC.
         // The walk streams straight out of the arena: a flush holds one
         // entry plus the block builder, never a second copy of the
         // whole memtable.
-        let mut walk =
-            || memtable.try_for_each_entry(|internal_key, value| writer.add(internal_key, value));
+        let mut walk = || {
+            memtable.try_for_each_entry(|internal_key, value| match separation.as_mut() {
+                Some(sep) if sep.separates(internal_key.last(), value) => {
+                    let pointer =
+                        sep.append(user_key_of(internal_key), value, &mut pending, || {
+                            self.versions.take_file_id()
+                        })?;
+                    debug_assert!(
+                        matches!(
+                            BlobPointer::decode(&pointer),
+                            Ok(Some(pointing)) if pointing.len == value.len() as u64
+                        ),
+                        "a separated value's body must be the pointer that names it"
+                    );
+                    writer.add(internal_key, &pointer)
+                }
+                _ => writer.add(internal_key, value),
+            })
+        };
         // Only a prefix extractor runs caller code in the walk, so only then
         // is there a panic to catch.
         if self.options.prefix_extractor.is_some() {
@@ -362,6 +393,13 @@ impl Flusher {
                 let _ = self.env.remove_file(&sst_path);
                 return Ok(true);
             }
+        };
+
+        // Sealed and synced before the edit that names them, so a pointer
+        // the version publishes never names bytes that are not durable.
+        let blobs = match separation.as_mut() {
+            Some(sep) => sep.finish()?,
+            None => Vec::new(),
         };
 
         let file_size = self.env.metadata(&sst_path)?.len;
@@ -403,10 +441,18 @@ impl Flusher {
         let seq = memtable
             .sealed_seq()
             .ok_or_else(|| std::io::Error::other("a memtable was flushed before it was sealed"))?;
-        let mut edits = vec![
-            VersionEdit::AddFile { level: 0, file },
-            VersionEdit::SetLastSeq(seq),
-        ];
+        // The blob files come first: the model's ordering has a version name
+        // every file a pointer it publishes can name, and one edit batch is
+        // what makes that true at once.
+        let mut edits: Vec<VersionEdit> = blobs
+            .iter()
+            .map(|blob| VersionEdit::AddBlobFile {
+                file: Arc::clone(blob),
+                size: blob.len(),
+            })
+            .collect();
+        edits.push(VersionEdit::AddFile { level: 0, file });
+        edits.push(VersionEdit::SetLastSeq(seq));
         // In the table's batch, so the log is skipped by recovery exactly
         // when the table is durable (E30).
         edits.extend(log_retirement::min_wal_id_after(&memtable).map(VersionEdit::SetMinWalId));
@@ -528,3 +574,11 @@ pub(crate) fn after_next_flush_install(hook: impl FnOnce() + 'static) {
 #[cfg(test)]
 #[path = "flush_window_tests.rs"]
 mod window_tests;
+
+#[cfg(test)]
+#[path = "flush_separation_tests.rs"]
+mod separation_tests;
+
+#[cfg(test)]
+#[path = "flush_separation_sync_tests.rs"]
+mod separation_sync_tests;
