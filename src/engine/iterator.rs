@@ -85,9 +85,16 @@ enum Direction {
     Reverse,
 }
 
+/// Older versions of one user key a forward step walks before it seeks past
+/// the rest. Each step in a memtable is a fresh skiplist seek, so a key
+/// rewritten many times since the last flush would otherwise cost one seek
+/// per version on every scan that crosses it.
+const MAX_SEQUENTIAL_VERSION_SKIPS: usize = 8;
+
 /// Build an internal-key probe strictly greater than any real entry for
 /// `user_key`. Used to seek past the last version of a user key when
-/// switching from reverse to forward iteration.
+/// switching from reverse to forward iteration, and when a forward step
+/// meets more than [`MAX_SEQUENTIAL_VERSION_SKIPS`] older versions.
 fn above_all_versions(user_key: &[u8]) -> Vec<u8> {
     let mut buf = Vec::with_capacity(user_key.len() + INTERNAL_KEY_SUFFIX_LEN);
     buf.extend_from_slice(user_key);
@@ -1066,6 +1073,35 @@ impl MergingIter {
         Ok(())
     }
 
+    /// Moves past every version of `user_key`. Only the levels positioned
+    /// on one of its versions seek; the others already sit past it and keep
+    /// their position, their prefix-bloom pruning and their readahead. A
+    /// level whose seek still lands on `user_key` is corrupt, and fails
+    /// instead of being sought forever.
+    fn skip_user_key(&mut self, user_key: &[u8]) -> io::Result<()> {
+        let target = above_all_versions(user_key);
+        for lvl in &mut self.levels {
+            if !lvl
+                .key()
+                .is_some_and(|ik| decode_internal_key(ik).0 == user_key)
+            {
+                continue;
+            }
+            lvl.seek(&target)?;
+            if lvl
+                .key()
+                .is_some_and(|ik| decode_internal_key(ik).0 <= user_key)
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "SSTable seek did not move past a user key: file index or data block is corrupt",
+                ));
+            }
+        }
+        self.pick_smallest();
+        Ok(())
+    }
+
     fn seek_with_prefix_skip(&mut self, target: &[u8], probe: &PrefixProbe) -> io::Result<()> {
         for lvl in &mut self.levels {
             lvl.seek_with_prefix_skip(target, probe)?;
@@ -1875,8 +1911,9 @@ impl RegolithIterator {
             self.error = Some(e);
             return;
         }
-        // If there are older versions of the same user key,
-        // advance past them too.
+        // Advance past the older versions of the same user key; after
+        // MAX_SEQUENTIAL_VERSION_SKIPS of them, one seek skips the rest.
+        let mut steps = 0;
         loop {
             let matches = {
                 let Some(ik) = self.inner.key() else {
@@ -1888,6 +1925,17 @@ impl RegolithIterator {
             if !matches {
                 return;
             }
+            #[cfg(test)]
+            {
+                self.visited += 1;
+            }
+            if steps == MAX_SEQUENTIAL_VERSION_SKIPS {
+                if let Err(e) = self.inner.skip_user_key(&self.curr_user_key) {
+                    self.error = Some(e);
+                }
+                return;
+            }
+            steps += 1;
             if let Err(e) = self.inner.advance() {
                 self.error = Some(e);
                 return;
@@ -2190,14 +2238,27 @@ impl RegolithIterator {
     }
 
     /// Advance the merging iterator forward past every entry whose user
-    /// key matches `user_key`.
+    /// key matches `user_key`; after [`MAX_SEQUENTIAL_VERSION_SKIPS`] of
+    /// them, one seek skips the rest.
     fn consume_user_key_forward(&mut self, user_key: &[u8]) {
+        let mut steps = 0;
         loop {
             let Some(ik) = self.inner.key() else { return };
             let (uk, _, _) = decode_internal_key(ik);
             if uk != user_key {
                 return;
             }
+            #[cfg(test)]
+            {
+                self.visited += 1;
+            }
+            if steps == MAX_SEQUENTIAL_VERSION_SKIPS {
+                if let Err(e) = self.inner.skip_user_key(user_key) {
+                    self.error = Some(e);
+                }
+                return;
+            }
+            steps += 1;
             if let Err(e) = self.inner.advance() {
                 self.error = Some(e);
                 return;
@@ -2303,5 +2364,119 @@ mod bounded_seek_tests {
         assert!(!iter.valid());
         assert!(iter.status().is_ok());
         assert!(iter.visited <= 1, "visited {}", iter.visited);
+    }
+}
+
+#[cfg(test)]
+mod version_skip_tests {
+    use crate::column_family::{DEFAULT_CF_ID, prefix_key};
+    use crate::{Db, Options};
+
+    const VERSIONS: usize = 1_000;
+
+    fn key(user: &[u8]) -> Vec<u8> {
+        prefix_key(DEFAULT_CF_ID, user)
+    }
+
+    /// `a` rewritten `VERSIONS` times, then `b`, all in the memtable. Returns
+    /// the sequence number after `a`'s first version.
+    fn db_with_a_rewritten() -> (Db, tempfile::TempDir, u64) {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(dir.path(), Options::default()).unwrap();
+        db.put(b"a", b"0").unwrap();
+        let first = db.engine.snapshot_seq();
+        for i in 1..VERSIONS {
+            db.put(b"a", i.to_string().as_bytes()).unwrap();
+        }
+        db.put(b"b", b"live").unwrap();
+        (db, dir, first)
+    }
+
+    #[test]
+    fn a_step_past_a_rewritten_key_seeks_over_its_older_versions() {
+        let (db, _dir, _) = db_with_a_rewritten();
+        let mut iter = db.engine.new_iter_at(db.engine.snapshot_seq());
+        iter.seek(&key(b"a"));
+        assert_eq!(iter.value(), Some(format!("{}", VERSIONS - 1).as_bytes()));
+        iter.next();
+        assert_eq!(iter.key(), Some(key(b"b").as_slice()));
+        assert_eq!(iter.value(), Some(b"live".as_slice()));
+        // Without the seek the step walks all VERSIONS - 1 older versions.
+        assert!(iter.visited <= 12, "visited {}", iter.visited);
+        iter.next();
+        assert!(!iter.valid());
+        assert!(iter.status().is_ok());
+    }
+
+    #[test]
+    fn a_rewritten_then_deleted_key_is_skipped_with_a_seek() {
+        let (db, _dir, _) = db_with_a_rewritten();
+        db.delete(b"a").unwrap();
+        let mut iter = db.engine.new_iter_at(db.engine.snapshot_seq());
+        iter.seek(&key(b"a"));
+        assert_eq!(iter.key(), Some(key(b"b").as_slice()));
+        // Without the seek the deletion's group walks all VERSIONS versions.
+        assert!(iter.visited <= 12, "visited {}", iter.visited);
+        assert!(iter.status().is_ok());
+    }
+
+    #[test]
+    fn an_older_snapshot_still_reads_its_own_version_and_moves_on() {
+        let (db, _dir, first) = db_with_a_rewritten();
+        let mut iter = db.engine.new_iter_at(first);
+        iter.seek(&key(b"a"));
+        assert_eq!(iter.value(), Some(b"0".as_slice()));
+        iter.next();
+        assert!(!iter.valid(), "b is newer than the snapshot");
+        assert!(iter.status().is_ok());
+    }
+
+    #[test]
+    fn versions_split_between_a_table_and_the_memtable_are_skipped_on_both() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(dir.path(), Options::default()).unwrap();
+        for i in 0..VERSIONS {
+            db.put(b"a", i.to_string().as_bytes()).unwrap();
+        }
+        db.put(b"c", b"flushed").unwrap();
+        db.flush().unwrap();
+        for i in VERSIONS..2 * VERSIONS {
+            db.put(b"a", i.to_string().as_bytes()).unwrap();
+        }
+        db.put(b"b", b"live").unwrap();
+        let mut iter = db.engine.new_iter_at(db.engine.snapshot_seq());
+        iter.seek(&key(b"a"));
+        assert_eq!(
+            iter.value(),
+            Some(format!("{}", 2 * VERSIONS - 1).as_bytes())
+        );
+        let mut rest = Vec::new();
+        iter.next();
+        while let Some(k) = iter.key() {
+            rest.push(k.to_vec());
+            iter.next();
+        }
+        assert!(iter.status().is_ok());
+        assert_eq!(rest, vec![key(b"b"), key(b"c")]);
+        assert!(iter.visited <= 30, "visited {}", iter.visited);
+    }
+
+    #[test]
+    fn a_prefix_scan_skips_a_rewritten_key_inside_its_prefix() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(dir.path(), Options::default()).unwrap();
+        for i in 0..VERSIONS {
+            db.put(b"p/a", i.to_string().as_bytes()).unwrap();
+        }
+        db.put(b"p/b", b"live").unwrap();
+        db.put(b"q", b"outside").unwrap();
+        db.flush().unwrap();
+        let mut iter = db.engine.new_iter_at(db.engine.snapshot_seq());
+        iter.seek_prefix(&key(b"p/"));
+        assert_eq!(iter.key(), Some(key(b"p/a").as_slice()));
+        iter.next();
+        assert_eq!(iter.key(), Some(key(b"p/b").as_slice()));
+        assert!(iter.status().is_ok());
+        assert!(iter.visited <= 16, "visited {}", iter.visited);
     }
 }
