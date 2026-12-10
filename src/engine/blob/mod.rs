@@ -31,12 +31,19 @@
 //!
 //! # Durability
 //!
-//! A value's bytes are appended to its blob file and synced *before* the
-//! write-ahead log record that carries the pointer. A crash between the
-//! two leaves an unreferenced record in the blob file, which the sweeper
-//! finds by asking the tree and drops; the opposite order would leave a
-//! pointer to bytes that were never written, which is data loss. This is
-//! the order WiscKey and BlobDB both use.
+//! A pointer never travels in the write-ahead log. The log and the memtable
+//! hold each value in full, exactly as they do with separation off; the
+//! pointer is minted where the value leaves the memtable, in the flush
+//! (`src/engine/flush.rs`). So a crash before a flush loses nothing but a
+//! memtable, which the log replays as the values it recorded.
+//!
+//! The flush then orders three things: it appends each separated value to a
+//! blob file and syncs that file (`Separation::finish`), and only then
+//! publishes, in one MANIFEST batch, both the blob files it filled and the
+//! table whose entries are the pointers into them. A version therefore
+//! never names a table whose pointers have no file, and never names a file
+//! whose bytes are not durable. A crash before that batch leaves blob
+//! records no table points at; the open-time sweep removes them.
 //!
 //! # What the caller must uphold
 //!

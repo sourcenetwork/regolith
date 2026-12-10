@@ -48,7 +48,7 @@ pub const DEFAULT_MAX_BACKGROUND_COMPACTIONS: usize = 0;
 pub const DEFAULT_MAX_BACKGROUND_COMPACTIONS: usize = 1;
 
 /// Smallest value [`Options::value_separation_threshold`] accepts while
-/// separation is on: one byte past
+/// value separation is on: one byte past
 /// [`BLOB_POINTER_LEN`](crate::engine::blob::BLOB_POINTER_LEN).
 ///
 /// The read path tells a separated value from an inline one by the
@@ -83,10 +83,16 @@ pub const DEFAULT_BLOB_FILE_SIZE: u64 = 256 * 1024 * 1024;
 /// Default value of [`Options::blob_garbage_collection_age_percent`]:
 /// 25 percent.
 ///
-/// A blob file is swept once this share of its bytes is dead. Below a
-/// quarter, the bytes a sweep copies out are a large part of what it
-/// reclaims and the write amplification it adds rivals the rewriting the
-/// separation exists to avoid.
+/// The share of a blob file that has to be dead before rewriting the live
+/// remainder into a new file is worth it. Below a quarter, the bytes such a
+/// rewrite copies out are a large part of what it reclaims and the write
+/// amplification it adds rivals the rewriting the separation exists to
+/// avoid.
+///
+/// Nothing reads this yet: the sweeper that would decide a file is dead and
+/// rewrite what survives it is not wired, so setting this percentage starts
+/// no sweep. It is recorded now so the value is part of the durable option
+/// set the sweeper will read.
 pub const DEFAULT_BLOB_GC_AGE_PERCENT: u32 = 25;
 
 /// Decision returned by a [`CompactionFilter`] for each entry it sees.
@@ -1507,6 +1513,20 @@ impl Options {
                     "must be <= 100, a share of a blob file's bytes",
                 );
             }
+            // A blob file is written through `Env::open_write`, which is
+            // the plain filesystem: the sealed format, and the keyring that
+            // unwraps it, reach the tables, the log and the manifest, and
+            // nothing else. Leaving this combination open would store the
+            // very values `key_provider` exists to encrypt as plaintext in
+            // the blob directory, so it is refused until a blob file can be
+            // sealed.
+            if self.key_provider.is_some() {
+                return invalid_option(
+                    "value_separation",
+                    "cannot be combined with `key_provider` yet: blob files are not sealed, so \
+                     separated values would be written to disk in plaintext",
+                );
+            }
         }
 
         if !(1..=MAX_BLOOM_BITS_PER_KEY).contains(&self.bloom_bits_per_key) {
@@ -1842,6 +1862,41 @@ mod tests {
                 "a dead share of {share} percent"
             );
         }
+    }
+
+    /// Separation writes its values through the plain filesystem, so with
+    /// a keyring set the blob directory would hold in plaintext exactly the
+    /// values encryption exists to hide. The combination is refused rather
+    /// than silently downgrading the store.
+    #[test]
+    fn value_separation_with_a_key_provider_is_refused() {
+        struct Seven;
+        impl crate::KeyProvider for Seven {
+            fn current(&self) -> crate::KeyId {
+                crate::KeyId(7)
+            }
+            fn key(&self, id: crate::KeyId) -> Option<crate::KeyMaterial> {
+                (id == crate::KeyId(7)).then(|| crate::KeyMaterial::new([7u8; 32]))
+            }
+        }
+
+        let err = Options::default()
+            .key_provider(Arc::new(Seven))
+            .value_separation(true)
+            .validate()
+            .unwrap_err();
+        assert!(err.to_string().contains("value_separation"), "{err}");
+        assert!(err.to_string().contains("plaintext"), "{err}");
+
+        // Either one alone is fine: the refusal is the combination.
+        Options::default()
+            .key_provider(Arc::new(Seven))
+            .validate()
+            .unwrap();
+        Options::default()
+            .value_separation(true)
+            .validate()
+            .unwrap();
     }
 
     #[test]

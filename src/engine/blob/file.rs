@@ -92,7 +92,9 @@ impl BlobReader {
     ///
     /// `expected_len` is the value length the pointer recorded. The
     /// record's own header is checked against it, so a pointer whose
-    /// length was damaged is refused before its bytes are returned.
+    /// length was damaged is refused before its bytes are returned. The
+    /// whole record must fit in the file, which is what bounds the
+    /// reservation made for it below.
     pub(crate) fn read(&self, key: &[u8], offset: u64, expected_len: u64) -> io::Result<Vec<u8>> {
         let header = self.read_header(offset)?;
         if header.value_len != expected_len {
@@ -111,19 +113,8 @@ impl BlobReader {
                 key.len()
             )));
         }
-        let end = offset.checked_add(header.encoded_len()).ok_or_else(|| {
-            corrupt(format!(
-                "blob record at {offset} runs past the end of the address space"
-            ))
-        })?;
-        let len = self.len();
-        if end > len {
-            return Err(corrupt(format!(
-                "blob record at {offset} runs to {end} but blob file {} is {len} bytes",
-                self.file_number
-            )));
-        }
-        let mut body = vec![0u8; header.key_len as usize + header.value_len as usize];
+        let end = header.end(offset, self.len().saturating_sub(offset))?;
+        let mut body = vec![0u8; (end - offset) as usize - super::record::RECORD_HEADER_LEN];
         self.file
             .read_exact_at(offset + super::record::RECORD_HEADER_LEN as u64, &mut body)?;
         header.verify(&body, key, offset)?;
@@ -171,14 +162,18 @@ impl BlobReader {
         let len = self.len();
         while offset < len {
             let header = self.read_header(offset)?;
-            let key_len = header.key_len as usize;
-            let mut key = vec![0u8; key_len];
+            // The record's extent is checked before its key is read or
+            // handed on: a record that does not fit is refused rather than
+            // visited, so no key is ever reported at an offset no record
+            // ends at, and the key's allocation is bounded by the file.
+            let end = header.end(offset, len - offset)?;
+            let mut key = vec![0u8; header.key_len as usize];
             self.file
                 .read_exact_at(offset + super::record::RECORD_HEADER_LEN as u64, &mut key)?;
             let value_offset =
                 offset + super::record::RECORD_HEADER_LEN as u64 + header.key_len as u64;
             visit(&key, value_offset, header.value_len);
-            offset += header.encoded_len();
+            offset = end;
         }
         Ok(())
     }
@@ -270,6 +265,35 @@ mod tests {
                 (b"ccc".to_vec(), 51 + 6, 3),
             ]
         );
+    }
+
+    #[test]
+    fn a_walk_stops_at_a_record_that_does_not_fit() {
+        // A record whose header claims more value bytes than the file holds
+        // cannot be swept: the walk has to say so rather than hand the
+        // sweeper a key at an offset no value lives at.
+        use crate::env::WriteMode;
+        let env = MemEnv::new();
+        let dir = std::path::Path::new("/blob");
+        env.create_dir_all(dir).unwrap();
+        let path = dir.join(super::super::blob_filename(8));
+        let mut file = env.open_write(&path, WriteMode::Truncate).unwrap();
+        let mut buf = [0u8; super::super::record::RECORD_HEADER_LEN + 1];
+        buf[4..8].copy_from_slice(&1u32.to_le_bytes());
+        buf[8..16].copy_from_slice(&100u64.to_le_bytes());
+        file.write_all(&buf).unwrap();
+        file.sync_all().unwrap();
+
+        let reader = BlobReader::open_in(&env, dir, 8).unwrap();
+        let mut walked = 0;
+        let err = reader
+            .walk(|_, _, _| walked += 1)
+            .expect_err("a record past the end of its file is corruption");
+        assert_eq!(
+            walked, 0,
+            "no key is handed on for a record that is not there"
+        );
+        assert!(err.to_string().contains("describes"), "{err}");
     }
 
     #[test]

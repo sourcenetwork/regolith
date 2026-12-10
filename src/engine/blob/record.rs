@@ -32,13 +32,23 @@
 //! have to scan the whole tree to find which pointers name this file.
 
 use super::corrupt;
+use crate::column_family::CF_PREFIX_LEN;
+use crate::engine::internal_key::INTERNAL_KEY_SUFFIX_LEN;
 
 /// Bytes of a record header before the key.
 pub(crate) const RECORD_HEADER_LEN: usize = 16;
-/// Largest key a record can carry. The tree's own key ceiling is far
-/// below this; the bound exists so a damaged length cannot ask for a
-/// reservation of arbitrary size.
-const MAX_RECORD_KEY_LEN: u32 = 64 * 1024;
+/// Largest key a record can carry.
+///
+/// The tree stores a key as a 4-byte column-family prefix in front of the
+/// user's key, and [`crate::Options::max_key_size`] is itself capped at
+/// `u32::MAX` minus the internal-key suffix the tree appends, so the length
+/// below is exactly the longest key the tree can hold. A key the tree can
+/// store is therefore always a key a record can carry; what keeps a damaged
+/// length from reserving the memory it names is not this bound but
+/// [`BlobRecordHeader::end`], which refuses a record that does not fit in its
+/// file before anything is allocated.
+const MAX_RECORD_KEY_LEN: u32 =
+    (u32::MAX as usize - INTERNAL_KEY_SUFFIX_LEN + CF_PREFIX_LEN) as u32;
 
 /// One value as it was appended, with the key it belongs to.
 pub(crate) struct BlobRecordRef<'a> {
@@ -80,9 +90,32 @@ pub(crate) struct BlobRecordHeader {
 }
 
 impl BlobRecordHeader {
-    /// Bytes from the start of this record to the start of the next one.
-    pub(crate) const fn encoded_len(&self) -> u64 {
-        RECORD_HEADER_LEN as u64 + self.key_len as u64 + self.value_len
+    /// Offset one past this record, or why the record cannot end there.
+    ///
+    /// Every number here comes off the disk, so every sum is checked and is
+    /// reported against `available`, the bytes the file holds from `offset`
+    /// onwards. A record that does not fit is corruption, and refusing it here
+    /// rather than after a reservation is what keeps a damaged length from
+    /// asking for the memory it names. Refusing it also means a record always
+    /// advances the offset, so a walk cannot stand still.
+    pub(crate) fn end(&self, offset: u64, available: u64) -> std::io::Result<u64> {
+        let declared = (self.key_len as u64)
+            .checked_add(self.value_len)
+            .and_then(|body| body.checked_add(RECORD_HEADER_LEN as u64));
+        let Some(total) = declared else {
+            return Err(corrupt(format!(
+                "blob record at offset {offset} declares a {}-byte key and a {}-byte value, \
+                 a record longer than the address space",
+                self.key_len, self.value_len
+            )));
+        };
+        if total > available {
+            return Err(corrupt(format!(
+                "blob record at offset {offset} describes {total} bytes but its file has \
+                 {available} from that offset"
+            )));
+        }
+        Ok(offset + total)
     }
 
     /// Read the header at the start of `bytes`.
@@ -169,8 +202,52 @@ mod tests {
         let header = BlobRecordHeader::parse(&out, 0).unwrap();
         assert_eq!(header.key_len, key.len() as u32);
         assert_eq!(header.value_len, value.len() as u64);
-        assert_eq!(header.encoded_len(), record.encoded_len());
+        assert_eq!(header.end(0, u64::MAX).unwrap(), record.encoded_len());
         header.verify(&out[RECORD_HEADER_LEN..], key, 0).unwrap();
+    }
+
+    #[test]
+    fn a_key_past_64_kib_round_trips() {
+        // A key this long is a valid write under the default 8 MiB ceiling,
+        // so a record of it has to be readable: the parser's bound is the
+        // tree's own, not a page or a block.
+        let key = vec![b'k'; 64 * 1024 + 1];
+        let value = vec![7u8; 4096];
+        let record = BlobRecordRef {
+            key: &key,
+            value: &value,
+        };
+        let mut out = Vec::new();
+        record.encode(&mut out);
+
+        let header = BlobRecordHeader::parse(&out, 0).unwrap();
+        assert_eq!(header.key_len, key.len() as u32);
+        header.verify(&out[RECORD_HEADER_LEN..], &key, 0).unwrap();
+    }
+
+    #[test]
+    fn a_record_that_does_not_fit_its_file_is_corruption() {
+        // The header is well formed; the file is 17 bytes long, so the
+        // 100-byte value it declares is not there. The extent is refused
+        // before a reader reserves the bytes it describes.
+        let mut bytes = [0u8; RECORD_HEADER_LEN];
+        bytes[4..8].copy_from_slice(&1u32.to_le_bytes());
+        bytes[8..16].copy_from_slice(&100u64.to_le_bytes());
+        let header = BlobRecordHeader::parse(&bytes, 0).unwrap();
+        let err = header.end(0, 17).unwrap_err();
+        assert!(err.to_string().contains("describes"), "{err}");
+    }
+
+    #[test]
+    fn a_record_longer_than_the_address_space_is_corruption() {
+        // The value length this header declares cannot be added to the
+        // header and key lengths without wrapping, so it is refused rather
+        // than wrapping to a short, apparently valid, extent.
+        let mut bytes = [0u8; RECORD_HEADER_LEN];
+        bytes[8..16].copy_from_slice(&u64::MAX.to_le_bytes());
+        let header = BlobRecordHeader::parse(&bytes, 0).unwrap();
+        let err = header.end(0, u64::MAX).unwrap_err();
+        assert!(err.to_string().contains("address space"), "{err}");
     }
 
     #[test]

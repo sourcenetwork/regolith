@@ -709,10 +709,10 @@ impl Options {
     ///
     /// **Off in every profile.** Separation pays off when values are
     /// large and the store rewrites them many times over; it costs an
-    /// extra file to keep, an extra read per large value, and a sweeper
-    /// that copies a file's live bytes once they are mostly dead. A
-    /// workload of small values pays all of that and gains nothing. It
-    /// is `false` in [`Options::default`], [`Options::embedded`],
+    /// extra file to keep, an extra read per large value, and (once the
+    /// sweeper is wired) a rewrite of a file's live bytes once they are
+    /// mostly dead. A workload of small values pays all of that and gains
+    /// nothing. It is `false` in [`Options::default`], [`Options::embedded`],
     /// [`Options::wasm`] and [`Options::memory`], and each of them stays
     /// that way until a workload measures it on. Turn it on and measure:
     ///
@@ -724,9 +724,11 @@ impl Options {
     ///   otherwise rewritten on every level it passes.
     /// - **On, for [`Options::embedded`] and [`Options::memory`],** when
     ///   the values are large relative to
-    ///   [`Options::write_buffer_size`]. A separated value never enters a
-    ///   memtable, so it also never forces the flush an outsized inline
-    ///   value forces.
+    ///   [`Options::write_buffer_size`]. A separated value still enters the
+    ///   memtable and the write-ahead log in full, so it costs the memory
+    ///   and the flush it would cost inline; what it stops paying is the
+    ///   rewrite, because a flush stores the pointer and every compaction
+    ///   after it copies 29 bytes instead of the value.
     /// - **Off, for [`Options::wasm`],** until measured there: a blob
     ///   file is a second file to hold open and a second read per large
     ///   value, and linear memory never gives a page back.
@@ -738,15 +740,24 @@ impl Options {
     /// bytes as a value.
     ///
     /// Default: `false`.
+    ///
+    /// Crate-private for this write-only stage: a flush turns a separated
+    /// value into a pointer, but no read API resolves a pointer back to its
+    /// bytes yet, so `get` would hand a caller the 29-byte pointer and
+    /// `get_size` would report 29. Internal flush tests still enable it;
+    /// it becomes public with the commit that wires the read half.
+    // Only the flush tests call this yet, and they are `cfg(test)`, so a
+    // non-test build sees no caller. Delete the allow with the commit that
+    // makes it public.
+    #[allow(dead_code)]
     #[must_use]
-    pub fn value_separation(mut self, value_separation: bool) -> Self {
+    pub(crate) fn value_separation(mut self, value_separation: bool) -> Self {
         self.value_separation = value_separation;
         self
     }
 
     /// Values of at least this many bytes are separated into a blob file
-    /// while [`Options::value_separation`] is on. Shorter values stay
-    /// inline.
+    /// while value separation is on. Shorter values stay inline.
     ///
     /// Must be at least 30, one past the 29-byte pointer a separated
     /// value leaves behind; [`Options::validate`] rejects anything lower
@@ -769,7 +780,7 @@ impl Options {
     }
 
     /// How many bytes a blob file holds before the next separated value
-    /// opens a new one, while [`Options::value_separation`] is on.
+    /// opens a new one, while value separation is on.
     ///
     /// A blob file is appended to and never rewritten, so this trades the
     /// number of files the manifest names and the sweeper keeps against
@@ -784,19 +795,20 @@ impl Options {
         self
     }
 
-    /// How large a share of a blob file must be dead before the sweeper
-    /// reclaims it, as a percentage, while
-    /// [`Options::value_separation`] is on.
+    /// How large a share of a blob file has to be dead before rewriting
+    /// its live remainder into a new file is worth doing, as a percentage,
+    /// while value separation is on.
     ///
-    /// A sweep copies a file's live values into a new file and removes the
-    /// old one, so it writes the live bytes again. Waiting until the dead
-    /// share is large keeps that rewrite small compared with what it
-    /// reclaims; sweeping too early turns the sweeper into the rewrite the
-    /// separation exists to avoid.
+    /// Such a rewrite writes the live bytes again, so waiting until the
+    /// dead share is large keeps that cost small compared with what it
+    /// reclaims; at `0` any dead byte justifies it, and at `100` no file
+    /// ever qualifies. [`Options::validate`] rejects anything above 100.
     ///
-    /// `0` sweeps a file as soon as any byte of it is dead, and `100`
-    /// leaves every file in place. [`Options::validate`] rejects anything
-    /// above 100.
+    /// **Nothing reads this yet.** The sweeper that would make that
+    /// decision is not wired, so setting this starts no sweep: what runs at
+    /// open is the orphan sweep, which removes blob files no version names
+    /// and rewrites nothing. The knob is recorded now so the value is part
+    /// of the durable option set the sweeper will read.
     ///
     /// Default: 25.
     #[must_use]

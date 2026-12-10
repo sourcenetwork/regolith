@@ -1615,9 +1615,11 @@ tla:
     spec=ValueSeparation
     check MC_ValueSeparation_Green                     GREEN
     check MC_ValueSeparation_Red_PointerBeforeFile     RED PointerHasBytes
+    check MC_ValueSeparation_Red_UnpublishedPointer    RED PointersArePublished
     check MC_ValueSeparation_Red_SnapshotFileDropped   RED SnapshotFilesKept
     check MC_ValueSeparation_Red_ReplayForgetsFiles    RED ReplayKeepsFiles
     check MC_ValueSeparation_Red_GcDuringCompaction    RED NoGcDuringCompaction
+    check MC_ValueSeparation_Red_SweepNamedFile        RED SweepKeepsNamedFiles
     wait
     rm -rf ./*_TTrace_*.tla ./*_TTrace_*.bin
     cat "$results"/*.out
