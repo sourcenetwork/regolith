@@ -335,6 +335,7 @@ mod tests {
             num_entries: summary.num_entries,
             global_seq: None,
             deletions: None,
+            may_hold_pointers: false,
         };
         LiveSst::new(
             meta,

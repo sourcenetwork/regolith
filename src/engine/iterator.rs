@@ -209,6 +209,20 @@ impl LevelIter {
         }
     }
 
+    /// The table the cursor sits in, or `None` for a memtable, whose
+    /// values are the ones the caller handed in and are never pointers.
+    ///
+    /// This is how a read asks whether the body it just found may be a
+    /// blob pointer: the flag travels with the reader, not with the
+    /// cursor.
+    fn reader(&self) -> Option<&SsTableReader> {
+        match self {
+            Self::Memtable(_) => None,
+            Self::SsTable(it) => Some(&it.reader),
+            Self::LevelConcat(it) => it.current.as_ref().map(|it| &*it.reader),
+        }
+    }
+
     /// The current value as an owning view, so it survives the cursor
     /// moving on. Free for an SSTable source (one reference count on
     /// the block already in memory); a copy for a memtable source,
@@ -1113,6 +1127,12 @@ impl MergingIter {
         self.current_idx.and_then(|i| self.levels[i].value_slice())
     }
 
+    /// The table the winning cursor sits in, or `None` when it is a
+    /// memtable.
+    fn current_reader(&self) -> Option<&SsTableReader> {
+        self.current_idx.and_then(|i| self.levels[i].reader())
+    }
+
     fn pick_smallest(&mut self) {
         let mut best: Option<usize> = None;
         for (i, lvl) in self.levels.iter().enumerate() {
@@ -1191,6 +1211,16 @@ pub(crate) struct RegolithIterator {
     /// Owned storage for the rare merge-result case, where the
     /// value is computed rather than borrowed from a block.
     merge_result: Option<(Vec<u8>, Vec<u8>)>,
+
+    /// The current entry's value when it had to be resolved: a body the
+    /// table wrote as a blob pointer, read back out of its blob file.
+    ///
+    /// `None` while the value is still whatever the cursor holds, which is
+    /// every entry of a database written with value separation off. The
+    /// entry a forward step lands on that is a pointer owns its bytes here
+    /// instead, because the pointer's own 29 bytes in the block are not the
+    /// value the caller asked for.
+    resolved_value: Option<DbSlice>,
     /// Snapshot of every range tombstone the iterator must honor, indexed
     /// once at construction so per-key visibility checks do not re-lock
     /// memtables or scan unrelated ranges.
@@ -1385,6 +1415,7 @@ impl RegolithIterator {
             curr_user_key: Vec::new(),
             reverse_curr: None,
             merge_result: None,
+            resolved_value: None,
             range_tombstones: RangeTombstoneSet::from_vec(range_tombstones),
             _version: version,
             error: None,
@@ -1817,6 +1848,9 @@ impl RegolithIterator {
                 if !self.valid_entry {
                     return None;
                 }
+                if let Some(resolved) = &self.resolved_value {
+                    return Some(resolved.as_slice());
+                }
                 self.inner.value()
             }
             Direction::Reverse => self.reverse_curr.as_ref().map(|(_, v)| v.as_slice()),
@@ -1835,6 +1869,9 @@ impl RegolithIterator {
                 }
                 if !self.valid_entry {
                     return None;
+                }
+                if let Some(resolved) = &self.resolved_value {
+                    return Some(resolved.clone());
                 }
                 self.inner.value_slice()
             }
@@ -1892,6 +1929,41 @@ impl RegolithIterator {
                 self.error = Some(e);
                 return;
             }
+        }
+    }
+
+    /// The value a body the cursor holds must be handed back as.
+    ///
+    /// A body that is not a blob pointer, or that comes from a memtable or a
+    /// table that cannot hold pointers, is the value itself and is handed
+    /// back over the block it was read from with no copy. A pointer is read
+    /// out of its blob file and checked, and the bytes it names are handed
+    /// back instead of its 29 bytes.
+    fn resolve_current_body(&self, user_key: &[u8]) -> io::Result<Option<DbSlice>> {
+        let Some(reader) = self.inner.current_reader() else {
+            // A memtable's values are the ones the caller handed in.
+            return Ok(None);
+        };
+        if !reader.holds_pointers() {
+            return Ok(None);
+        }
+        let Some(value) = self.inner.value_slice() else {
+            return Ok(None);
+        };
+        match super::blob::resolve::body(
+            &self._version,
+            user_key,
+            value.as_slice(),
+            true,
+            super::blob::resolve::Want::Bytes,
+        )? {
+            super::blob::resolve::Body::Inline => Ok(None),
+            super::blob::resolve::Body::Bytes(bytes) => Ok(Some(DbSlice::from_vec(bytes))),
+            // A `Bytes` request never answers with a length, and reading
+            // one as if it were the value would hand back the pointer.
+            super::blob::resolve::Body::Length(len) => Err(super::blob::corrupt(format!(
+                "the body for {user_key:?} resolved to {len} bytes instead of its bytes"
+            ))),
         }
     }
 
@@ -1981,6 +2053,27 @@ impl RegolithIterator {
                     }
                 }
                 _ => {
+                    // A separated value's body in the block is a pointer,
+                    // not the value, so it is resolved here before the
+                    // entry is published: a scan then hands back the same
+                    // bytes a point `get` of the key does. The check is the
+                    // table's own flag, so a database written with
+                    // separation off never takes this detour.
+                    self.resolved_value = if self
+                        .inner
+                        .current_reader()
+                        .is_some_and(|reader| reader.holds_pointers())
+                    {
+                        match self.resolve_current_body(uk) {
+                            Ok(resolved) => resolved,
+                            Err(e) => {
+                                self.error = Some(e);
+                                return;
+                            }
+                        }
+                    } else {
+                        None
+                    };
                     // Zero-copy hot path: record the user key for
                     // consume/dedup logic and mark the entry valid.
                     // key()/value() delegate to self.inner.
@@ -2062,7 +2155,16 @@ impl RegolithIterator {
                 self.consume_user_key_forward(user_key);
                 break;
             }
-            let value = self.inner.value().map(|s| s.to_vec()).unwrap_or_default();
+            // A separated value is a pointer in the block, and a merge
+            // operator may not fold a pointer's 29 bytes in place of the
+            // value it names: resolve before the body joins the chain.
+            let value = match self.resolve_current_body(uk) {
+                Ok(Some(resolved)) => resolved.into_vec(),
+                Ok(None) => self.inner.value().map(|s| s.to_vec()).unwrap_or_default(),
+                // The caller reads the error off `self`, as it does for
+                // every other failure inside this walk.
+                Err(e) => return Err(e),
+            };
             match vt {
                 VALUE_TYPE_MERGE => {
                     operands_newest_first.push(value);
@@ -2128,7 +2230,18 @@ impl RegolithIterator {
                     break;
                 }
                 if seq <= self.snapshot_seq && (rt_seq == 0 || seq > rt_seq) {
-                    let v = self.inner.value_slice().unwrap_or_else(DbSlice::empty);
+                    // A separated value's body is its pointer until it is
+                    // resolved, and a reverse scan over large rows is
+                    // exactly the read that must see the bytes.
+                    let v = match self.resolve_current_body(uk2) {
+                        Ok(Some(resolved)) => resolved,
+                        Ok(None) => self.inner.value_slice().unwrap_or_else(DbSlice::empty),
+                        Err(e) => {
+                            self.error = Some(e);
+                            self.reverse_curr = None;
+                            return;
+                        }
+                    };
                     collected.push((seq, vt, v));
                 }
                 if let Err(e) = self.inner.advance_backward() {

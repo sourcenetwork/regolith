@@ -129,10 +129,6 @@ impl Version {
     /// `None` means no pointer this version can reach may name it: the
     /// file was compacted away or never published, so a pointer to it is
     /// a corruption the read path reports rather than an ordinary miss.
-    // The read path that resolves a pointer through this is not wired yet;
-    // see `engine::blob`'s module comment. Remove this allow with the commit
-    // that calls it from `get`.
-    #[allow(dead_code)]
     pub(crate) fn blob_file(&self, file_number: u64) -> Option<&Arc<BlobReader>> {
         self.blob_files
             .binary_search_by_key(&file_number, |file| file.file_number())
@@ -331,6 +327,10 @@ enum ManifestRecord {
         file_id: u64,
         deletions: Deletions,
     },
+    TableProperties {
+        file_id: u64,
+        may_hold_pointers: bool,
+    },
     AddBlobFile {
         file_number: u64,
         size: u64,
@@ -384,6 +384,17 @@ const TAG_ADD_BLOB_FILE: u8 = 10;
 /// [`ManifestRecord::RemoveBlobFile`]: a blob file's number. A build that
 /// predates the record cannot meet one, since it writes no blob files.
 const TAG_REMOVE_BLOB_FILE: u8 = 11;
+/// [`ManifestRecord::TableProperties`]: a table's file id, then a byte that
+/// is 1 when the table may hold blob pointers and 0 when it may not.
+///
+/// Written after a new table's `AddFile` in the same batch, and only for a
+/// table that says it may hold pointers, so a manifest of tables written
+/// with value separation off is byte for byte what an earlier build wrote.
+/// A table the log names without this record reads as one that may not
+/// hold pointers, which is what a table written before the record existed
+/// is. A build that predates the record refuses a manifest holding one,
+/// naming the unknown tag: it would hand a pointer back as a value.
+const TAG_TABLE_PROPERTIES: u8 = 12;
 
 impl VersionEdit {
     /// The records this edit is logged as, appended to `records`.
@@ -425,15 +436,25 @@ impl VersionEdit {
 }
 
 /// The records of one table at `level`: its `AddFile`, then its counts when
-/// it has them. The one place a table becomes records, so an edit and a
-/// whole manifest image write a table the same way.
+/// it has them, then its properties. The one place a table becomes records,
+/// so an edit and a whole manifest image write a table the same way.
 fn push_table(records: &mut Vec<ManifestRecord>, level: usize, meta: SsTableMeta) {
     let counts = meta.deletions.map(|deletions| ManifestRecord::TableCounts {
         file_id: meta.file_id,
         deletions,
     });
+    // Only a table that may hold pointers says so: a table written with
+    // separation off leaves the manifest's bytes as an earlier build wrote
+    // them, and its absence reads back as "may not".
+    let properties = meta
+        .may_hold_pointers
+        .then_some(ManifestRecord::TableProperties {
+            file_id: meta.file_id,
+            may_hold_pointers: true,
+        });
     records.push(ManifestRecord::AddFile { level, meta });
     records.extend(counts);
+    records.extend(properties);
 }
 
 impl ManifestRecord {
@@ -490,6 +511,14 @@ impl ManifestRecord {
                 buf.push(TAG_REMOVE_FILE);
                 buf.extend_from_slice(&(*level as u32).to_le_bytes());
                 buf.extend_from_slice(&file_id.to_le_bytes());
+            }
+            ManifestRecord::TableProperties {
+                file_id,
+                may_hold_pointers,
+            } => {
+                buf.push(TAG_TABLE_PROPERTIES);
+                buf.extend_from_slice(&file_id.to_le_bytes());
+                buf.push(u8::from(*may_hold_pointers));
             }
             ManifestRecord::TableCounts { file_id, deletions } => {
                 buf.push(TAG_TABLE_COUNTS);
@@ -573,6 +602,7 @@ impl ManifestRecord {
                         num_entries,
                         global_seq,
                         deletions: None,
+                        may_hold_pointers: false,
                     },
                 }))
             }
@@ -590,6 +620,13 @@ impl ManifestRecord {
                     newest_seq: read_u64(data, pos)?,
                 };
                 Ok(Some(ManifestRecord::TableCounts { file_id, deletions }))
+            }
+            TAG_TABLE_PROPERTIES => {
+                let file_id = read_u64(data, pos)?;
+                Ok(Some(ManifestRecord::TableProperties {
+                    file_id,
+                    may_hold_pointers: read_flag(data, pos)?,
+                }))
             }
             TAG_LAST_SEQ => {
                 let seq = read_u64(data, pos)?;
@@ -655,6 +692,25 @@ fn read_bytes(data: &[u8], pos: &mut usize) -> io::Result<Vec<u8>> {
     let bytes = data[*pos..*pos + len].to_vec();
     *pos += len;
     Ok(bytes)
+}
+
+/// One flag byte from a record: 0 is false and 1 is true. Any other value
+/// is damage, refused rather than read as either, since guessing would
+/// change whether a read of a table's bodies resolves a pointer.
+fn read_flag(data: &[u8], pos: &mut usize) -> io::Result<bool> {
+    if *pos >= data.len() {
+        return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "short read"));
+    }
+    let flag = data[*pos];
+    *pos += 1;
+    match flag {
+        0 => Ok(false),
+        1 => Ok(true),
+        _ => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("manifest record flag {flag} is neither 0 nor 1"),
+        )),
+    }
 }
 
 fn validate_level_index(level: usize) -> io::Result<()> {
@@ -1552,6 +1608,13 @@ impl VersionSet {
         // survivors at the end, in one lookup each.
         let mut counts: std::collections::HashMap<u64, Deletions> =
             std::collections::HashMap::new();
+        // The tables the log names as ones that may hold blob pointers. A
+        // table without an entry is one whose writer recorded nothing,
+        // which is a table written before the record existed or with value
+        // separation off: it may not hold pointers, and a pointer-shaped
+        // body in it is the value it looks like.
+        let mut may_hold_pointers: std::collections::HashSet<u64> =
+            std::collections::HashSet::new();
         let mut last_seq: u64 = 0;
         let mut next_file_id: u64 = 1;
         let mut min_wal_id: u64 = 0;
@@ -1601,9 +1664,20 @@ impl VersionSet {
                     ManifestRecord::RemoveFile { level, file_id } => {
                         surviving[level].retain(|m| m.file_id != file_id);
                         counts.remove(&file_id);
+                        may_hold_pointers.remove(&file_id);
                     }
                     ManifestRecord::TableCounts { file_id, deletions } => {
                         counts.insert(file_id, deletions);
+                    }
+                    ManifestRecord::TableProperties {
+                        file_id,
+                        may_hold_pointers: holds,
+                    } => {
+                        if holds {
+                            may_hold_pointers.insert(file_id);
+                        } else {
+                            may_hold_pointers.remove(&file_id);
+                        }
                     }
                     ManifestRecord::SetLastSeq(seq) => {
                         last_seq = raised_last_seq(last_seq, seq);
@@ -1629,6 +1703,7 @@ impl VersionSet {
                         }
                         counts.clear();
                         live_blob_files.clear();
+                        may_hold_pointers.clear();
                         last_seq = 0;
                         next_file_id = reset_next_file_id;
                         min_wal_id = reset_min_wal_id;
@@ -1661,6 +1736,10 @@ impl VersionSet {
                 meta.deletions = counts
                     .remove(&meta.file_id)
                     .filter(|deletions| deletions.fits(meta.num_entries));
+                // A properties record that names a table no longer listed
+                // was dropped with it, or names nothing: either way the
+                // table reads as one that may not hold pointers.
+                meta.may_hold_pointers = may_hold_pointers.remove(&meta.file_id);
                 version.uncounted += usize::from(meta.deletions.is_none());
                 let path = sst_dir.join(sst_filename(meta.file_id));
                 let reader = Arc::new(
@@ -1840,6 +1919,7 @@ mod tests {
                 num_entries: summary.num_entries,
                 global_seq: None,
                 deletions: None,
+                may_hold_pointers: false,
             },
             reader,
             summary.newest_seq,
@@ -1894,6 +1974,7 @@ mod tests {
             num_entries: 2,
             global_seq: None,
             deletions: None,
+            may_hold_pointers: false,
         }
     }
 
@@ -2023,6 +2104,7 @@ mod tests {
                     num_entries: 128,
                     global_seq: None,
                     deletions: None,
+                    may_hold_pointers: false,
                 },
             },
             ManifestRecord::AddFile {
@@ -2035,6 +2117,7 @@ mod tests {
                     num_entries: 3,
                     global_seq: Some(77),
                     deletions: None,
+                    may_hold_pointers: false,
                 },
             },
             ManifestRecord::RemoveFile {

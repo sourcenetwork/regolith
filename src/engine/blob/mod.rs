@@ -47,14 +47,16 @@
 //! damaged reports [`crate::Error::Corruption`]; it never returns another
 //! key's bytes as a value.
 
-// Part of this module is reachable from the engine and part is not. The
-// flush path appends separated values through `separation`, and `manifest`
-// names the files it finishes, reopens a reader for each on replay, while
-// `orphan_sweep` removes the ones it does not name. No path resolves a
-// pointer back to its bytes yet: the read half, the pointer decoding a `get`
-// goes through, has no caller, which is what the allow says. Delete it with
-// the commit that wires the read half.
-#![allow(dead_code)]
+// Every part of this module is reachable from the engine. The flush path
+// appends separated values through `separation`, `manifest` names the files
+// it finishes and reopens a reader for each on replay, `orphan_sweep` removes
+// the ones it does not name, and `resolve` is where every read that hands a
+// value body to a caller turns a pointer back into bytes.
+//
+// The sweeper that rewrites a blob file holding dead bytes is the one part
+// with no producer yet: it is what walks a file, what bounds a file's size
+// and what names the file it writes. The items it reaches for say so where
+// they stand, and the allow goes with the commit that adds it.
 
 use std::path::{Path, PathBuf};
 
@@ -62,6 +64,7 @@ pub(crate) mod file;
 pub(crate) mod pointer;
 
 pub(crate) mod record;
+pub(crate) mod resolve;
 pub(crate) mod separation;
 pub(crate) mod write;
 
@@ -72,6 +75,9 @@ pub(crate) const BLOB_POINTER_LEN: usize = 29;
 /// Lower bound on a blob file's size. A file smaller than this would be
 /// sealed by nearly every workload before it held enough records to make
 /// a sequential scan worth it.
+// No caller yet: it bounds a file the sweeper writes, which is not wired.
+// Remove this allow with the commit that adds the sweeper.
+#[allow(dead_code)]
 pub(crate) const MIN_BLOB_FILE_SIZE: u64 = 1024 * 1024;
 
 /// Name of a blob file inside the database's blob directory.
@@ -93,6 +99,10 @@ pub(crate) fn blob_dir_for(sst_dir: &Path) -> PathBuf {
 }
 
 /// The file number `name` names, or `None` when it is not a blob file.
+// Named by the sweeper's walk of the blob directory, which is not wired.
+// `orphan_sweep` parses the same names off the entries it removes; this is
+// the shape the sweeper's own walk wants. Remove the allow with it.
+#[allow(dead_code)]
 pub(crate) fn blob_file_number(name: &str) -> Option<u64> {
     name.strip_suffix(".blob")?.parse().ok()
 }

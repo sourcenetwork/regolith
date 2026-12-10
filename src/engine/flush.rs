@@ -427,6 +427,10 @@ impl Flusher {
                 num_entries,
                 global_seq: None,
                 deletions: Some(summary.deletions),
+                // A flush separates only while `value_separation` is on, so
+                // that option is exactly what the table's readers need to
+                // know before they resolve a 29-byte body.
+                may_hold_pointers: self.options.value_separation,
             },
             reader,
             summary.newest_seq,

@@ -53,6 +53,13 @@ impl MergeChain {
     pub(crate) fn iter(&self) -> impl Iterator<Item = &KeyVersion> {
         self.first.iter().chain(&self.rest)
     }
+
+    /// The versions, newest first, for a caller that replaces a body in
+    /// place as it folds the chain: a merge read resolves each body where
+    /// it was collected, so the fold never sees the bytes of a pointer.
+    pub(crate) fn iter_mut(&mut self) -> impl Iterator<Item = &mut KeyVersion> {
+        self.first.iter_mut().chain(&mut self.rest)
+    }
 }
 
 /// What the key walks collect a key's versions into, one at a time: a

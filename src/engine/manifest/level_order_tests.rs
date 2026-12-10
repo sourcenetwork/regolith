@@ -45,6 +45,7 @@ fn table(
             num_entries,
             global_seq: None,
             deletions: None,
+            may_hold_pointers: false,
         },
         Arc::clone(reader),
         1,

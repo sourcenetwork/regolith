@@ -77,6 +77,7 @@ impl BlobWriter {
     }
 
     /// Bytes appended so far.
+    #[cfg(test)]
     pub(crate) fn offset(&self) -> u64 {
         self.offset
     }

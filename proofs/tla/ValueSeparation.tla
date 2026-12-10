@@ -3,8 +3,9 @@
 \* A database can store a large value outside its sorted tables, in a "blob
 \* file", and keep a 29-byte pointer in the tree in its place. The bytes are
 \* then written once, and a compaction copies the pointer rather than the
-\* value. This module models the four things that can then go wrong, and
-\* shows what the design does that makes each impossible.
+\* value. This module models the six things that can then go wrong, four on
+\* the write and lifetime side and two on the read side, and shows what the
+\* design does that makes each impossible.
 \*
 \* Tiny example of the first. A request appends a value to blob file 1 and
 \* makes its log record durable, but the bytes of that record never reached
@@ -41,6 +42,28 @@
 \*   NoGcDuringCompaction  a running compaction reads only files the manifest
 \*                         names. RED GcDuringCompaction collects one the
 \*                         compaction is reading.
+\*
+\* THE READ SIDE, the second half of this stage. Two more guards, about what a
+\* read hands back to its caller.
+\*   ReadReturnsValue      a read of a separated value hands back the bytes the
+\*                         value was written with, never the 29 bytes of the
+\*                         pointer that stood in for them. RED ReadLeaksPointer
+\*                         skips the resolve and hands the pointer back.
+\*   InlineStaysInline     a real 29-byte value, held by a table whose
+\*                         properties say it may not hold pointers, comes back
+\*                         as itself. RED ResolveEvery29 tells a body by its
+\*                         length alone and reads this value as a pointer.
+\*
+\* THE FLAG. A pointer is told from an inline value by its length alone, and 29
+\* bytes is a legal value length, so the length cannot be enough. A table
+\* records whether it may hold pointers (SsTableMeta::may_hold_pointers,
+\* src/engine/sstable.rs), the flush and the compaction that copies its bodies
+\* set it, and a read resolves a 29-byte body only out of a table that says yes
+\* (resolve::body, src/engine/blob/resolve.rs). The flag is the table's own
+\* record and not the current option, so a database written with separation on
+\* and later read with it off still resolves every pointer it wrote, and a
+\* table from an older build, which has no such property, reads as "no
+\* pointers" and keeps its 29-byte values.
 \*
 \* THE TWO FIXES THIS STAGE MADE, and where they show here.
 \*   Replay now opens every file the manifest names and adds each to the
@@ -87,6 +110,8 @@
 \*   MC_ValueSeparation_Red_SnapshotFileDropped   SnapshotFilesKept fails.
 \*   MC_ValueSeparation_Red_ReplayForgetsFiles    ReplayKeepsFiles fails.
 \*   MC_ValueSeparation_Red_GcDuringCompaction    NoGcDuringCompaction fails.
+\*   MC_ValueSeparation_Red_ReadLeaksPointer      ReadReturnsValue fails.
+\*   MC_ValueSeparation_Red_ResolveEvery29        InlineStaysInline fails.
 
 \* Borrow the standard definitions of numbers and finite sets.
 EXTENDS Naturals, FiniteSets
@@ -102,11 +127,16 @@ CONSTANTS
   \* holds, each naming the blob files its Version names (Version::blob_files,
   \* src/engine/manifest.rs).
   Snaps,
+  \* The keys this run writes a value for, each read back later. In the code:
+  \* the keys of the entries a caller puts and gets.
+  Keys,
   \* "none" for the design, or the name of a planted bug.
   Mutant
 
 \* TLC refuses a configuration that names no known bug.
-ASSUME Mutant \in {"none", "PointerBeforeFile", "DropUnderSnapshot", "ReplayForgetsFiles", "GcDuringCompaction"}
+ASSUME Mutant \in
+  {"none", "PointerBeforeFile", "DropUnderSnapshot", "ReplayForgetsFiles",
+   "GcDuringCompaction", "ReadLeaksPointer", "ResolveEvery29"}
 
 \* The state: everything that changes from one step to the next. Each line
 \* says what the variable stands for in the real program.
@@ -138,10 +168,24 @@ VARIABLES
   replayFiles,
   \* TRUE once a power cut has happened and the reopen has replayed the
   \* manifest. In the code: the state RegolithEngine::open returns in.
-  replayed
+  replayed,
+  \* The keys whose value was over the threshold, so it went into a blob file
+  \* and a pointer stands in the tree in its place. In the code: the entries a
+  \* flush wrote as pointers (Separation::separates, src/engine/flush.rs).
+  separated,
+  \* The keys whose value is exactly 29 bytes and was written into a table
+  \* whose properties say it may not hold pointers. In the code: the entries a
+  \* flush wrote with SsTableMeta::may_hold_pointers = false, which is what a
+  \* table written with separation off, or by an older build, holds.
+  inline29,
+  \* What each key's most recent read handed back: the value, the pointer's own
+  \* bytes, a corruption error, or nothing yet. In the code: what
+  \* resolve::body returns (Body::Bytes or Body::Inline, or an error).
+  read
 
 \* Every variable, so a step that changes none of them is a stutter.
-vars == <<onDisk, pointers, manifest, snapFiles, compacting, replayFiles, replayed>>
+vars == <<onDisk, pointers, manifest, snapFiles, compacting, replayFiles, replayed,
+          separated, inline29, read>>
 
 \* Whether any live snapshot's version names blob file f.
 NamedBySnapshot(f) ==
@@ -166,6 +210,12 @@ Init ==
   /\ replayFiles = {}
   \* No power cut has happened.
   /\ replayed    = FALSE
+  \* No value has been separated into a blob file.
+  /\ separated   = {}
+  \* No 29-byte value has been written into an unflagged table.
+  /\ inline29    = {}
+  \* No key has been read.
+  /\ read        = [k \in Keys |-> "unread"]
 
 \* A value that was too large to keep in the tree is appended to blob file f
 \* and the file is synced, so its bytes are durable. It is not named by the
@@ -181,7 +231,7 @@ AppendValue(f) ==
   \* Its bytes are durable now.
   /\ onDisk' = onDisk \cup {f}
   \* Nothing else changes.
-  /\ UNCHANGED <<pointers, manifest, snapFiles, compacting, replayFiles, replayed>>
+  /\ UNCHANGED <<pointers, manifest, snapFiles, compacting, replayFiles, replayed, separated, inline29, read>>
 
 \* Blob file f is sealed, finished and published: its manifest record is
 \* synced, so the manifest names it and a replayed version reopens it. In the
@@ -199,7 +249,7 @@ PublishFile(f) ==
   \* The manifest names it.
   /\ manifest' = manifest \cup {f}
   \* Nothing else changes.
-  /\ UNCHANGED <<onDisk, pointers, snapFiles, compacting, replayFiles, replayed>>
+  /\ UNCHANGED <<onDisk, pointers, snapFiles, compacting, replayFiles, replayed, separated, inline29, read>>
 
 \* A log record carrying a pointer to a record in blob file f becomes
 \* durable: some key's value now lives in f, and a replay will look it up
@@ -215,7 +265,7 @@ WritePointer(f) ==
   \* A durable log record names it.
   /\ pointers' = pointers \cup {f}
   \* Nothing else changes.
-  /\ UNCHANGED <<onDisk, manifest, snapFiles, compacting, replayFiles, replayed>>
+  /\ UNCHANGED <<onDisk, manifest, snapFiles, compacting, replayFiles, replayed, separated, inline29, read>>
 
 \* A reader pins a version. Every blob file the version names is now held
 \* open by that reader, so its bytes stay readable however the manifest moves
@@ -236,7 +286,7 @@ TakeSnapshot(s) ==
   \* It names the blob files the manifest names now.
   /\ snapFiles' = [snapFiles EXCEPT ![s] = manifest]
   \* Nothing else changes.
-  /\ UNCHANGED <<onDisk, pointers, manifest, compacting, replayFiles, replayed>>
+  /\ UNCHANGED <<onDisk, pointers, manifest, compacting, replayFiles, replayed, separated, inline29, read>>
 
 \* The reader holding snapshot s goes away, so s names nothing and stops
 \* keeping any blob file alive.
@@ -250,7 +300,7 @@ DropSnapshot(s) ==
   \* It names nothing now.
   /\ snapFiles' = [snapFiles EXCEPT ![s] = {}]
   \* Nothing else changes.
-  /\ UNCHANGED <<onDisk, pointers, manifest, compacting, replayFiles, replayed>>
+  /\ UNCHANGED <<onDisk, pointers, manifest, compacting, replayFiles, replayed, separated, inline29, read>>
 
 \* A compaction begins and reads blob file f: the tables it is rewriting hold
 \* records in f, so it needs f's bytes and f's name until it is done.
@@ -264,7 +314,7 @@ StartCompaction(f) ==
   \* A compaction reads it.
   /\ compacting' = compacting \cup {f}
   \* Nothing else changes.
-  /\ UNCHANGED <<onDisk, pointers, manifest, snapFiles, replayFiles, replayed>>
+  /\ UNCHANGED <<onDisk, pointers, manifest, snapFiles, replayFiles, replayed, separated, inline29, read>>
 
 \* The compaction finishes: it no longer reads f.
 EndCompaction(f) ==
@@ -275,7 +325,7 @@ EndCompaction(f) ==
   \* It no longer does.
   /\ compacting' = compacting \ {f}
   \* Nothing else changes.
-  /\ UNCHANGED <<onDisk, pointers, manifest, snapFiles, replayFiles, replayed>>
+  /\ UNCHANGED <<onDisk, pointers, manifest, snapFiles, replayFiles, replayed, separated, inline29, read>>
 
 \* The last table naming a record in blob file f is compacted away, so no key
 \* the tree can reach points into f any more. Its bytes are then dead.
@@ -287,7 +337,7 @@ DropPointers(f) ==
   \* No durable record names it now.
   /\ pointers' = pointers \ {f}
   \* Nothing else changes.
-  /\ UNCHANGED <<onDisk, manifest, snapFiles, compacting, replayFiles, replayed>>
+  /\ UNCHANGED <<onDisk, manifest, snapFiles, compacting, replayFiles, replayed, separated, inline29, read>>
 
 \* The collector drops blob file f. This is the decision
 \* sweep_unreferenced_blob_files makes at open (src/engine/orphan_sweep.rs),
@@ -313,7 +363,7 @@ CollectFile(f) ==
   \* The manifest stops naming it.
   /\ manifest' = manifest \ {f}
   \* Nothing else changes.
-  /\ UNCHANGED <<onDisk, pointers, snapFiles, compacting, replayFiles, replayed>>
+  /\ UNCHANGED <<onDisk, pointers, snapFiles, compacting, replayFiles, replayed, separated, inline29, read>>
 
 \* A power cut, then a reopen: the manifest is replayed and the version it
 \* builds is what a reader starts from. The design opens every blob file the
@@ -328,7 +378,77 @@ Replay ==
   \* The reopen has happened.
   /\ replayed' = TRUE
   \* Nothing else changes.
-  /\ UNCHANGED <<onDisk, pointers, manifest, snapFiles, compacting>>
+  /\ UNCHANGED <<onDisk, pointers, manifest, snapFiles, compacting, separated, inline29, read>>
+
+\* What a read of key k hands back. The two mutants are the two ways a read
+\* goes wrong: "ReadLeaksPointer" hands the pointer's own bytes back for a
+\* separated value, and "ResolveEvery29" tells a body by its length alone, so a
+\* real 29-byte value fails the pointer's checksum and reads as corruption.
+ReadOf(k) ==
+  \* The pointer's bytes, when the resolve is skipped for a separated value,
+  CASE Mutant = "ReadLeaksPointer" /\ k \in separated -> "pointer"
+  \* a corruption error, when a real 29-byte value is taken for a pointer,
+    [] Mutant = "ResolveEvery29" /\ k \in inline29 -> "error"
+  \* and the value itself in every other case.
+    [] OTHER -> "value"
+
+\* A value of key k is over the separation threshold, so it is appended to a
+\* blob file and a pointer to it is what the tree keeps. In the code: the flush
+\* appends the record and writes the pointer as the entry's body
+\* (src/engine/blob/separation.rs, src/engine/flush.rs).
+SeparateValue(k) ==
+  \* When: no power cut has happened yet,
+  /\ ~replayed
+  \* and k is a key of this run,
+  /\ k \in Keys
+  \* whose value has not been written yet, neither as a pointer
+  /\ k \notin separated
+  \* nor as an inline 29-byte body.
+  /\ k \notin inline29
+  \* Its body in the tree is a pointer now.
+  /\ separated' = separated \cup {k}
+  \* Nothing else changes.
+  /\ UNCHANGED <<onDisk, pointers, manifest, snapFiles, compacting, replayFiles,
+                 replayed, inline29, read>>
+
+\* A value of key k is written into a table too, but it is exactly 29 bytes and
+\* the table is one that says it may not hold pointers. Its 29 bytes are the
+\* value itself. In the code: the entry a flush writes while separation is off,
+\* which records may_hold_pointers = false (src/engine/flush.rs,
+\* src/engine/sstable.rs).
+WriteInline29(k) ==
+  \* When: no power cut has happened yet,
+  /\ ~replayed
+  \* and k is a key of this run,
+  /\ k \in Keys
+  \* whose value has not been written yet, neither as a pointer
+  /\ k \notin separated
+  \* nor as an inline 29-byte body.
+  /\ k \notin inline29
+  \* Its 29 bytes are the body the tree keeps.
+  /\ inline29' = inline29 \cup {k}
+  \* Nothing else changes.
+  /\ UNCHANGED <<onDisk, pointers, manifest, snapFiles, compacting, replayFiles,
+                 replayed, separated, read>>
+
+\* A read of key k hands its body back. A body that is a pointer out of a table
+\* that may hold pointers is resolved through the version the reader holds, so
+\* the caller is handed the value. A body out of a table that says it may not
+\* hold pointers is the value itself, 29 bytes or not. In the code:
+\* resolve::body, the one place a body becomes what a caller sees
+\* (src/engine/blob/resolve.rs).
+ReadValue(k) ==
+  \* When: no power cut has happened yet,
+  /\ ~replayed
+  \* and k is a key of this run,
+  /\ k \in Keys
+  \* whose value has been written, either way.
+  /\ k \in separated \cup inline29
+  \* The caller is handed what ReadOf says.
+  /\ read' = [read EXCEPT ![k] = ReadOf(k)]
+  \* Nothing else changes.
+  /\ UNCHANGED <<onDisk, pointers, manifest, snapFiles, compacting, replayFiles,
+                 replayed, separated, inline29>>
 
 \* Every step the system can take.
 Next ==
@@ -350,6 +470,12 @@ Next ==
   \/ \E f \in Files : DropPointers(f)
   \* or the collector drops a file nothing names,
   \/ \E f \in Files : CollectFile(f)
+  \* or a value over the threshold is written as a pointer into a blob file,
+  \/ \E k \in Keys : SeparateValue(k)
+  \* or a 29-byte value is written into a table that may not hold pointers,
+  \/ \E k \in Keys : WriteInline29(k)
+  \* or a caller reads a key's value back,
+  \/ \E k \in Keys : ReadValue(k)
   \* or the power fails and the database reopens.
   \/ Replay
 
@@ -375,6 +501,12 @@ TypeOK ==
   /\ \A s \in Snaps : snapFiles[s] \subseteq Files
   \* A yes or a no.
   /\ replayed \in BOOLEAN
+  \* Every separated key is a key of this run.
+  /\ separated \subseteq Keys
+  \* Every 29-byte inline key is a key of this run.
+  /\ inline29 \subseteq Keys
+  \* A read reports one of the four things it can report.
+  /\ \A k \in Keys : read[k] \in {"unread", "value", "pointer", "error"}
 
 \* THE FIRST GUARD. A durable pointer names bytes that are on the disk, so a
 \* reopen can read the value back. Example ruled out: a log record naming blob
@@ -416,5 +548,27 @@ ReplayKeepsFiles ==
 NoGcDuringCompaction ==
   \* Every blob file a running compaction reads is in the manifest.
   \A f \in compacting : f \in manifest
+
+\* THE FIFTH GUARD. A read of a separated value hands back the bytes the value
+\* was written with, never the pointer that stood in for them. Example ruled
+\* out: a caller reads a key whose value was separated, is handed 29 bytes of
+\* file number, offset and length, and writes them back, so the value itself is
+\* gone; a merge operator that reads its base this way folds a pointer in place
+\* of a value. The program needs this because the pointer is the engine's
+\* bookkeeping and no caller can tell it from data.
+ReadReturnsValue ==
+  \* No read of a separated value hands back the pointer's bytes.
+  \A k \in separated : read[k] # "pointer"
+
+\* THE SIXTH GUARD. A real 29-byte value out of a table that says it may not
+\* hold pointers comes back as itself. Example ruled out: a key holds an inline
+\* 29-byte value in a table written with separation off, a read tells it by its
+\* length, decodes it as a pointer, its checksum does not cover it, and the key
+\* reports corruption although it never held a pointer. The flag is what makes
+\* the difference, and it is the table's, not the option's.
+InlineStaysInline ==
+  \* A 29-byte inline value that has been read hands that value back, and one
+  \* that has not been read yet is no evidence either way.
+  \A k \in inline29 : read[k] \in {"unread", "value"}
 
 ====

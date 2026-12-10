@@ -1841,6 +1841,14 @@ fn stream_compaction_outputs(
         .chain(overlap_files.iter())
         .map(Arc::clone)
         .collect();
+    // A compaction copies a body, so an output may hold pointers exactly
+    // when one of the tables it read them out of did. A table whose
+    // writers were all older, or all separation-off, says no.
+    let may_hold_pointers = all_files.iter().any(|file| {
+        file.reader
+            .may_hold_pointers
+            .load(crate::portability::Ordering::Acquire)
+    });
     let mut streams = Vec::with_capacity(all_files.len());
     let mut heap = BinaryHeap::new();
 
@@ -1864,6 +1872,7 @@ fn stream_compaction_outputs(
         sst_dir,
         opts,
         target_level,
+        may_hold_pointers,
         carried_range_tombstones,
     );
     let stripes = Stripes::new(
@@ -1941,6 +1950,10 @@ struct StreamingCompactionWriter<'a> {
     sst_dir: &'a Path,
     opts: &'a CompactionOptions,
     target_level: usize,
+    /// Whether the tables this pass reads may hold blob pointers, and so
+    /// whether the tables it writes may: every body it writes came out of
+    /// one of them.
+    may_hold_pointers: bool,
     /// The range tombstones the pass writes out.
     range_tombstones: &'a Arc<RangeTombstoneSet>,
     point_ranges: Vec<(Vec<u8>, Vec<u8>)>,
@@ -1956,6 +1969,7 @@ impl<'a> StreamingCompactionWriter<'a> {
         sst_dir: &'a Path,
         opts: &'a CompactionOptions,
         target_level: usize,
+        may_hold_pointers: bool,
         range_tombstones: &'a Arc<RangeTombstoneSet>,
     ) -> Self {
         Self {
@@ -1963,6 +1977,7 @@ impl<'a> StreamingCompactionWriter<'a> {
             sst_dir,
             opts,
             target_level,
+            may_hold_pointers,
             range_tombstones,
             point_ranges: Vec::new(),
             current: None,
@@ -2114,6 +2129,7 @@ impl<'a> StreamingCompactionWriter<'a> {
                 num_entries,
                 global_seq: None,
                 deletions: Some(summary.deletions),
+                may_hold_pointers: self.may_hold_pointers,
             },
             reader,
             summary.newest_seq,
@@ -2211,6 +2227,7 @@ impl<'a> StreamingCompactionWriter<'a> {
                 num_entries: summary.num_entries,
                 global_seq: None,
                 deletions: Some(summary.deletions),
+                may_hold_pointers: self.may_hold_pointers,
             },
             reader,
             summary.newest_seq,

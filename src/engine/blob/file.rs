@@ -19,8 +19,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::env::{Env, ReadFile};
 
+use super::corrupt;
 use super::record::BlobRecordHeader;
-use super::{corrupt, record::BlobRecordRef};
 
 /// One open blob file, read at offsets.
 pub(crate) struct BlobReader {
@@ -160,10 +160,9 @@ impl BlobReader {
     /// Walk every record in the file, handing each one's key and the
     /// offset its value starts at to `visit` in append order.
     ///
-    /// The sweeper uses this to find which records a version's pointers
-    /// still name. A record that fails to parse stops the walk with its
-    /// error: a file whose framing is damaged cannot be swept, because
-    /// the sweeper cannot say which of its records are live.
+    /// A record that fails to parse stops the walk with its error, so a
+    /// caller can say which of the file's records came before it.
+    #[cfg(test)]
     pub(crate) fn walk<F>(&self, mut visit: F) -> io::Result<()>
     where
         F: FnMut(&[u8], u64, u64),
@@ -185,13 +184,15 @@ impl BlobReader {
     }
 }
 
-/// Encode a record body without copying the value twice.
-///
-/// Exposed so the writer and the tests frame records through one
-/// function: a body the writer produces and a body the reader checks are
-/// produced and verified by the same [`BlobRecordRef`].
-pub(crate) fn encode_record<'a>(key: &'a [u8], value: &'a [u8]) -> BlobRecordRef<'a> {
-    BlobRecordRef { key, value }
+/// Frame a record the way the writer does, for the tests that write a file
+/// byte for byte: a body a test writes and a body the reader checks are
+/// produced and verified by the same record.
+#[cfg(test)]
+pub(crate) fn encode_record<'a>(
+    key: &'a [u8],
+    value: &'a [u8],
+) -> super::record::BlobRecordRef<'a> {
+    super::record::BlobRecordRef { key, value }
 }
 
 #[cfg(test)]

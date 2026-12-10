@@ -43,6 +43,7 @@ fn table(
         global_seq: None,
         // A 0.1.x table: recorded without deletion counts.
         deletions: None,
+        may_hold_pointers: false,
     }
 }
 

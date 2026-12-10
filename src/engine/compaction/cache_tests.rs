@@ -56,6 +56,7 @@ fn compaction_does_not_populate_the_foreground_cache() {
                     num_entries: summary.num_entries,
                     global_seq: None,
                     deletions: Some(summary.deletions),
+                    may_hold_pointers: false,
                 },
                 Arc::new(SsTableReader::open(&path, 1).unwrap()),
                 summary.newest_seq,

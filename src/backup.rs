@@ -657,6 +657,7 @@ fn encode_engine_manifest(
                     // Not in a backup's metadata: counted again after the
                     // restored database opens (`compaction::census`).
                     deletions: None,
+                    may_hold_pointers: false,
                 },
             )
         }),
