@@ -756,6 +756,14 @@ impl Options {
         self
     }
 
+    /// Only so tests can write separated values before reads land.
+    #[cfg(feature = "unread-value-separation")]
+    #[doc(hidden)]
+    #[must_use]
+    pub fn value_separation_for_write_tests(self, value_separation: bool) -> Self {
+        self.value_separation(value_separation)
+    }
+
     /// Values of at least this many bytes are separated into a blob file
     /// while value separation is on. Shorter values stay inline.
     ///
