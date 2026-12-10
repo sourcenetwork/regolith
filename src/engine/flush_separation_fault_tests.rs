@@ -57,7 +57,10 @@ enum Arm {
     /// The next blob file sync reports a failure, as a device that refused
     /// it does.
     FailBlobSync,
-    /// The next MANIFEST write reports a failure, as a full disk does.
+    /// The first MANIFEST write after a blob file was synced reports a
+    /// failure, as a full disk does. That is the batch that publishes the
+    /// version naming the file, not the file-id reservation an earlier
+    /// seal made: the reservation comes before any blob exists.
     FailManifestWrite,
 }
 
@@ -134,10 +137,16 @@ impl Shared {
     /// Take the armed step if it is `step`, failing it.
     fn fail_if_armed(&self, step: Step) -> io::Result<()> {
         let mut arm = self.arm.lock().unwrap();
-        let fail = matches!(
-            (*arm, step),
-            (Arm::FailBlobSync, Step::BlobSync) | (Arm::FailManifestWrite, Step::ManifestWrite)
-        );
+        // A MANIFEST write is armed only once a blob file's bytes are
+        // durable: no batch before the sync can be the publication this
+        // arm is about, and the ones before it are the seal's file-id
+        // reservations.
+        let publication = step == Step::ManifestWrite && self.blob_syncs.load(Ordering::SeqCst) > 0;
+        let fail = match (*arm, step) {
+            (Arm::FailBlobSync, Step::BlobSync) => true,
+            (Arm::FailManifestWrite, Step::ManifestWrite) => publication,
+            _ => false,
+        };
         if fail {
             *arm = Arm::Nothing;
             return Err(io::Error::other("the shim refused this durable step"));
@@ -306,7 +315,11 @@ impl Env for BlobFault {
         self.inner.lock_file(path, exclusive)
     }
     fn capabilities(&self) -> Capabilities {
-        self.inner.capabilities()
+        // The directory lock here does exclude a second open in this process
+        // (MemEnv::lock_file), and the open only sweeps orphans where it can
+        // exclude another writer: without this the sweep under test never
+        // runs and an orphan would survive for the wrong reason.
+        self.inner.capabilities().with_file_lock(true)
     }
     fn now_micros(&self) -> Option<u64> {
         self.inner.now_micros()
@@ -479,10 +492,26 @@ mod tests {
         db.flush()
             .expect_err("the flush reported success though its MANIFEST batch failed");
 
+        // The arm landed on the publication, not on the seal's file-id
+        // reservation: the blob file's bytes were synced first. Without this
+        // the test would pass on a flush that never made a blob file at all.
+        let steps = shared.journal();
+        assert!(
+            steps.contains(&Step::BlobSync),
+            "the flush failed before any blob file was synced: {steps:?}"
+        );
         assert_eq!(named_blob_files(&db), 0, "the version names a blob file");
         assert!(
             body_of(&db, b"large").is_none(),
             "the table holds an entry though publication failed"
+        );
+        // The failed batch gave up the claim on the file before it was
+        // applied, so the cleanup does not unlink it: it stays behind as the
+        // unreferenced blob the next open's sweep has to remove.
+        assert_eq!(
+            blob_files_on_disk(&*env, dir).len(),
+            1,
+            "the failed publication did not leave the durable blob file on disk"
         );
 
         // Reopening the same directory sweeps the orphan file and serves no
