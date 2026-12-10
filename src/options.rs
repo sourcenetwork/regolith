@@ -91,8 +91,8 @@ pub const DEFAULT_BLOB_FILE_SIZE: u64 = 256 * 1024 * 1024;
 ///
 /// Nothing reads this yet: the sweeper that would decide a file is dead and
 /// rewrite what survives it is not wired, so setting this percentage starts
-/// no sweep. It is recorded now so the value is part of the durable option
-/// set the sweeper will read.
+/// no sweep. The value lives in this process's [`Options`] only; nothing
+/// records it, so a reopen starts from the default again.
 pub const DEFAULT_BLOB_GC_AGE_PERCENT: u32 = 25;
 
 /// Decision returned by a [`CompactionFilter`] for each entry it sees.

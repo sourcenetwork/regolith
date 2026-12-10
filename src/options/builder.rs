@@ -802,13 +802,15 @@ impl Options {
     /// Such a rewrite writes the live bytes again, so waiting until the
     /// dead share is large keeps that cost small compared with what it
     /// reclaims; at `0` any dead byte justifies it, and at `100` no file
-    /// ever qualifies. [`Options::validate`] rejects anything above 100.
+    /// ever qualifies. [`Options::validate`] rejects anything above 100, and
+    /// only while value separation is on: with separation off this
+    /// percentage is not checked.
     ///
     /// **Nothing reads this yet.** The sweeper that would make that
     /// decision is not wired, so setting this starts no sweep: what runs at
     /// open is the orphan sweep, which removes blob files no version names
-    /// and rewrites nothing. The knob is recorded now so the value is part
-    /// of the durable option set the sweeper will read.
+    /// and rewrites nothing. The value lives in this process's [`Options`]
+    /// only; nothing records it, so a reopen starts from the default again.
     ///
     /// Default: 25.
     #[must_use]

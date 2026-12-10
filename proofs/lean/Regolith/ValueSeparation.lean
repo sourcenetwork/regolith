@@ -286,5 +286,240 @@ theorem add_then_remove_other (l : Live) (added removed : Nat)
   -- and an add always names the file it added.
   exact (mem_addFile l added added).mpr (Or.inl rfl)
 
+/-! ## Record extents: how far a record reaches in its file
+
+The section above follows a pointer. This one follows a record: the framed
+chunk a blob file holds, a 16-byte header then the key then the value (the
+table at the top of `src/engine/blob/record.rs`). Two checks decide whether a
+record may be used, and both are `BlobRecordHeader::end`
+(`src/engine/blob/record.rs:101`):
+
+* the sum `key_len + value_len + RECORD_HEADER_LEN` must not wrap, which is
+the `checked_add` chain that reports "longer than the address space", and
+* the sum must fit the bytes the file has from the record's offset on, which
+is the `total > available` test that reports "describes N bytes but its file
+has M from that offset".
+
+Tiny example: a file of 100 bytes with a record at offset 40 whose header
+says a 5-byte key and a 30-byte value. The record takes 16 + 5 + 30 = 51
+bytes, the file has 60 bytes from offset 40, so the record is accepted and
+the next offset is 91. Raise the value length to 50 and the record describes
+71 bytes with 60 available, so it is refused: nothing at offset 40 is read
+and no 71-byte reservation is made for bytes that are not there. A header
+whose two lengths sum past 2^64 - 1 is refused the same way, wrapping or not.
+
+What must never happen: a refused record handed on as if it ended somewhere
+(a key reported at an offset no record ends at), a length that wraps to a
+short, apparently valid, extent, and a walk that stands still on a record it
+accepted, which on a damaged file would loop for ever.
+
+The callers are `BlobReader::read` (`src/engine/blob/file.rs:116`), which
+passes the file's length less the offset as the available bytes, and
+`BlobReader::walk` (`src/engine/blob/file.rs:170`), which does the same and
+moves its offset to the end the record is given. The two lemmas
+`recordEnd_advances` and `walk_remaining_shrinks` are what makes that loop finish.
+-/
+
+/-- Bytes of a record header before its key: `RECORD_HEADER_LEN`, 16. -/
+def recordHeaderLen : Nat := 16
+
+/-- The largest number a `u64` holds, which is the bound the real sum is
+checked against. Here it is a plain bound, because a `Nat` never wraps. -/
+def maxU64 : Nat := 2 ^ 64 - 1
+
+/-- The two lengths a record header declares, and the only numbers `end`
+reads: `BlobRecordHeader`'s `key_len` and `value_len`. -/
+structure Extent where
+  /-- `key_len`, the bytes the key takes after the header. -/
+  keyLen : Nat
+  /-- `value_len`, the bytes the value takes after the key. -/
+  valueLen : Nat
+  -- Two extents can be compared, so a small example can be computed by `decide`.
+  deriving DecidableEq, Repr
+
+/-- Bytes a record occupies: the header, then the key, then the value. This is
+`BlobRecordRef::encoded_len` (`src/engine/blob/record.rs:63`). -/
+def encodedLen (keyLen valueLen : Nat) : Nat :=
+  -- The header's fixed bytes and then the two bodies it describes.
+  recordHeaderLen + keyLen + valueLen
+
+/-- **A record's bytes are its header plus its two bodies.** So the length the
+writer charges for a record and the length the reader checks it against are
+the same number. -/
+theorem encodedLen_is_header_and_body (keyLen valueLen : Nat) :
+    -- The length is the header and then the key and then the value.
+    encodedLen keyLen valueLen = recordHeaderLen + keyLen + valueLen := by
+  -- That is the definition, so both sides are the same term.
+  rfl
+
+/-- The length a record declares, or `none` when the sum wraps a `u64`. This
+is the `checked_add` chain of `BlobRecordHeader::end`. -/
+def recordLen (h : Extent) : Option Nat :=
+  -- Only a sum a `u64` holds is a length at all.
+  if encodedLen h.keyLen h.valueLen ≤ maxU64 then
+    -- A sum that fits is the record's length.
+    some (encodedLen h.keyLen h.valueLen)
+  -- A sum past the bound wrapped in the real code, so it names nothing.
+  else none
+
+/-- **A record whose lengths fit has the length they declare.** The first of the
+two checks passes and the extent is the record's own size. -/
+theorem recordLen_of_fits (h : Extent)
+    -- The declared lengths fit in a `u64`.
+    (hfit : encodedLen h.keyLen h.valueLen ≤ maxU64) :
+    -- So the record's length is the one they declare.
+    recordLen h = some (encodedLen h.keyLen h.valueLen) := by
+  -- Unfold the one test and simplify it with the fact that the lengths fit.
+  simp [recordLen, hfit]
+
+/-- **A record whose lengths wrap has no length at all.** This is the overflow
+refusal: a damaged header cannot name a short, apparently valid, extent. -/
+theorem recordLen_none_of_wrap (h : Extent)
+    -- The declared lengths sum past the largest `u64`.
+    (hwrap : maxU64 < encodedLen h.keyLen h.valueLen) :
+    -- So the record has no extent.
+    recordLen h = none := by
+  -- Unfold the one test and simplify it with the fact that the lengths wrap.
+  simp [recordLen, show ¬ encodedLen h.keyLen h.valueLen ≤ maxU64 by omega]
+
+/-- Offset one past a record, or `none` when the record cannot end there. This
+is `BlobRecordHeader::end` (`src/engine/blob/record.rs:101`), with `available`
+the bytes the file holds from `offset` onwards. -/
+def recordEnd (h : Extent) (offset available : Nat) : Option Nat :=
+  -- The declared lengths must fit in a `u64` before anything is added,
+  if encodedLen h.keyLen h.valueLen ≤ maxU64 then
+    -- and the record must fit the bytes the file has from here,
+    if encodedLen h.keyLen h.valueLen ≤ available then
+      -- so an accepted record ends one length past its offset.
+      some (offset + encodedLen h.keyLen h.valueLen)
+    -- A record past the file's end is corruption, not a short record.
+    else none
+  -- A record longer than the address space is corruption too.
+  else none
+
+/-- **An accepted record ends at its offset plus its length.** Both checks
+passed, so the walk's next offset is the one the header describes. -/
+theorem recordEnd_of_fits (h : Extent) (offset available : Nat)
+    -- The declared lengths fit in a `u64`,
+    (hfit : encodedLen h.keyLen h.valueLen ≤ maxU64)
+    -- and the record fits the bytes the file has from `offset`.
+    (havail : encodedLen h.keyLen h.valueLen ≤ available) :
+    -- So the record ends one length past its offset.
+    recordEnd h offset available = some (offset + encodedLen h.keyLen h.valueLen) := by
+  -- Unfold the two tests and simplify both away with the two facts.
+  simp [recordEnd, hfit, havail]
+
+/-- **A record longer than the address space is refused.** The overflow check
+comes first, so no sum ever wraps into a small extent. -/
+theorem recordEnd_none_of_wrap (h : Extent) (offset available : Nat)
+    -- The declared lengths sum past the largest `u64`.
+    (hwrap : maxU64 < encodedLen h.keyLen h.valueLen) :
+    -- So the record ends nowhere.
+    recordEnd h offset available = none := by
+  -- Unfold the test and simplify it away with the fact that the lengths wrap.
+  simp [recordEnd, show ¬ encodedLen h.keyLen h.valueLen ≤ maxU64 by omega]
+
+/-- **A record past the file's end is refused.** The bytes it describes are not
+in the file, so it is corruption and no reader reserves them. -/
+theorem recordEnd_none_past_file_end (h : Extent) (offset available : Nat)
+    -- The declared lengths fit in a `u64`,
+    (hfit : encodedLen h.keyLen h.valueLen ≤ maxU64)
+    -- but the record needs more bytes than the file has from `offset`.
+    (hbig : available < encodedLen h.keyLen h.valueLen) :
+    -- So the record ends nowhere.
+    recordEnd h offset available = none := by
+  -- Unfold both tests and simplify them with the two facts, one of each sign.
+  simp [recordEnd, hfit, show ¬ encodedLen h.keyLen h.valueLen ≤ available by omega]
+
+/-- **In a file that holds the whole record, the extent is its length.** With
+`available` as large as a `u64` allows, the file bound never refuses, which is
+the case the writer's round trip is in. -/
+theorem recordEnd_at_full_file (h : Extent) (offset : Nat)
+    -- The declared lengths fit in a `u64`.
+    (hfit : encodedLen h.keyLen h.valueLen ≤ maxU64) :
+    -- So the record ends one length past its offset, however large the file.
+    recordEnd h offset maxU64 = some (offset + encodedLen h.keyLen h.valueLen) := by
+  -- The file bound holds trivially against the largest number there is.
+  exact recordEnd_of_fits h offset maxU64 hfit hfit
+
+/-- **An accepted record advances the walk.** Its end is strictly past its
+offset, because every record carries its header, so a walk cannot stand still
+on a record it accepted. -/
+theorem recordEnd_advances {h : Extent} {offset available e : Nat}
+    -- The record at `offset` was accepted, ending at `e`.
+    (hend : recordEnd h offset available = some e) :
+    -- So `e` is strictly past the record's own offset.
+    offset < e := by
+  -- The end is the offset plus a length of at least the header's 16 bytes.
+  have hpos : 0 < encodedLen h.keyLen h.valueLen := by
+    -- The header alone is 16 bytes, and the bodies only add to it.
+    unfold encodedLen recordHeaderLen
+    -- So the whole length is positive.
+    omega
+  -- Split on the overflow check the real code makes first.
+  by_cases hfit : encodedLen h.keyLen h.valueLen ≤ maxU64
+  -- It fits, so split on whether the file holds the whole record.
+  · by_cases havail : encodedLen h.keyLen h.valueLen ≤ available
+    -- Both checks passed, so the end is `offset + length`, which is past it.
+    · rw [recordEnd_of_fits h offset available hfit havail] at hend
+      -- `some e` was the only possible value, so the end is `e`.
+      simp only [Option.some.injEq] at hend
+      -- The goal now follows from the lengths alone.
+      omega
+    -- The record did not fit, so it ended nowhere and cannot be `some e`.
+    · rw [recordEnd_none_past_file_end h offset available hfit (by omega)] at hend
+      -- Nothing is `some e`, so this branch is contradictory.
+      exact absurd hend (by simp)
+  -- The lengths wrapped, so the record ended nowhere and cannot be `some e`.
+  · rw [recordEnd_none_of_wrap h offset available (by omega)] at hend
+    -- Nothing is `some e`, so this branch is contradictory too.
+    exact absurd hend (by simp)
+
+/-- **An accepted record ends inside the file.** Its end is at most one
+`available` past its offset, so the reader it lets reserve bytes reserves no
+more than the file holds. -/
+theorem recordEnd_within_file {h : Extent} {offset available e : Nat}
+    -- The record at `offset` was accepted, ending at `e`.
+    (hend : recordEnd h offset available = some e) :
+    -- So `e` is no further than the bytes the file has from that offset.
+    e ≤ offset + available := by
+  -- Split on the overflow check the real code makes first.
+  by_cases hfit : encodedLen h.keyLen h.valueLen ≤ maxU64
+  -- It fits, so split on whether the file holds the whole record.
+  · by_cases havail : encodedLen h.keyLen h.valueLen ≤ available
+    -- Both checks passed, so the end is `offset + length` and the length fits.
+    · rw [recordEnd_of_fits h offset available hfit havail] at hend
+      -- `some e` was the only possible value, so the end is `e`.
+      simp only [Option.some.injEq] at hend
+      -- The goal now follows from the lengths alone.
+      omega
+    -- The record did not fit, so it ended nowhere and cannot be `some e`.
+    · rw [recordEnd_none_past_file_end h offset available hfit (by omega)] at hend
+      -- Nothing is `some e`, so this branch is contradictory.
+      exact absurd hend (by simp)
+  -- The lengths wrapped, so the record ended nowhere and cannot be `some e`.
+  · rw [recordEnd_none_of_wrap h offset available (by omega)] at hend
+    -- Nothing is `some e`, so this branch is contradictory too.
+    exact absurd hend (by simp)
+
+/-- **The walk's remaining bytes strictly shrink.** The walk hands `end` the
+bytes its file has from the current offset and moves to what it returns, so
+each accepted record leaves strictly fewer bytes to walk, however short the
+record is. That is what makes `BlobReader::walk` finish on any file, damaged
+or not. -/
+theorem walk_remaining_shrinks {h : Extent} {offset len e : Nat}
+    -- The current offset is inside the file,
+    (hle : offset ≤ len)
+    -- and the record there was accepted against what the file has left.
+    (hend : recordEnd h offset (len - offset) = some e) :
+    -- So the bytes left to walk strictly shrink.
+    len - e < len - offset := by
+  -- The record ends inside the file,
+  have hinside : e ≤ offset + (len - offset) := recordEnd_within_file hend
+  -- and strictly past its own offset,
+  have hup : offset < e := recordEnd_advances hend
+  -- so less of the file is left than before.
+  omega
+
 -- End of the namespace opened at the top.
 end Regolith.ValueSeparation
