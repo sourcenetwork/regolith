@@ -151,8 +151,7 @@ impl BlobReader {
     /// Walk every record in the file, handing each one's key and the
     /// offset its value starts at to `visit` in append order.
     ///
-    /// A record that fails to parse stops the walk with its error, so a
-    /// caller can say which of the file's records came before it.
+    /// A record that fails to parse stops the walk, naming how far it got.
     #[cfg(test)]
     pub(crate) fn walk<F>(&self, mut visit: F) -> io::Result<()>
     where
@@ -179,9 +178,7 @@ impl BlobReader {
     }
 }
 
-/// Frame a record the way the writer does, for the tests that write a file
-/// byte for byte: a body a test writes and a body the reader checks are
-/// produced and verified by the same record.
+/// The writer's own framing, so a test writes the bytes the reader checks.
 #[cfg(test)]
 pub(crate) fn encode_record<'a>(
     key: &'a [u8],

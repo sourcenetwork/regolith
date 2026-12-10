@@ -1841,9 +1841,8 @@ fn stream_compaction_outputs(
         .chain(overlap_files.iter())
         .map(Arc::clone)
         .collect();
-    // A compaction copies a body, so an output may hold pointers exactly
-    // when one of the tables it read them out of did. A table whose
-    // writers were all older, or all separation-off, says no.
+    // A body is copied, so an output may hold pointers exactly when a table it
+    // read did.
     let may_hold_pointers = all_files.iter().any(|file| {
         file.reader
             .may_hold_pointers
@@ -1950,9 +1949,8 @@ struct StreamingCompactionWriter<'a> {
     sst_dir: &'a Path,
     opts: &'a CompactionOptions,
     target_level: usize,
-    /// Whether the tables this pass reads may hold blob pointers, and so
-    /// whether the tables it writes may: every body it writes came out of
-    /// one of them.
+    /// Whether the tables this pass writes may hold pointers: every body they
+    /// write came out of one that did.
     may_hold_pointers: bool,
     /// The range tombstones the pass writes out.
     range_tombstones: &'a Arc<RangeTombstoneSet>,

@@ -1,10 +1,6 @@
-//! Reading a separated value back: every value body that leaves the engine
-//! goes through [`super::resolve::body`], so these tests read one back the
-//! way a caller does - `get`, `get_slice`, `get_size`, `multi_get`, a scan,
-//! an iterator, a snapshot and a merge fold - and then prove the two things
-//! that resolution must never get wrong: a 29-byte inline value from a table
-//! that may not hold pointers comes back as itself, and damaged bytes are
-//! corruption rather than data.
+//! Reads a separated value back the way a caller does, and pins the two things
+//! resolution must never get wrong: an inline 29-byte value stays itself, and
+//! damaged bytes are corruption rather than data.
 
 use std::path::Path;
 use std::sync::Arc;
@@ -37,8 +33,7 @@ impl MergeOperator for Append {
     }
 }
 
-/// Small enough that every value these tests call large is separated, and
-/// above [`crate::options::MIN_VALUE_SEPARATION_THRESHOLD`].
+/// Separated above this width, so every value these tests call large is separated.
 const THRESHOLD: usize = 64;
 
 fn separating() -> Options {
@@ -48,7 +43,6 @@ fn separating() -> Options {
         .value_separation_threshold(THRESHOLD)
 }
 
-/// Options with value separation off, which is how every profile ships.
 fn not_separating() -> Options {
     Options::default().max_background_compactions(0)
 }
@@ -68,8 +62,7 @@ fn body_of(db: &Db, user_key: &[u8]) -> Vec<u8> {
     panic!("no table of the current version holds {user_key:?}");
 }
 
-/// Every body the tables of the current version hold for `user_key`, in
-/// table order.
+/// Every body the tables of the current version hold for `user_key`, in table order.
 fn bodies_of(db: &Db, user_key: &[u8]) -> Vec<Vec<u8>> {
     let version = db.engine().versions.current();
     let cache = crate::engine::block_cache::BlockCache::new(0);
@@ -109,9 +102,7 @@ fn a_separated_value_reads_back_through_every_read() {
     db.put(b"b-small", &small).unwrap();
     db.flush().unwrap();
 
-    // The premise: the value really is a pointer in a table, and really is
-    // not in the memtable, so every read below resolves it out of a blob
-    // file rather than answering from memory.
+    // The premise: the value is a pointer in a table, not in the memtable.
     assert_eq!(pointer_of(&db, b"a-large").len, large.len() as u64);
     assert_eq!(
         db.engine().versions.current().blob_files.len(),
@@ -167,9 +158,7 @@ fn a_separated_value_reads_back_through_every_read() {
 fn a_twenty_nine_byte_value_in_a_table_without_pointers_reads_back_as_itself() {
     let dir = tempfile::tempdir().unwrap();
     let db = Db::open(dir.path(), not_separating()).unwrap();
-    // Exactly a pointer's width. A reader tells a pointer from a value by
-    // length alone, so this body would resolve as a pointer if the table's
-    // own flag were not consulted.
+    // A pointer's exact width, so length alone would resolve it as one.
     let value = vec![b'X'; BLOB_POINTER_LEN];
     db.put(b"k", &value).unwrap();
     db.flush().unwrap();
@@ -190,9 +179,7 @@ fn separation_turned_off_after_the_write_still_reads_the_pointers_written() {
         assert_eq!(pointer_of(&db, b"k").len, large.len() as u64);
     }
 
-    // The flag that decides is the table's own, not this open's option: a
-    // database written while separation was on must read back after it is
-    // turned off.
+    // The table's own flag decides, not this open's option.
     let db = Db::open(dir.path(), not_separating()).unwrap();
     assert_eq!(db.get(b"k").unwrap().as_deref(), Some(large.as_slice()));
     assert_eq!(db.get_size(b"k").unwrap(), Some(large.len()));
@@ -206,17 +193,14 @@ fn a_merge_over_a_separated_base_and_a_separated_operand_sees_the_values() {
         separating().merge_operator(Some(Arc::new(Append))),
     )
     .unwrap();
-    // A base value over the threshold, and an operand exactly the pointer's
-    // width: a body of that length is separated whatever kind of entry
-    // carries it, because a reader would resolve it either way.
+    // The operand is a pointer's exact width, so it is separated too.
     let base = vec![b'B'; 4096];
     let operand = vec![b'O'; BLOB_POINTER_LEN];
     db.put(b"k", &base).unwrap();
     db.merge(b"k", &operand).unwrap();
     db.flush().unwrap();
 
-    // Both bodies in the table are pointers, so a fold that read either as
-    // 29 bytes would splice a record's offset into the result.
+    // A fold that read either pointer as 29 bytes would splice an offset in.
     let bodies = bodies_of(&db, b"k");
     assert_eq!(bodies.len(), 2, "the flush wrote {} entries", bodies.len());
     for body in &bodies {
@@ -252,8 +236,7 @@ fn a_compacted_table_still_says_it_may_hold_pointers() {
     db.flush().unwrap();
     db.compact_range(None, None).wait().unwrap();
 
-    // The compaction rewrote the table and copied the pointer into it. A
-    // rewritten table that stopped saying it may hold pointers would hand
+    // A rewritten table that stopped saying it may hold pointers would hand
     // its pointers back as values.
     let version = db.engine().versions.current();
     let tables: Vec<_> = version.levels.iter().flatten().collect();
@@ -293,9 +276,7 @@ fn a_damaged_blob_record_is_corruption_and_never_the_pointer_bytes() {
         pointer_of(&db, b"k")
     };
 
-    // Flip one byte of the value in the blob file, leaving the pointer and
-    // the record's header intact: the record's checksum is the only thing
-    // between this read and another value's bytes.
+    // One value byte flipped: only the record's checksum can catch it.
     let path = dir
         .path()
         .join("blobs")
@@ -313,14 +294,11 @@ fn a_damaged_blob_record_is_corruption_and_never_the_pointer_bytes() {
         }
         other => panic!("a damaged record read as {other:?}"),
     }
-    // A length-only read pays the header and no value, so it cannot see the
-    // damage: it reports the length the record still describes rather than
-    // pretending the bytes were verified.
+    // A length-only read never touches the value, so it cannot see this.
     assert_eq!(db.get_size(b"k").unwrap(), Some(large.len()));
 }
 
-/// A version naming one blob file holding one record, written through the
-/// same record encoder the writer uses.
+/// A version naming one blob file with one record, framed by the writer.
 fn one_record_version(env: &MemEnv, key: &[u8], value: &[u8]) -> (Version, BlobPointer) {
     let dir = Path::new("/blob");
     env.create_dir_all(dir).unwrap();
@@ -373,8 +351,7 @@ fn a_body_that_is_not_pointer_shaped_is_the_value_and_costs_no_copy() {
 fn a_pointer_shaped_body_from_a_table_that_may_not_hold_pointers_is_the_value() {
     let env = MemEnv::new();
     let (version, _) = one_record_version(&env, b"the-key", b"the-value");
-    // A real 29-byte inline value from a table written with separation off.
-    // It decodes as nothing in particular; it is never even looked at.
+    // A real 29-byte inline value, never looked at: the table says no.
     let inline = [b'X'; BLOB_POINTER_LEN];
     assert_eq!(
         blob::resolve::body(&version, b"the-key", &inline, false, Want::Bytes).unwrap(),
@@ -386,9 +363,7 @@ fn a_pointer_shaped_body_from_a_table_that_may_not_hold_pointers_is_the_value() 
             .len(BLOB_POINTER_LEN),
         BLOB_POINTER_LEN
     );
-    // The same bytes from a table that does say so are damage, not a value:
-    // returning them as inline would hand a caller 29 bytes of another
-    // key's pointer as its value.
+    // From a table that does say so, the same bytes are damage, not a value.
     assert!(
         blob::resolve::body(&version, b"the-key", &inline, true, Want::Bytes).is_err(),
         "a pointer-shaped body from a table that may hold pointers read as a value"
@@ -400,9 +375,7 @@ fn a_pointer_whose_checksum_does_not_cover_it_is_corruption() {
     let env = MemEnv::new();
     let (version, pointer) = one_record_version(&env, b"the-key", b"the-value");
 
-    // A damaged checksum is a pointer that says the wrong file, offset or
-    // length: it can name another key's record and nothing else would
-    // notice.
+    // A damaged checksum is a pointer naming the wrong file, offset or length.
     let mut body = pointer.encode();
     let last = body.len() - 1;
     body[last] ^= 0xff;
@@ -412,7 +385,7 @@ fn a_pointer_whose_checksum_does_not_cover_it_is_corruption() {
         assert!(err.to_string().contains("checksum"), "{err}");
     }
 
-    // So is a format version this build does not read.
+    // As is a format version this build does not read.
     let mut body = pointer.encode();
     body[0] = 0xff;
     let err = blob::resolve::body(&version, b"the-key", &body, true, Want::Bytes).unwrap_err();
@@ -441,10 +414,7 @@ fn a_record_that_is_not_the_one_the_pointer_names_is_corruption() {
     let env = MemEnv::new();
     let (version, pointer) = one_record_version(&env, b"the-key", b"the-value");
 
-    // A pointer that arrived at the wrong record: the record's key is not
-    // the key being read, so the bytes belong to another value. The key is
-    // the same length as the record's, so only the bytes themselves can
-    // tell the two apart.
+    // The record holds another key's bytes, at a key of the same length.
     let err = blob::resolve::body(&version, b"the-kez", &pointer.encode(), true, Want::Bytes)
         .unwrap_err();
     assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
@@ -459,8 +429,7 @@ fn a_record_that_is_not_the_one_the_pointer_names_is_corruption() {
         "a wrong-length key read as {err}"
     );
 
-    // A pointer whose length the record disagrees with, which is what a
-    // length-only read catches without reading the value.
+    // A length the record disagrees with, caught without reading the value.
     let wrong = BlobPointer {
         len: pointer.len + 1,
         ..pointer
@@ -478,8 +447,7 @@ fn a_record_whose_bytes_were_damaged_fails_its_checksum() {
     env.create_dir_all(dir).unwrap();
     let path = dir.join(blob_filename(11));
 
-    // The header and checksum of a genuine record, with one value byte
-    // changed underneath them.
+    // A genuine record's header and checksum, one value byte changed.
     let mut buf = Vec::new();
     encode_record(b"the-key", b"the-value").encode(&mut buf);
     let last = buf.len() - 1;

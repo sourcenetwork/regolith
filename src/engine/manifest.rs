@@ -384,16 +384,14 @@ const TAG_ADD_BLOB_FILE: u8 = 10;
 /// [`ManifestRecord::RemoveBlobFile`]: a blob file's number. A build that
 /// predates the record cannot meet one, since it writes no blob files.
 const TAG_REMOVE_BLOB_FILE: u8 = 11;
-/// [`ManifestRecord::TableProperties`]: a table's file id, then a byte that
-/// is 1 when the table may hold blob pointers and 0 when it may not.
+/// [`ManifestRecord::TableProperties`]: a table's file id, then 1 when it may
+/// hold blob pointers and 0 when it may not.
 ///
-/// Written after a new table's `AddFile` in the same batch, and only for a
-/// table that says it may hold pointers, so a manifest of tables written
-/// with value separation off is byte for byte what an earlier build wrote.
-/// A table the log names without this record reads as one that may not
-/// hold pointers, which is what a table written before the record existed
-/// is. A build that predates the record refuses a manifest holding one,
-/// naming the unknown tag: it would hand a pointer back as a value.
+/// Written only for a table that says it may, so a manifest of tables written
+/// with separation off is byte for byte what an earlier build wrote, and a
+/// table the log names without this record reads as one that may not. A build
+/// that predates the record refuses the manifest rather than hand a pointer
+/// back as a value.
 const TAG_TABLE_PROPERTIES: u8 = 12;
 
 impl VersionEdit {
@@ -435,17 +433,16 @@ impl VersionEdit {
     }
 }
 
-/// The records of one table at `level`: its `AddFile`, then its counts when
-/// it has them, then its properties. The one place a table becomes records,
-/// so an edit and a whole manifest image write a table the same way.
+/// The records of one table at `level`: its `AddFile`, then its counts when it
+/// has them, then its properties. The one place a table becomes records, so an
+/// edit and a whole manifest image write a table the same way.
 fn push_table(records: &mut Vec<ManifestRecord>, level: usize, meta: SsTableMeta) {
     let counts = meta.deletions.map(|deletions| ManifestRecord::TableCounts {
         file_id: meta.file_id,
         deletions,
     });
-    // Only a table that may hold pointers says so: a table written with
-    // separation off leaves the manifest's bytes as an earlier build wrote
-    // them, and its absence reads back as "may not".
+    // Only a table that may hold pointers says so; its absence reads back as
+    // "may not", which leaves the manifest's bytes as an earlier build wrote.
     let properties = meta
         .may_hold_pointers
         .then_some(ManifestRecord::TableProperties {
@@ -694,9 +691,8 @@ fn read_bytes(data: &[u8], pos: &mut usize) -> io::Result<Vec<u8>> {
     Ok(bytes)
 }
 
-/// One flag byte from a record: 0 is false and 1 is true. Any other value
-/// is damage, refused rather than read as either, since guessing would
-/// change whether a read of a table's bodies resolves a pointer.
+/// One flag byte: 0 is false, 1 is true, anything else is damage rather than a
+/// guess at whether a read should resolve a pointer.
 fn read_flag(data: &[u8], pos: &mut usize) -> io::Result<bool> {
     if *pos >= data.len() {
         return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "short read"));
@@ -1608,11 +1604,9 @@ impl VersionSet {
         // survivors at the end, in one lookup each.
         let mut counts: std::collections::HashMap<u64, Deletions> =
             std::collections::HashMap::new();
-        // The tables the log names as ones that may hold blob pointers. A
-        // table without an entry is one whose writer recorded nothing,
-        // which is a table written before the record existed or with value
-        // separation off: it may not hold pointers, and a pointer-shaped
-        // body in it is the value it looks like.
+        // The tables the log names as ones that may hold pointers; any other
+        // reads as a table written before the record existed, or with
+        // separation off.
         let mut may_hold_pointers: std::collections::HashSet<u64> =
             std::collections::HashSet::new();
         let mut last_seq: u64 = 0;
@@ -1736,9 +1730,7 @@ impl VersionSet {
                 meta.deletions = counts
                     .remove(&meta.file_id)
                     .filter(|deletions| deletions.fits(meta.num_entries));
-                // A properties record that names a table no longer listed
-                // was dropped with it, or names nothing: either way the
-                // table reads as one that may not hold pointers.
+                // A record naming a table no longer listed was dropped with it.
                 meta.may_hold_pointers = may_hold_pointers.remove(&meta.file_id);
                 version.uncounted += usize::from(meta.deletions.is_none());
                 let path = sst_dir.join(sst_filename(meta.file_id));

@@ -209,12 +209,8 @@ impl LevelIter {
         }
     }
 
-    /// The table the cursor sits in, or `None` for a memtable, whose
-    /// values are the ones the caller handed in and are never pointers.
-    ///
-    /// This is how a read asks whether the body it just found may be a
-    /// blob pointer: the flag travels with the reader, not with the
-    /// cursor.
+    /// The table the cursor sits in, or `None` for a memtable, which never
+    /// holds pointers. The source walk hands out readers, not tables.
     fn reader(&self) -> Option<&SsTableReader> {
         match self {
             Self::Memtable(_) => None,
@@ -1127,8 +1123,7 @@ impl MergingIter {
         self.current_idx.and_then(|i| self.levels[i].value_slice())
     }
 
-    /// The table the winning cursor sits in, or `None` when it is a
-    /// memtable.
+    /// The table the winning cursor sits in, or `None` for a memtable.
     fn current_reader(&self) -> Option<&SsTableReader> {
         self.current_idx.and_then(|i| self.levels[i].reader())
     }
@@ -1212,14 +1207,8 @@ pub(crate) struct RegolithIterator {
     /// value is computed rather than borrowed from a block.
     merge_result: Option<(Vec<u8>, Vec<u8>)>,
 
-    /// The current entry's value when it had to be resolved: a body the
-    /// table wrote as a blob pointer, read back out of its blob file.
-    ///
-    /// `None` while the value is still whatever the cursor holds, which is
-    /// every entry of a database written with value separation off. The
-    /// entry a forward step lands on that is a pointer owns its bytes here
-    /// instead, because the pointer's own 29 bytes in the block are not the
-    /// value the caller asked for.
+    /// The current entry's value when it had to be resolved out of a blob
+    /// file: `None` whenever the cursor's own bytes are the value.
     resolved_value: Option<DbSlice>,
     /// Snapshot of every range tombstone the iterator must honor, indexed
     /// once at construction so per-key visibility checks do not re-lock
@@ -1932,13 +1921,9 @@ impl RegolithIterator {
         }
     }
 
-    /// The value a body the cursor holds must be handed back as.
-    ///
-    /// A body that is not a blob pointer, or that comes from a memtable or a
-    /// table that cannot hold pointers, is the value itself and is handed
-    /// back over the block it was read from with no copy. A pointer is read
-    /// out of its blob file and checked, and the bytes it names are handed
-    /// back instead of its 29 bytes.
+    /// The value the cursor's body must be handed back as: `None` when the
+    /// body is the value itself, which is every body no table wrote as a
+    /// pointer.
     fn resolve_current_body(&self, user_key: &[u8]) -> io::Result<Option<DbSlice>> {
         let Some(reader) = self.inner.current_reader() else {
             // A memtable's values are the ones the caller handed in.
@@ -1959,8 +1944,8 @@ impl RegolithIterator {
         )? {
             super::blob::resolve::Body::Inline => Ok(None),
             super::blob::resolve::Body::Bytes(bytes) => Ok(Some(DbSlice::from_vec(bytes))),
-            // A `Bytes` request never answers with a length, and reading
-            // one as if it were the value would hand back the pointer.
+            // A `Bytes` request never answers with a length: reading one as
+            // the value would hand back the pointer's 29 bytes.
             super::blob::resolve::Body::Length(len) => Err(super::blob::corrupt(format!(
                 "the body for {user_key:?} resolved to {len} bytes instead of its bytes"
             ))),
@@ -2053,12 +2038,8 @@ impl RegolithIterator {
                     }
                 }
                 _ => {
-                    // A separated value's body in the block is a pointer,
-                    // not the value, so it is resolved here before the
-                    // entry is published: a scan then hands back the same
-                    // bytes a point `get` of the key does. The check is the
-                    // table's own flag, so a database written with
-                    // separation off never takes this detour.
+                    // Resolved here, before the entry is published, so a scan
+                    // hands back the bytes a point `get` of the key does.
                     self.resolved_value = if self
                         .inner
                         .current_reader()
@@ -2155,9 +2136,8 @@ impl RegolithIterator {
                 self.consume_user_key_forward(user_key);
                 break;
             }
-            // A separated value is a pointer in the block, and a merge
-            // operator may not fold a pointer's 29 bytes in place of the
-            // value it names: resolve before the body joins the chain.
+            // A merge operator may not fold a pointer's 29 bytes in place of
+            // the value it names, so resolve before the body joins the chain.
             let value = match self.resolve_current_body(uk) {
                 Ok(Some(resolved)) => resolved.into_vec(),
                 Ok(None) => self.inner.value().map(|s| s.to_vec()).unwrap_or_default(),
@@ -2230,9 +2210,8 @@ impl RegolithIterator {
                     break;
                 }
                 if seq <= self.snapshot_seq && (rt_seq == 0 || seq > rt_seq) {
-                    // A separated value's body is its pointer until it is
-                    // resolved, and a reverse scan over large rows is
-                    // exactly the read that must see the bytes.
+                    // A reverse scan over large rows is exactly the read that
+                    // must see the bytes rather than the pointer.
                     let v = match self.resolve_current_body(uk2) {
                         Ok(Some(resolved)) => resolved,
                         Ok(None) => self.inner.value_slice().unwrap_or_else(DbSlice::empty),

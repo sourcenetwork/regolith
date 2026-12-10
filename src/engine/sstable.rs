@@ -406,18 +406,12 @@ pub(crate) struct SsTableMeta {
     /// without a read of every entry. The census counts it later
     /// (`compaction::census`).
     pub(crate) deletions: Option<Deletions>,
-    /// Whether an entry of this table may hold a [`BLOB_POINTER_LEN`]-byte
-    /// body that is a [`BlobPointer`](super::blob::pointer::BlobPointer)
-    /// naming bytes in a blob file, rather than a value of that length.
+    /// Whether an entry of this table may hold a 29-byte body that is a
+    /// [`BlobPointer`](super::blob::pointer::BlobPointer), not a value.
     ///
-    /// It is the table's own record of how it was written, not the current
-    /// option: a table a flush or a compaction wrote while value separation
-    /// was on says so, and one written before this flag existed, or with
-    /// separation off, reads as `false`. A read resolves a pointer-shaped
-    /// body only in a table that says so, which is what keeps a real
-    /// 29-byte value stored with separation off readable as itself.
-    ///
-    /// [`BLOB_POINTER_LEN`]: super::blob::BLOB_POINTER_LEN
+    /// The table's own record of how it was written, never the current option:
+    /// that is what keeps a real 29-byte value from a separation-off table
+    /// readable as itself.
     pub(crate) may_hold_pointers: bool,
 }
 
@@ -455,12 +449,9 @@ impl LiveSst {
             meta.global_seq, reader.global_seq,
             "a table's reader reads at the sequence its metadata records"
         );
-        // Every table a read can reach is made here, so this is where its
-        // reader learns how to hand a queued read its own handle, and where
-        // it learns whether a 29-byte body of its is a pointer. The walk
-        // hands out readers rather than tables (`Source::Table`), so the
-        // flag has to travel with the reader. Written once, before the
-        // table is published to any version.
+        // Every table a read can reach is made here, so the reader learns its
+        // own handle and whether a 29-byte body of its is a pointer: the walk
+        // hands out readers, not tables. Set before any version names it.
         let _ = reader.me.set(Arc::downgrade(&reader));
         reader.may_hold_pointers.store(
             meta.may_hold_pointers,
@@ -1332,13 +1323,11 @@ pub(crate) struct SsTableReader {
     /// misses. Cached leaf hits do not count.
     #[cfg(test)]
     index_leaf_reads: AtomicUsize,
-    /// Whether a body of this table may be a blob pointer, mirrored from
-    /// [`SsTableMeta::may_hold_pointers`] by [`LiveSst::new`].
+    /// Whether a 29-byte body of this table is a pointer to resolve; mirrored
+    /// from [`SsTableMeta::may_hold_pointers`] by [`LiveSst::new`].
     ///
-    /// A reader is what the source walk hands out, so this is where a read
-    /// that found a 29-byte body asks whether that body is a pointer. A
-    /// reader that has not gone live yet reads `false`: it belongs to a
-    /// table no version names, which no read can reach.
+    /// A reader is what the source walk hands out, so the flag travels here. A
+    /// reader that has not gone live reads `false`: no version names its table.
     pub(crate) may_hold_pointers: crate::portability::AtomicBool,
 }
 
@@ -1379,13 +1368,11 @@ impl<'a> SsTableInternalIter<'a> {
 }
 
 impl SsTableReader {
-    /// Whether a 29-byte body of this table is a blob pointer to resolve
-    /// rather than a value of that length.
+    /// Whether a 29-byte body of this table is a pointer rather than a value.
     ///
-    /// The table's own record of how it was written, never the current
-    /// `value_separation` option: a database written with separation on and
-    /// read with it off still holds pointers, and one a flush wrote with it
-    /// off holds a 29-byte value that must come back as itself.
+    /// The table's own record, never the current `value_separation` option: a
+    /// database written with separation on still holds pointers when it is
+    /// read with it off.
     pub(crate) fn holds_pointers(&self) -> bool {
         self.may_hold_pointers
             .load(crate::portability::Ordering::Acquire)

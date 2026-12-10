@@ -54,9 +54,8 @@ impl MergeChain {
         self.first.iter().chain(&self.rest)
     }
 
-    /// The versions, newest first, for a caller that replaces a body in
-    /// place as it folds the chain: a merge read resolves each body where
-    /// it was collected, so the fold never sees the bytes of a pointer.
+    /// Every entry's body, newest first, with each one resolved where it was
+    /// collected so the fold never sees a pointer's bytes.
     pub(crate) fn iter_mut(&mut self) -> impl Iterator<Item = &mut KeyVersion> {
         self.first.iter_mut().chain(&mut self.rest)
     }

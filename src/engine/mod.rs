@@ -341,15 +341,11 @@ fn resolve_multi_get_value(pseq: u64, popt: Option<DbSlice>, rt_seq: u64) -> Opt
     }
 }
 
-/// The value body `value`, stored under `user_key`, as the caller asked for
-/// it: a pointer resolved back to the bytes it names, or the bytes as they
-/// are.
+/// The body `value` stored under `user_key`, resolved as `want` asks.
 ///
-/// Every place a value body leaves the engine goes through here, so a
-/// pointer cannot be resolved one way at a `get` and another at a scan.
-///
-/// A memtable's values are the ones the caller handed in, never pointers, so
-/// a caller reading one passes `false`.
+/// Every value body that leaves the engine comes through here, so a pointer
+/// cannot resolve one way at a `get` and another at a scan. A memtable's values
+/// are the caller's own, so its reads pass `false`.
 fn resolve_body(
     version: &Version,
     user_key: &[u8],
@@ -360,15 +356,8 @@ fn resolve_body(
     blob::resolve::body(version, user_key, value.as_slice(), may_hold_pointers, want)
 }
 
-/// Resolve one body a read found into the bytes its caller must see.
-///
-/// A body that is not a pointer from a table that may hold them is handed
-/// back as it is, over whatever already owns it: no copy. A pointer
-/// resolves to an owning slice.
-///
-/// The merge fold uses this too: a base value or an operand that is a
-/// pointer has to reach the merge operator as the bytes it names, not as
-/// 29 bytes of pointer.
+/// Resolve one body into the bytes its caller must see: no copy when it is
+/// already the value, an owning slice when a pointer names it.
 fn resolve_value_body(
     version: &Version,
     user_key: &[u8],
@@ -391,12 +380,8 @@ fn resolve_value_body(
     }
 }
 
-/// The length a length-only read must report for a body the table found.
-///
-/// A body that is not a pointer from a table that may hold them is its own
-/// length, and the count the block scan produced is already right. A
-/// pointer's 29 bytes are not: the only way to learn how long the value it
-/// names is, is to read the pointer and ask the record it points at.
+/// The length a length-only read reports: a pointer's 29 bytes are not the
+/// value's length, so the record it names has to be asked.
 fn resolve_value_len(
     cache: &BlockCache,
     version: &Version,
@@ -409,9 +394,8 @@ fn resolve_value_len(
     if !may_hold_pointers || len != blob::BLOB_POINTER_LEN {
         return Ok(len);
     }
-    // The scan that counted 29 bytes declined to take the block, so this
-    // is the one read that pays for the body anyway. It costs a separated
-    // value's pointer and its record's header, never its bytes.
+    // The scan that counted 29 bytes took no block, so this read pays the
+    // pointer and its record's header, never its bytes.
     let body = with_key_scratch(|buf| reader.get(lk, buf, cache))?;
     let LookupResult::Found { value, .. } = body else {
         return Err(blob::corrupt(format!(
@@ -1785,9 +1769,8 @@ impl RegolithEngine {
     /// search, block read and block scan; they differ only in whether
     /// the winning value is handed back as bytes or as a length.
     ///
-    /// The table decides whether its body is a pointer: a separated value
-    /// is resolved here, so a caller of [`crate::Db::get`] never sees the
-    /// 29 bytes a `put` of a large value left in the tree.
+    /// A separated value is resolved here, so a caller of [`crate::Db::get`]
+    /// never sees the pointer a `put` of a large value left in the tree.
     fn probe_file(
         &self,
         reader: &SsTableReader,
@@ -1795,10 +1778,8 @@ impl RegolithEngine {
         materialize: Materialize,
         version: &Version,
     ) -> std::io::Result<LookupResult<PointValue>> {
-        // The table's own record of how it was written, not the current
-        // option: separation turned off after pointers were written still
-        // reads them, and a table written with it off never resolves a
-        // real 29-byte value.
+        // The table's own record of how it was written, not the current option:
+        // pointers written before it was turned off still read back.
         let holds = reader.holds_pointers();
         let user_key = lk.prefixed_user_key();
         with_key_scratch(|buf| match materialize {
@@ -1977,10 +1958,8 @@ impl RegolithEngine {
     /// the first terminator: a value, a deletion, or a covering range
     /// tombstone standing in as one.
     ///
-    /// Every value body is resolved as it is collected, while the source it
-    /// was read from is still in hand: a merge operand or a base value that
-    /// is a blob pointer has to reach the merge operator as the bytes it
-    /// names, not as 29 bytes of pointer.
+    /// Resolved as each body is collected, while the source it came from is
+    /// still in hand: a merge operator must fold bytes, never a pointer.
     fn merge_chain_in_view(&self, lk: &LookupKey, view: &ReadView) -> std::io::Result<MergeChain> {
         use internal_key::VALUE_TYPE_DELETION;
 
@@ -2001,8 +1980,7 @@ impl RegolithEngine {
                         reader.collect_merge_chain(lk, buf, &self.cache, &mut chain)
                     })?,
                 };
-                // A memtable's values were written as they were handed in,
-                // so only a table's bodies can be pointers.
+                // Only a table's bodies can be pointers.
                 let may_hold_pointers = match &source {
                     Source::Memtable(_) => false,
                     Source::Table(reader) => reader.holds_pointers(),
@@ -2019,9 +1997,8 @@ impl RegolithEngine {
                     chain.push((max_rt_seq, VALUE_TYPE_DELETION, DbSlice::empty()));
                     return Ok(ControlFlow::Break(()));
                 }
-                // Only the entries this source added: an earlier source's
-                // resolve would resolve this source's body against the
-                // wrong table's flag.
+                // Only the entries this source added: an earlier one's resolve
+                // would read this body against the wrong table's flag.
                 for entry in chain.iter_mut().skip(start) {
                     entry.2 = resolve_value_body(
                         view.version.as_ref(),
@@ -2239,9 +2216,8 @@ impl RegolithEngine {
                 lk.reset_prefixed(&entry.key, snapshot_seq);
                 match with_key_scratch(|buf| file.reader.get(&lk, buf, &self.cache))? {
                     LookupResult::Found { seq, value } => {
-                        // A batched read hands back the same bytes a
-                        // single-key one does: a body this table wrote as a
-                        // pointer is resolved before it is set down.
+                        // A batched read hands back the same bytes a single-key
+                        // one does, so a pointer is resolved here too.
                         let value = resolve_value_body(
                             version,
                             &entry.key,
