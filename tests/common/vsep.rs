@@ -34,9 +34,9 @@ const NO_AUTO: usize = 1_000_000;
 
 // ---- options -----------------------------------------------------------------------------
 
-/// The ONLY line that differs between #320 and #324.
+/// Turns separation on for a run: the tests resolve the pointers `get` hands back themselves.
 pub fn on(options: Options) -> Options {
-    options.value_separation_for_write_tests(true) // 324: options.value_separation(true)
+    options.value_separation_for_write_tests(true)
 }
 
 pub fn separating(options: Options) -> Options {
@@ -325,7 +325,7 @@ pub fn blob_cuts(j: &Journal, n: usize) -> Vec<Cut> {
             Stage::Before,
         ),
         cut(
-            "inside the first blob append",
+            "after the first blob append, before any sync",
             DieKind::Write,
             ".blob",
             w(writes[0]),
@@ -333,7 +333,7 @@ pub fn blob_cuts(j: &Journal, n: usize) -> Vec<Cut> {
             Stage::Before,
         ),
         cut(
-            "inside a middle blob append",
+            "after a middle blob append, before any sync",
             DieKind::Write,
             ".blob",
             w(writes[writes.len() / 2]),

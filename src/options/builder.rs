@@ -757,6 +757,10 @@ impl Options {
     }
 
     /// Only so tests can write separated values before reads land.
+    ///
+    /// A dependent that enables `unread-value-separation` can call this too, and
+    /// would then get 29-byte pointers back from `get`; the feature is the opt-in
+    /// and it disappears with the read half, when `value_separation` is public.
     #[cfg(feature = "unread-value-separation")]
     #[doc(hidden)]
     #[must_use]

@@ -30,7 +30,7 @@
 \* the rules the existing table machinery already keeps, applied to a second
 \* directory that src/engine/orphan_sweep.rs walks with its own rule.
 \*
-\* THE SEVEN GUARDS, and the invariant each protects.
+\* THE EIGHT GUARDS, and the invariant each protects.
 \*   PointerHasBytes       a durable pointer names a file whose bytes are on
 \*                         disk. RED PointerBeforeFile writes the pointer
 \*                         before the bytes (write.rs's ordering).
@@ -57,8 +57,15 @@
 \*                         Witness NeverRemovesBelowBound proves the other
 \*                         side: a file below the id and named by nothing is
 \*                         still removed, so the guard is not vacuous.
+\*   DirEntriesDurable     a file the manifest names has a durable directory
+\*                         entry, not only durable bytes, so a reopen can
+\*                         find it at all. RED UnsyncedDirEntry publishes a
+\*                         file whose entry never reached the disk.
 \*
-\* THE TWO FIXES THIS STAGE MADE, and where they show here.
+\* THE FIXES THIS STAGE MADE, and where they show here.
+\*   Create now syncs the `blobs` directory on every call, not only on the
+\*   call that made it (write.rs, BlobWriter::create_in), so a file's entry
+\*   reaches the disk before any batch can name the file. DirEntriesDurable.
 \*   Replay now opens every file the manifest names and adds each to the
 \*   version (manifest.rs, after the tables are repaired). Without it the
 \*   replayed version names nothing, every pointer reads as corruption, and
@@ -76,7 +83,12 @@
 \* CORRESPONDENCE. Every action, variable and invariant, and the Rust it
 \* mirrors. Line numbers are at this change.
 \*   Init          Version::new, src/engine/manifest.rs:116
-\*   AppendValue   BlobWriter::append + sync, src/engine/blob/write.rs:103,127
+\*   AppendValue   BlobWriter::append + sync, src/engine/blob/write.rs:109,120
+\*   DurableDirEntry
+\*                 sync_parent_dir of the `blobs` directory, the second one in
+\*                 BlobWriter::create_in, src/engine/blob/write.rs:64; the
+\*                 first (:61) is the create's own entry into the database
+\*                 directory, which the model does not distinguish
 \*   PublishFile   Separation::finish, src/engine/blob/separation.rs:102, then
 \*                 VersionEdit::AddBlobFile in the flush's batch,
 \*                 src/engine/flush.rs:447-453
@@ -113,12 +125,14 @@
 \*                 src/engine/manifest.rs:1710
 \*   swept         the entries the sweep's directory walk saw, before any of
 \*                 them is unlinked, src/engine/orphan_sweep.rs:156
+\*   dirDurable    the entries a sync of the `blobs` directory put on the disk,
+\*                 src/engine/blob/write.rs:64
 \*   replayed      RegolithEngine::open having returned
 \*   NextFileId    Version::next_file_id, src/engine/manifest.rs:103, the
 \*                 value the sweep tests against at orphan_sweep.rs:166
 \*   TypeOK, PointerHasBytes, PointersArePublished, SnapshotFilesKept,
 \*   ReplayKeepsFiles, NoGcDuringCompaction, SweepKeepsNamedFiles,
-\*   SweepKeepsForeignFiles
+\*   SweepKeepsForeignFiles, DirEntriesDurable
 \*                 properties of the state above; none is a separate check in
 \*                 the code, each is the contract the code above must keep.
 \*
@@ -172,6 +186,7 @@
 \*   MC_ValueSeparation_Red_GcDuringCompaction    NoGcDuringCompaction fails.
 \*   MC_ValueSeparation_Red_SweepNamedFile        SweepKeepsNamedFiles fails.
 \*   MC_ValueSeparation_Red_SweepForeignFile      SweepKeepsForeignFiles fails.
+\*   MC_ValueSeparation_Red_UnsyncedDirEntry      DirEntriesDurable fails.
 
 \* Borrow the standard definitions of numbers and finite sets.
 EXTENDS Naturals, FiniteSets
@@ -200,7 +215,7 @@ CONSTANTS
   NextFileId
 
 \* TLC refuses a configuration that names no known bug.
-ASSUME Mutant \in {"none", "PointerBeforeFile", "UnpublishedPointer", "DropUnderSnapshot", "ReplayForgetsFiles", "GcDuringCompaction", "SweepNamedFile", "SweepForeignFile"}
+ASSUME Mutant \in {"none", "PointerBeforeFile", "UnpublishedPointer", "DropUnderSnapshot", "ReplayForgetsFiles", "GcDuringCompaction", "SweepNamedFile", "SweepForeignFile", "UnsyncedDirEntry"}
 
 \* The sweep compares a file's number with this one, so it is a positive
 \* number and not something no file can be below.
@@ -243,12 +258,21 @@ VARIABLES
   \* `sweep_unreferenced_blob_files`, before any of them is unlinked
   \* (src/engine/orphan_sweep.rs:156).
   swept,
+  \* The blob files whose NAME is durable, which is a different thing from
+  \* their bytes: a file's bytes can be synced while the directory entry
+  \* naming it is still only in the OS cache, and a power cut then loses the
+  \* whole file. In the code: the entry that reaches the disk when
+  \* `sync_parent_dir` fsyncs the `blobs` directory
+  \* (src/engine/blob/write.rs:64), which is also the call that makes the
+  \* `blobs` directory's own entry in the database directory durable on the
+  \* path that creates it (src/engine/blob/write.rs:60-61).
+  dirDurable,
   \* TRUE once a power cut has happened and the reopen has replayed the
   \* manifest. In the code: the state RegolithEngine::open returns in.
   replayed
 
 \* Every variable, so a step that changes none of them is a stutter.
-vars == <<onDisk, pointers, manifest, snapFiles, compacting, replayFiles, swept, replayed>>
+vars == <<onDisk, pointers, manifest, snapFiles, compacting, replayFiles, swept, dirDurable, replayed>>
 
 \* Whether any live snapshot's version names blob file f.
 NamedBySnapshot(f) ==
@@ -273,6 +297,8 @@ Init ==
   /\ replayFiles = {}
   \* No power cut has happened, so the sweep's walk saw no directory.
   /\ swept     = {}
+  \* No directory entry naming a blob file has reached the disk.
+  /\ dirDurable = {}
   \* No power cut has happened.
   /\ replayed    = FALSE
 
@@ -290,7 +316,30 @@ AppendValue(f) ==
   \* Its bytes are durable now.
   /\ onDisk' = onDisk \cup {f}
   \* Nothing else changes.
-  /\ UNCHANGED <<pointers, manifest, snapFiles, compacting, replayFiles, swept, replayed>>
+  /\ UNCHANGED <<pointers, manifest, snapFiles, compacting, replayFiles, swept, replayed, dirDurable>>
+
+\* Blob file f's directory entry is made durable: `sync_parent_dir` fsyncs the
+\* `blobs` directory, which is what puts the entry naming f on the disk. The
+\* bytes may already be durable (`AppendValue`) while the name is not. A sync
+\* that fails is not retried: the error propagates out of create_in
+\* (src/engine/blob/write.rs:61) and the create is abandoned, so no batch ever
+\* publishes f and no state of its own needs modelling. Every state here is
+\* one where the sync returned Ok. In the code: the second `sync_parent_dir`
+\* in BlobWriter::create_in (src/engine/blob/write.rs:64).
+DurableDirEntry(f) ==
+  \* When: no power cut has happened yet,
+  /\ ~replayed
+  \* and f is a blob file of this run,
+  /\ f \in Files
+  \* and its entry is not durable yet.
+  /\ f \notin dirDurable
+  \* The first such sync of the run also creates the `blobs` directory, whose
+  \* own entry in the database directory is then durable as well; the model
+  \* tracks file entries only, so that is this same step. The mutant
+  \* "UnsyncedDirEntry" skips it and publishes the file anyway.
+  /\ dirDurable' = dirDurable \cup {f}
+  \* Nothing else changes.
+  /\ UNCHANGED <<onDisk, pointers, manifest, snapFiles, compacting, replayFiles, swept, replayed>>
 
 \* Blob file f is sealed, finished and published: its manifest record is
 \* synced, so the manifest names it and a replayed version reopens it. In the
@@ -305,10 +354,16 @@ PublishFile(f) ==
   /\ f \in onDisk
   \* and the manifest does not name it yet.
   /\ f \notin manifest
+  \* and, in the design, the directory entry naming it has reached the disk, so
+  \* a power cut cannot take a file the manifest names away. The mutant
+  \* "UnsyncedDirEntry" publishes on synced bytes alone, which is the
+  \* file-synced directory-unsynced window a `kill -9` hides and a power cut
+  \* does not.
+  /\ (Mutant = "UnsyncedDirEntry" \/ f \in dirDurable)
   \* The manifest names it.
   /\ manifest' = manifest \cup {f}
   \* Nothing else changes.
-  /\ UNCHANGED <<onDisk, pointers, snapFiles, compacting, replayFiles, swept, replayed>>
+  /\ UNCHANGED <<onDisk, pointers, snapFiles, compacting, replayFiles, swept, replayed, dirDurable>>
 
 \* A durable table record carrying a pointer to a record in blob file f is
 \* published: some key's value now lives in f, and a reopen will look it up
@@ -331,7 +386,7 @@ WritePointer(f) ==
   \* A durable table record names it.
   /\ pointers' = pointers \cup {f}
   \* Nothing else changes.
-  /\ UNCHANGED <<onDisk, manifest, snapFiles, compacting, replayFiles, swept, replayed>>
+  /\ UNCHANGED <<onDisk, manifest, snapFiles, compacting, replayFiles, swept, replayed, dirDurable>>
 
 \* A reader pins a version. Every blob file the version names is now held
 \* open by that reader, so its bytes stay readable however the manifest moves
@@ -352,7 +407,7 @@ TakeSnapshot(s) ==
   \* It names the blob files the manifest names now.
   /\ snapFiles' = [snapFiles EXCEPT ![s] = manifest]
   \* Nothing else changes.
-  /\ UNCHANGED <<onDisk, pointers, manifest, compacting, replayFiles, swept, replayed>>
+  /\ UNCHANGED <<onDisk, pointers, manifest, compacting, replayFiles, swept, replayed, dirDurable>>
 
 \* The reader holding snapshot s goes away, so s names nothing and stops
 \* keeping any blob file alive.
@@ -366,7 +421,7 @@ DropSnapshot(s) ==
   \* It names nothing now.
   /\ snapFiles' = [snapFiles EXCEPT ![s] = {}]
   \* Nothing else changes.
-  /\ UNCHANGED <<onDisk, pointers, manifest, compacting, replayFiles, swept, replayed>>
+  /\ UNCHANGED <<onDisk, pointers, manifest, compacting, replayFiles, swept, replayed, dirDurable>>
 
 \* A compaction begins and reads blob file f: the tables it is rewriting hold
 \* records in f, so it needs f's bytes and f's name until it is done.
@@ -380,7 +435,7 @@ StartCompaction(f) ==
   \* A compaction reads it.
   /\ compacting' = compacting \cup {f}
   \* Nothing else changes.
-  /\ UNCHANGED <<onDisk, pointers, manifest, snapFiles, replayFiles, swept, replayed>>
+  /\ UNCHANGED <<onDisk, pointers, manifest, snapFiles, replayFiles, swept, replayed, dirDurable>>
 
 \* The compaction finishes: it no longer reads f.
 EndCompaction(f) ==
@@ -391,7 +446,7 @@ EndCompaction(f) ==
   \* It no longer does.
   /\ compacting' = compacting \ {f}
   \* Nothing else changes.
-  /\ UNCHANGED <<onDisk, pointers, manifest, snapFiles, replayFiles, swept, replayed>>
+  /\ UNCHANGED <<onDisk, pointers, manifest, snapFiles, replayFiles, swept, replayed, dirDurable>>
 
 \* The last table naming a record in blob file f is compacted away, so no key
 \* the tree can reach points into f any more. Its bytes are then dead.
@@ -403,7 +458,7 @@ DropPointers(f) ==
   \* No durable record names it now.
   /\ pointers' = pointers \ {f}
   \* Nothing else changes.
-  /\ UNCHANGED <<onDisk, manifest, snapFiles, compacting, replayFiles, swept, replayed>>
+  /\ UNCHANGED <<onDisk, manifest, snapFiles, compacting, replayFiles, swept, replayed, dirDurable>>
 
 \* The collector drops blob file f: the manifest stops naming it. This is
 \* NOT the sweep that runs at open. It is manifest-based collection, whose
@@ -434,7 +489,7 @@ CollectFile(f) ==
   \* The manifest stops naming it.
   /\ manifest' = manifest \ {f}
   \* Nothing else changes.
-  /\ UNCHANGED <<onDisk, pointers, snapFiles, compacting, replayFiles, swept, replayed>>
+  /\ UNCHANGED <<onDisk, pointers, snapFiles, compacting, replayFiles, swept, replayed, dirDurable>>
 
 \* The open-time orphan sweep removes blob file f from the disk. This is
 \* `sweep_unreferenced_blob_files` (src/engine/orphan_sweep.rs:120), called
@@ -466,7 +521,7 @@ SweepFile(f) ==
   \* Nothing else changes: the sweep writes no manifest edit, and it runs
   \* before any reader exists, so no snapshot, compaction or pointer moves and
   \* the reopen stays done.
-  /\ UNCHANGED <<pointers, manifest, snapFiles, compacting, replayFiles, swept, replayed>>
+  /\ UNCHANGED <<pointers, manifest, snapFiles, compacting, replayFiles, swept, replayed, dirDurable>>
 
 \* A power cut, then a reopen: the manifest is replayed and the version it
 \* builds is what a reader starts from. The design opens every blob file the
@@ -482,13 +537,20 @@ Replay ==
   /\ swept' = onDisk
   \* The reopen has happened.
   /\ replayed' = TRUE
-  \* Nothing else changes.
-  /\ UNCHANGED <<onDisk, pointers, manifest, snapFiles, compacting>>
+  \* A cut loses only the directory entries that never reached the disk, so the
+  \* entries that did reach it are what the reopen finds, and it keeps them:
+  \* dirDurable is what survived the cut, not something the reopen rebuilds.
+  \* Nothing else changes: the surviving bytes, the pointers, the manifest, the
+  \* snapshots, the compactions and those directory entries all stay as they
+  \* were. The sweep that follows is SweepFile's own step.
+  /\ UNCHANGED <<onDisk, pointers, manifest, snapFiles, compacting, dirDurable>>
 
 \* Every step the system can take.
 Next ==
   \* A value is appended to a blob file,
   \/ \E f \in Files : AppendValue(f)
+  \* or the directory entry naming one is made durable,
+  \/ \E f \in Files : DurableDirEntry(f)
   \* or a sealed file is published,
   \/ \E f \in Files : PublishFile(f)
   \* or a pointer to a record in one becomes durable,
@@ -532,6 +594,8 @@ TypeOK ==
   /\ \A s \in Snaps : snapFiles[s] \subseteq Files
   \* The directory the walk saw holds only blob files of this run.
   /\ swept \subseteq Files
+  \* Every file whose name is durable is a blob file of this run.
+  /\ dirDurable \subseteq Files
   \* A yes or a no.
   /\ replayed \in BOOLEAN
 
@@ -619,6 +683,25 @@ SweepKeepsForeignFiles ==
   \/ ~replayed
   \* or every file the walk saw at or above that id is still on disk.
   \/ { f \in swept : f >= NextFileId } \subseteq onDisk
+
+\* THE EIGHTH GUARD. A file the manifest names has a durable directory entry,
+\* so a reopen can find it at all: synced bytes are not reachable bytes. A
+\* file's bytes can reach the disk while the directory entry that names it is
+\* still in the OS cache, and a power cut then leaves the manifest naming a
+\* file no directory holds. Example ruled out: blob file 1 is created, its
+\* bytes are synced, the flush's batch naming it becomes durable, the power
+\* fails, and the reopen refuses to open because blob file 1 is gone.
+\* The program needs this because the entry is only made durable by a sync of
+\* the `blobs` directory, which nothing but BlobWriter::create_in does
+\* (src/engine/blob/write.rs:64).
+DirEntriesDurable ==
+  \* Either no power cut has happened yet,
+  \/ ~replayed
+  \* or every blob file the manifest names still has its directory entry on
+  \* the disk. Only the cut can lose one, and it loses only the entries that
+  \* never reached the disk before it; the sweep runs after and cannot take an
+  \* entry away.
+  \/ manifest \subseteq dirDurable
 
 \* The witness for the OTHER side of that boundary, which the guard must not
 \* make vacuous: a file BELOW the id and named by no replayed version IS the

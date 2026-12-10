@@ -1625,6 +1625,7 @@ tla:
     check MC_ValueSeparation_Red_GcDuringCompaction    RED NoGcDuringCompaction
     check MC_ValueSeparation_Red_SweepNamedFile        RED SweepKeepsNamedFiles
     check MC_ValueSeparation_Red_SweepForeignFile      RED SweepKeepsForeignFiles
+    check MC_ValueSeparation_Red_UnsyncedDirEntry      RED DirEntriesDurable
     wait
     rm -rf ./*_TTrace_*.tla ./*_TTrace_*.bin
     cat "$results"/*.out
