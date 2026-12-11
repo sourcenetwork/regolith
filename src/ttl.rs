@@ -121,6 +121,10 @@ impl DbWithTtl {
             ));
         }
         let merge_operator = opts.merge_operator.take();
+        // This wrapper keeps every write of a merged key apart, each with its
+        // own time, and folds them only when the key is read: folding a run
+        // here would lose each write's time. See the type's "Merges" section.
+        opts.memtable_merge_fold = None;
         opts.compaction_filter = Some(Arc::new(TtlCompactionFilter {
             ttl_seconds,
             env: Arc::clone(&env),
@@ -748,5 +752,67 @@ mod tests {
         assert_eq!(filter.filter(0, b"k", &ancient), CompactionDecision::Remove);
         let fresh = stamp(b"v", now_seconds());
         assert_eq!(filter.filter(0, b"k", &fresh), CompactionDecision::Keep);
+    }
+}
+
+#[cfg(test)]
+mod fold_tests {
+    use std::sync::Arc;
+
+    use tempfile::TempDir;
+
+    use super::*;
+    use crate::MergeOperator;
+    use crate::column_family::{DEFAULT_CF_ID, prefix_key};
+
+    /// Concatenates its operands, oldest first, so a fold in the wrong order
+    /// would show.
+    struct Chain;
+
+    impl MergeOperator for Chain {
+        fn name(&self) -> &'static str {
+            "chain"
+        }
+
+        fn full_merge(
+            &self,
+            _key: &[u8],
+            base: Option<&[u8]>,
+            operands: &[&[u8]],
+        ) -> Option<Vec<u8>> {
+            let mut out = base.map(<[u8]>::to_vec).unwrap_or_default();
+            for operand in operands {
+                out.extend_from_slice(operand);
+            }
+            Some(out)
+        }
+
+        fn partial_merge(&self, _key: &[u8], left: &[u8], right: &[u8]) -> Option<Vec<u8>> {
+            Some([left, right].concat())
+        }
+    }
+
+    #[test]
+    fn a_ttl_database_never_folds_a_merged_key() {
+        let dir = TempDir::new().unwrap();
+        // Folding is on for the options this wrapper is opened with; it must
+        // turn it off, because each write of a merged key keeps its own time
+        // and only a read may fold them.
+        let db = DbWithTtl::open(
+            dir.path(),
+            Options::default()
+                .merge_operator(Some(Arc::new(Chain)))
+                .memtable_merge_fold(std::num::NonZeroUsize::new(2)),
+            3600,
+        )
+        .unwrap();
+        let key = prefix_key(DEFAULT_CF_ID, b"k");
+        db.inner().merge(b"k", b"a").unwrap();
+        db.inner().merge(b"k", b"b").unwrap();
+        db.inner().merge(b"k", b"c").unwrap();
+        assert!(
+            !db.inner().engine().memtable_has_fold(&key),
+            "a TTL database must never fold a key's operands"
+        );
     }
 }
