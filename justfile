@@ -554,6 +554,30 @@ tla:
     check MC_BatchMergeFold_Red_Boundary              RED INV_Reads
     check MC_BatchMergeFold_Red_Size                  RED INV_Size
     check MC_BatchMergeFold_Red_Parts                 RED INV_Parts
+    # A hot key's operands folded where the memtable holds them (#323): a
+    # read at or above the fold's sequence takes it and skips the operands
+    # under it, a read below sees them, and a commit check sees the operand.
+    # The actors are concurrent: a commit decides, threads apply out of
+    # sequence order, the read horizon publishes an applied prefix, a reader
+    # records a fold at or below it, and an open replays with no fold held.
+    # Each Reaches row is a witness that its GREEN run gets somewhere: a fold
+    # placed, an apply landing out of order, a fold evicted. AbovePublished
+    # is a fold recorded before its sequence was published, LowTooHigh one
+    # whose low hides a base a range delete covers; both break INV_Reads.
+    spec=MemTableFold
+    check MC_MemTableFold_Green_Value                 GREEN
+    check MC_MemTableFold_Green_Operand               GREEN
+    check MC_MemTableFold_Green_ReachesValueFold      RED NeverFolds
+    check MC_MemTableFold_Green_ReachesOperandFold    RED NeverFolds
+    check MC_MemTableFold_Green_ReachesLateApply      RED InOrderApplies
+    check MC_MemTableFold_Green_ReachesEviction       RED Evicted
+    check MC_MemTableFold_Red_Below                   RED INV_Reads
+    check MC_MemTableFold_Red_Double                  RED INV_Reads
+    check MC_MemTableFold_Red_Operand                 RED INV_Reads
+    check MC_MemTableFold_Red_Tombstone               RED INV_Reads
+    check MC_MemTableFold_Red_LowTooHigh              RED INV_Reads
+    check MC_MemTableFold_Red_AbovePublished          RED INV_Reads
+    check MC_MemTableFold_Red_NoValidation            RED INV_Validation
     spec=RepeatableRead
     check MC_DefraLevel_Green_Heads                    GREEN
     check MC_DefraLevel_Green_Counters                 GREEN

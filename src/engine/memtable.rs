@@ -8,6 +8,7 @@
 //! node (header, tower, internal key, value, rounded to alignment)
 //! rather than only the key and value payload the old counter measured.
 
+use std::num::NonZeroUsize;
 use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
@@ -21,14 +22,20 @@ use super::lookup_key::LookupKey;
 use super::range_tombstone::RangeTombstone;
 use super::skiplist::{ArenaSkipList, InsertHint, NodeRef};
 use crate::DbSlice;
+use crate::options::MergeOperator;
 use crate::sync::internal::Arc;
+
+/// The operator's own handle, which outlives no loom model: the caller's
+/// `Arc`, as the options hold it.
+use std::sync::Arc as OperatorArc;
 use tombstones::TombstoneLog;
 /// Test seam: what this thread's appends of range tombstones have cost
 /// since the last call, as (indexes built, slots looked at for a duplicate).
 #[cfg(all(test, not(loom)))]
 pub(crate) use tombstones::work_since_last_call as range_tombstone_work;
 
-mod key_walk;
+pub(crate) mod fold;
+pub(crate) mod key_walk;
 mod tombstones;
 
 /// Everything a memtable needs to build its arena: the engine-wide chunk
@@ -42,6 +49,12 @@ pub(crate) struct MemTableConfig {
     pool: Arc<ChunkPool>,
     budget: usize,
     profile: ArenaProfile,
+    /// The operands one fold covers, when folding is on at all.
+    fold_operands: Option<NonZeroUsize>,
+    /// The caller's operator, which computes a fold. `None` with folding on
+    /// is a configuration no open produces; it folds nothing, as an operator
+    /// that declines does.
+    merge_operator: Option<OperatorArc<dyn MergeOperator>>,
 }
 
 impl MemTableConfig {
@@ -59,7 +72,22 @@ impl MemTableConfig {
             )),
             budget: write_buffer_size,
             profile,
+            fold_operands: None,
+            merge_operator: None,
         }
+    }
+
+    /// Fold a hot key's merge operands in the memtable it holds them in, one
+    /// fold per `operands` operands of a key, with `operator` computing them.
+    /// See `memtable::fold`.
+    pub(crate) fn fold_merges(
+        mut self,
+        operands: Option<NonZeroUsize>,
+        operator: Option<OperatorArc<dyn MergeOperator>>,
+    ) -> Self {
+        self.fold_operands = operands;
+        self.merge_operator = operator;
+        self
     }
 
     /// Bytes currently parked in the recycling pool, and the bound it
@@ -109,6 +137,12 @@ pub(crate) struct MemTable {
     /// caller's log would delete the only durable copy of a memtable
     /// nobody has flushed yet. A crash then loses every write in it.
     sealed_wal: OnceLock<PathBuf>,
+    /// The folds this memtable holds over its own hot keys' operands, and
+    /// the settings that decide them. See [`memtable::fold`].
+    folds: fold::FoldIndex,
+    /// The operands one fold covers, and the operator computing it. `None`
+    /// when this memtable folds nothing: no operator, or folding off.
+    fold_settings: Option<(NonZeroUsize, OperatorArc<dyn MergeOperator>)>,
     /// The highest sequence number this memtable can contain, recorded
     /// when it is sealed.
     ///
@@ -143,6 +177,8 @@ impl MemTable {
         Ok(Self {
             list,
             range_tombstones: TombstoneLog::new(),
+            folds: fold::FoldIndex::new(),
+            fold_settings: config.fold_operands.zip(config.merge_operator.clone()),
             sealed_wal: OnceLock::new(),
             sealed_seq: OnceLock::new(),
         })
@@ -187,6 +223,10 @@ impl MemTable {
     }
 
     /// Insert a key-value pair with the given sequence number.
+    ///
+    /// Nothing here folds, walks a run or looks a fold up: a fold is recorded
+    /// by a reader ([`fold`]), so a write inserts its entry and returns, as it
+    /// did before this index existed.
     pub(crate) fn put(&self, key: &[u8], value: &[u8], seq: u64) {
         self.list.insert(key, seq, VALUE_TYPE_VALUE, value);
     }
@@ -198,9 +238,157 @@ impl MemTable {
 
     /// Insert a merge operand for the given key. The operand will
     /// be combined with any older base value (or other operands) at
-    /// read time via the configured [`crate::MergeOperator`].
+    /// read time via the configured [`crate::MergeOperator`], which a reader
+    /// may also fold it into. See [`fold`].
     pub(crate) fn merge(&self, key: &[u8], operand: &[u8], seq: u64) {
         self.list.insert(key, seq, VALUE_TYPE_MERGE, operand);
+    }
+
+    /// Heap bytes the folds hold, which the pipeline's per-commit count of
+    /// applied operations never sees: that count bounds the *entries* one
+    /// batch adds, and a fold is a separate buffer a later batch's apply
+    /// allocates. The rotation check adds these to the count so a memtable
+    /// whose folds push it past `write_buffer_size` is sealed on time.
+    pub(crate) fn fold_bytes(&self) -> usize {
+        self.folds.bytes()
+    }
+
+    /// The newest fold this memtable holds for `user_key` at or below
+    /// `snapshot_seq`, if a range tombstone this memtable holds does not
+    /// reach into it. See [`Self::fold_at_or_below_hidden`].
+    #[cfg(test)]
+    pub(crate) fn fold_at_or_below(
+        &self,
+        user_key: &[u8],
+        snapshot_seq: u64,
+    ) -> Option<fold::Fold> {
+        let hidden = self.covering_range_tombstone_seq(user_key, snapshot_seq);
+        self.fold_at_or_below_hidden(user_key, snapshot_seq, hidden)
+    }
+
+    /// The newest fold this memtable holds for `user_key` at or below
+    /// `snapshot_seq`, if any. A read takes the fold in place of the key's
+    /// entries at or below its sequence.
+    ///
+    /// `hidden` is the newest sequence of a range tombstone covering the key
+    /// that the read can see, across every source; this memtable's own is
+    /// added here. A tombstone hides entries at or below its sequence, so it
+    /// reaches into a fold whose bytes hold one, and a snapshot it reaches
+    /// into takes no fold: the read walks the operands instead, which hide
+    /// exactly what the tombstone hides. That covers a tombstone recorded
+    /// after the fold was, which is why the check is here and not only where
+    /// a fold is made.
+    #[inline]
+    pub(crate) fn fold_at_or_below_hidden(
+        &self,
+        user_key: &[u8],
+        snapshot_seq: u64,
+        hidden: u64,
+    ) -> Option<fold::Fold> {
+        // One load on a memtable that never folded, and none of the rest,
+        // which is every read of every memtable without a hot key.
+        if self.folds.is_empty() {
+            return None;
+        }
+        let fold = self.folds.at_or_below(user_key, snapshot_seq)?;
+        let covered = hidden.max(self.covering_range_tombstone_seq(user_key, snapshot_seq));
+        fold.survives(covered).then_some(fold)
+    }
+
+    /// Fold `lk`'s run of merge operands above the key's newest fold here, if
+    /// that run holds as many operands as a fold covers.
+    ///
+    /// Called by a read that walked at least that many operands, which is the
+    /// only read that pays: a read of a key with no fold and a short run
+    /// never reaches here. The walk repeats what the read did - at most the
+    /// run's operands and the entry under them, or the fold it builds on -
+    /// and builds one fold.
+    ///
+    /// `published_seq` is the published sequence the read observed. A fold's
+    /// bytes are computed from the entries under it, an entry at or below the
+    /// published sequence is applied before it is published and never handed
+    /// out again, so a fold recorded at a snapshot at or below it covers
+    /// entries that cannot change. Above it a write may still land, and the
+    /// fold would be stale with nothing on the apply path to notice, so no
+    /// fold is recorded there: the run folds on a later read.
+    pub(crate) fn fold_long_run(
+        &self,
+        lk: &LookupKey,
+        hidden: u64,
+        published_seq: u64,
+    ) -> Option<fold::Fold> {
+        let (operands, operator) = self.fold_settings.as_ref()?;
+        if lk.snapshot_seq() > published_seq {
+            return None;
+        }
+        let key = lk.prefixed_user_key();
+        let snapshot = lk.snapshot_seq();
+        // The key's newest fold this read may build on. It is a fold's own
+        // bytes under the new one, and a read at a snapshot the previous fold
+        // answers never gets here.
+        let previous = self.folds.at_or_below(key, snapshot);
+        let floor = previous.as_ref().map_or(0, |fold| fold.seq);
+        // The run's operands, newest first, and the entry it builds on, all
+        // held by their arena arcs for as long as the fold computes. Read by
+        // `scan_key`, which stops at the snapshot and reads nodes in place.
+        let mut values: Vec<(u64, DbSlice)> = Vec::new();
+        let mut base: Option<(u64, u8, DbSlice)> = None;
+        self.scan_key(lk, |node, seq, value_type| {
+            // The previous fold: the run above it is what may fold.
+            if seq <= floor {
+                return ControlFlow::Break(());
+            }
+            if value_type != VALUE_TYPE_MERGE {
+                base = Some((seq, value_type, self.value_slice(&node)));
+                return ControlFlow::Break(());
+            }
+            values.push((seq, self.value_slice(&node)));
+            ControlFlow::Continue(())
+        });
+        if values.len() < operands.get() {
+            return None;
+        }
+        let low = base
+            .as_ref()
+            .map(|(seq, _, _)| *seq)
+            .or_else(|| previous.as_ref().map(|fold| fold.low))
+            .unwrap_or_else(|| values.last().map_or(0, |(seq, _)| *seq));
+        // A tombstone reaching into the run hides an entry the fold's bytes
+        // would hold, so no read at a snapshot it is visible at could serve
+        // it. Recording it would spend an operator call and a buffer on bytes
+        // no read may use.
+        let covered = hidden.max(self.covering_range_tombstone_seq(key, snapshot));
+        if covered >= low {
+            return None;
+        }
+        let run = fold::Run {
+            operands: values
+                .iter()
+                .map(|(seq, value)| (*seq, value.as_slice()))
+                .collect(),
+            base: match (&base, previous) {
+                (Some((seq, VALUE_TYPE_VALUE, bytes)), _) => fold::RunBase::Value {
+                    seq: *seq,
+                    bytes: bytes.as_slice(),
+                },
+                (Some((seq, _, _)), _) => fold::RunBase::Deleted { seq: *seq },
+                (None, Some(previous)) => fold::RunBase::Fold(previous),
+                (None, None) => fold::RunBase::End,
+            },
+        };
+        let seq = run.newest_seq()?;
+        // A panic leaves the operands as they are, and the read that ran it
+        // still reads them: the fold is a cost bound, not a correctness step,
+        // so nothing latches and nothing fails.
+        let folded = {
+            let _fold = super::callback::InFold::enter();
+            super::callback::contain("MergeOperator", || run.fold(operator.as_ref(), key, seq))
+                .unwrap_or_default()
+        };
+        let folded = folded?;
+        debug_assert_eq!(folded.low, low);
+        self.folds.record(key, folded.clone());
+        Some(folded)
     }
 
     /// A hint for a run of writes in key order; see
@@ -255,6 +443,21 @@ impl MemTable {
     /// log holds and for the ones an open copies out of the tables it moved.
     pub(crate) fn delete_ranges(&self, batch: Vec<RangeTombstone>) {
         self.range_tombstones.extend(batch);
+    }
+
+    /// Whether this memtable holds any fold at all. One relaxed load, the
+    /// gate a reader takes before it looks a key's fold up: a memtable that
+    /// never folded - every memtable with folding off, and every one whose
+    /// keys have not merged enough yet - answers `false`, and the reader
+    /// takes the plain entry path with no lookup, no buffer and no extra
+    /// branch per key.
+    ///
+    /// A hint, like the count behind it: `false` costs a read the fold it
+    /// could have served, never an answer, and it is false only until the
+    /// first fold is recorded.
+    #[inline]
+    pub(crate) fn has_folds(&self) -> bool {
+        !self.folds.is_empty()
     }
 
     /// Whether this memtable holds any range tombstone. One acquire load.
@@ -505,7 +708,7 @@ impl MemTable {
     /// memtable's true resident cost only by the unused tail of the
     /// newest chunk; [`MemTable::reserved_size`] is that exact figure.
     pub(crate) fn approximate_size(&self) -> usize {
-        self.list.arena().used_bytes() + self.range_tombstones.bytes()
+        self.list.arena().used_bytes() + self.range_tombstones.bytes() + self.folds.bytes()
     }
 
     /// Most arena bytes one `(key, value)` entry can add to a memtable.
@@ -520,7 +723,7 @@ impl MemTable {
     /// Bytes this memtable actually took from the global allocator: the
     /// sum of its arena chunk sizes, plus the range-tombstone heap.
     pub(crate) fn reserved_size(&self) -> usize {
-        self.list.arena().reserved_bytes() + self.range_tombstones.bytes()
+        self.list.arena().reserved_bytes() + self.range_tombstones.bytes() + self.folds.bytes()
     }
 
     pub(crate) fn is_empty(&self) -> bool {

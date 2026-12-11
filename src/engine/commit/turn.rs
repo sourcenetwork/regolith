@@ -91,7 +91,11 @@ impl RegolithEngine {
     /// from `after`: the memtable's counted bytes reached the write buffer
     /// size, and the slot may write.
     pub(super) fn turn_is_due(&self, desc: &Descriptor, after: &After) -> bool {
-        after.mem_used >= self.options.write_buffer_size
+        // `mem_used` bounds the entries the applied operations added; the
+        // folds they made are separate buffers it never counted, so they are
+        // added here. A memtable with no fold reads one count and adds zero.
+        let used = after.mem_used.saturating_add(after.memtable.fold_bytes());
+        used >= self.options.write_buffer_size
             && !after.closed
             && matches!(desc.work, Work::Request(_) | Work::Allocate { .. })
     }

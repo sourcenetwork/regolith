@@ -75,6 +75,7 @@ use super::internal_key::{
 use super::lookup_key::LookupKey;
 use super::manifest::Version;
 use super::memtable::MemTable;
+use super::memtable::fold;
 use super::merge_call::apply_merge;
 use super::prefix_call::PrefixProbe;
 use super::range_tombstone::{RangeTombstone, RangeTombstoneSet};
@@ -244,41 +245,337 @@ impl LevelIter {
 struct MemtableLevelIter {
     mt: Arc<MemTable>,
     curr: Option<(DbSlice, DbSlice)>,
+    /// Whether the memtable held a fold when this scan started. A memtable
+    /// with no fold takes the plain entry path, which is what a scan over a
+    /// database that never folded pays: one relaxed load here, and none of
+    /// the plan, buffer or lookup work below (`#323`'s scan regression).
+    ///
+    /// Sampled once, at the start of the scan, and never raised: a fold
+    /// recorded by a concurrent read mid-scan is not served by this scan,
+    /// which reads the operands instead - the same answer at the cost the
+    /// scan was already paying.
+    folded: bool,
+    /// The sequence a scan reads at: a fold above it is not this scan's.
+    snapshot_seq: u64,
+    /// Every range tombstone the iterator must honor, from every source. A
+    /// tombstone reaching into a fold hides entries its bytes hold, so the
+    /// fold is not served while one covers the key. Shared with the
+    /// iterator's own visibility checks, not copied.
+    tombstones: Arc<RangeTombstoneSet>,
+    /// The user key `curr` is on, kept for the next step's bound. Reused, so
+    /// a step over a memtable with no fold allocates nothing.
+    key: Vec<u8>,
+    /// The user key `plan` was decided for.
+    plan_key: Vec<u8>,
+    /// The fold this scan serves for `plan_key`, `None` when it serves none.
+    /// Decided at the key's first entry and kept until the cursor moves to
+    /// another key, so a fold recorded mid-scan can never be served after the
+    /// operands above it were walked - which would apply those operands
+    /// twice.
+    plan: Option<fold::Fold>,
+    /// Whether `plan` holds the decision for `plan_key`.
+    planned: bool,
+    /// Whether `plan`'s fold has been served in place of the entries it
+    /// covers. The fold sits *before* the operand at its own sequence, so a
+    /// seek can land inside the run it covers without having served it; this
+    /// is what keeps the fold served once and the covered entries dropped.
+    served: bool,
+    /// The bound of the step in progress. Reused, so a step allocates
+    /// nothing.
+    bound: Vec<u8>,
+    /// The bound a step in progress rewrites as it skips covered entries.
+    /// Reused, and separate from `bound`: a step receives `bound` by
+    /// reference and shifts its own copy, so neither allocates.
+    after: Vec<u8>,
 }
 
 impl MemtableLevelIter {
-    fn new(mt: Arc<MemTable>) -> Self {
-        Self { mt, curr: None }
+    fn new(mt: Arc<MemTable>, snapshot_seq: u64, tombstones: Arc<RangeTombstoneSet>) -> Self {
+        let folded = mt.has_folds();
+        Self {
+            mt,
+            curr: None,
+            folded,
+            snapshot_seq,
+            tombstones,
+            key: Vec::new(),
+            plan_key: Vec::new(),
+            plan: None,
+            planned: false,
+            served: false,
+            bound: Vec::new(),
+            after: Vec::new(),
+        }
+    }
+
+    /// Forget the key's plan: called by a seek, and by a step onto another
+    /// key.
+    #[inline]
+    fn reset_plan(&mut self) {
+        self.planned = false;
+        self.served = false;
     }
 
     fn seek_to_first(&mut self) {
-        self.curr = self.mt.first_slice_from(Bound::Unbounded);
+        // No fold held: the plain seek, and nothing else.
+        if !self.folded {
+            self.curr = self.mt.first_slice_from(Bound::Unbounded);
+            return;
+        }
+        self.reset_plan();
+        self.step_forward(None);
     }
 
     fn seek_to_last(&mut self) {
-        self.curr = self.mt.last_slice_before(Bound::Unbounded);
+        if !self.folded {
+            self.curr = self.mt.last_slice_before(Bound::Unbounded);
+            return;
+        }
+        self.reset_plan();
+        self.step_backward(None);
     }
 
     fn seek(&mut self, target: &[u8]) {
-        self.curr = self.mt.first_slice_from(Bound::Included(target));
+        if !self.folded {
+            self.curr = self.mt.first_slice_from(Bound::Included(target));
+            return;
+        }
+        self.reset_plan();
+        self.step_forward(Some((target, true)));
     }
 
     fn seek_for_prev(&mut self, target: &[u8]) {
-        self.curr = self.mt.last_slice_before(Bound::Included(target));
+        if !self.folded {
+            self.curr = self.mt.last_slice_before(Bound::Included(target));
+            return;
+        }
+        self.reset_plan();
+        self.step_backward(Some((target, true)));
     }
 
     fn advance(&mut self) {
-        let Some((key, _)) = self.curr.take() else {
+        // No fold held: the plain step past the entry, which borrows the
+        // key `curr` already holds and copies nothing.
+        if !self.folded {
+            let Some((key, _)) = self.curr.take() else {
+                return;
+            };
+            self.curr = self.mt.first_slice_from(Bound::Excluded(key.as_slice()));
+            return;
+        }
+        // A forward step from a served fold skips the rest of its key: every
+        // entry at or below the fold is in its bytes.
+        if self.served && self.copy_curr_user_key() {
+            self.step_past_key();
+            return;
+        }
+        // The entry's own internal key is the exact bound to step past, and
+        // it is already in `curr`: the step needs no copy.
+        let mut bound = std::mem::take(&mut self.bound);
+        bound.clear();
+        let Some((entry_key, _)) = self.curr.as_ref() else {
+            self.bound = bound;
             return;
         };
-        self.curr = self.mt.first_slice_from(Bound::Excluded(key.as_slice()));
+        bound.extend_from_slice(entry_key.as_slice());
+        self.step_forward(Some((&bound, false)));
+        self.bound = bound;
     }
 
     fn advance_backward(&mut self) {
-        let Some((key, _)) = self.curr.take() else {
+        if !self.folded {
+            let Some((key, _)) = self.curr.take() else {
+                return;
+            };
+            self.curr = self.mt.last_slice_before(Bound::Excluded(key.as_slice()));
+            return;
+        }
+        // Reverse, the fold comes after the entries it covers and before the
+        // operands above it: the last entry strictly below the fold's own key
+        // is the newest of those. The key is the one `curr` already holds.
+        let mut bound = std::mem::take(&mut self.bound);
+        bound.clear();
+        let Some((entry_key, _)) = self.curr.as_ref() else {
+            self.bound = bound;
             return;
         };
-        self.curr = self.mt.last_slice_before(Bound::Excluded(key.as_slice()));
+        bound.extend_from_slice(entry_key.as_slice());
+        self.step_backward(Some((&bound, false)));
+        self.bound = bound;
+    }
+
+    /// Copy the user key `curr` is on into `self.key`. Allocates nothing once
+    /// the buffer has grown to the widest key the scan met.
+    #[inline]
+    fn copy_curr_user_key(&mut self) -> bool {
+        let Some((entry_key, _)) = self.curr.as_ref() else {
+            return false;
+        };
+        let user_key = decode_internal_key(entry_key.as_slice()).0;
+        self.key.clear();
+        self.key.extend_from_slice(user_key);
+        true
+    }
+
+    /// Step forward past every version of the key in `self.key`, which a
+    /// served fold stands for whole.
+    fn step_past_key(&mut self) {
+        let mut bound = std::mem::take(&mut self.bound);
+        bound.clear();
+        bound.extend_from_slice(&self.key);
+        bound.extend_from_slice(&[0xff; INTERNAL_KEY_SUFFIX_LEN]);
+        self.step_forward(Some((&bound, true)));
+        self.bound = bound;
+    }
+
+    /// The fold this cursor uses for the key in `self.key`, or `None`.
+    ///
+    /// The fold is decided at the key's first entry of this scan and kept
+    /// until the cursor moves to another key. It answers only when it sits at
+    /// or after the step's `from` in the step's direction: a seek can land
+    /// below it, and serving it there would hand out a newer state than the
+    /// seek asked for.
+    fn fold_of(&mut self, seq: u64, from: Option<&[u8]>, forward: bool) -> Option<fold::Fold> {
+        if !self.planned || self.plan_key.as_slice() != self.key.as_slice() {
+            let held = self
+                .mt
+                .fold_at_or_below_hidden(&self.key, self.snapshot_seq, self.hidden());
+            let usable = held.filter(|fold| {
+                from.is_none_or(|from| {
+                    let ordering = compare_internal_keys(fold.internal.as_slice(), from);
+                    if forward {
+                        ordering.is_ge()
+                    } else {
+                        ordering.is_le()
+                    }
+                })
+            });
+            self.plan = usable;
+            self.plan_key.clear();
+            self.plan_key.extend_from_slice(&self.key);
+            self.planned = true;
+            self.served = false;
+        }
+        let fold = self.plan.as_ref()?;
+        // An entry above the fold: the reader sees it first, and the fold is
+        // still this key's once the walk reaches it.
+        (seq <= fold.seq).then(|| fold.clone())
+    }
+
+    /// The newest sequence of a range tombstone covering the current key that
+    /// this scan can see: a fold it reaches into is not served.
+    fn hidden(&self) -> u64 {
+        if self.tombstones.is_empty() {
+            return 0;
+        }
+        self.tombstones
+            .max_covering_seq(&self.key, self.snapshot_seq)
+    }
+
+    /// Move forward to the first entry at or after `bound`, serving a key's
+    /// fold in place of the entries the fold covers. `bound` is `None` for the
+    /// first entry of all, or a key and whether it is included.
+    fn step_forward(&mut self, from: Option<(&[u8], bool)>) {
+        // Whether a bound is in force, and whether it is included: both
+        // change inside the loop as covered entries are skipped.
+        let mut bounded = from.is_some();
+        let mut inclusive = from.is_some_and(|(_, included)| included);
+        let mut after = std::mem::take(&mut self.after);
+        after.clear();
+        if let Some((key, _)) = from {
+            after.extend_from_slice(key);
+        }
+        loop {
+            self.curr = match (bounded, inclusive) {
+                (false, _) => self.mt.first_slice_from(Bound::Unbounded),
+                (true, true) => self.mt.first_slice_from(Bound::Included(after.as_slice())),
+                (true, false) => self.mt.first_slice_from(Bound::Excluded(after.as_slice())),
+            };
+            if !self.copy_curr_user_key() {
+                self.after = after;
+                return;
+            }
+            let (_, seq, _) =
+                decode_internal_key(self.curr.as_ref().expect("current").0.as_slice());
+            let start = bounded.then_some(after.as_slice());
+            let Some(fold) = self.fold_of(seq, start, true) else {
+                self.after = after;
+                return;
+            };
+            if !self.served {
+                self.set_fold(&fold);
+                self.after = after;
+                return;
+            }
+            // The fold was served and this entry is one it covers: the rest
+            // of the key goes whole.
+            after.clear();
+            after.extend_from_slice(&self.key);
+            after.extend_from_slice(&[0xff; INTERNAL_KEY_SUFFIX_LEN]);
+            bounded = true;
+            inclusive = true;
+        }
+    }
+
+    /// The reverse of [`Self::step_forward`]: to the last entry at or before
+    /// `bound`, serving a key's fold once in place of the entries it covers.
+    ///
+    /// Reverse visits a key's entries oldest first, so the entries the fold
+    /// covers come before the fold and the operands above it come after it.
+    /// A covered entry the cursor meets once the fold is served resumes
+    /// strictly below the fold's own key, which is the first operand above it
+    /// rather than the end of the key.
+    fn step_backward(&mut self, from: Option<(&[u8], bool)>) {
+        let mut bounded = from.is_some();
+        let mut inclusive = from.is_some_and(|(_, included)| included);
+        let mut below = std::mem::take(&mut self.after);
+        below.clear();
+        if let Some((key, _)) = from {
+            below.extend_from_slice(key);
+        }
+        loop {
+            self.curr = match (bounded, inclusive) {
+                (false, _) => self.mt.last_slice_before(Bound::Unbounded),
+                (true, true) => self.mt.last_slice_before(Bound::Included(below.as_slice())),
+                (true, false) => self.mt.last_slice_before(Bound::Excluded(below.as_slice())),
+            };
+            if !self.copy_curr_user_key() {
+                self.after = below;
+                return;
+            }
+            let (_, seq, _) =
+                decode_internal_key(self.curr.as_ref().expect("current").0.as_slice());
+            let start = bounded.then_some(below.as_slice());
+            let Some(fold) = self.fold_of(seq, start, false) else {
+                self.after = below;
+                return;
+            };
+            if !self.served {
+                self.set_fold(&fold);
+                self.after = below;
+                return;
+            }
+            // The fold was served and this entry is one it covers. Every
+            // entry below the fold is covered too - a value fold holds its
+            // base, and an operand fold's run reaches the end of the key's
+            // entries - so the key goes whole and the scan resumes at the
+            // previous user key.
+            below.clear();
+            below.extend_from_slice(&self.key);
+            below.extend_from_slice(&[0xff; INTERNAL_KEY_SUFFIX_LEN]);
+            bounded = true;
+            inclusive = false;
+        }
+    }
+
+    /// Point `curr` at `user_key`'s fold, as its synthetic entry. The key and
+    /// value are the index's own buffers, shared rather than copied.
+    fn set_fold(&mut self, fold: &fold::Fold) {
+        self.curr = Some((
+            DbSlice::from_arc_vec(Arc::clone(&fold.internal)),
+            DbSlice::from_arc_vec(Arc::clone(&fold.bytes)),
+        ));
+        self.served = true;
     }
 }
 
@@ -1268,7 +1565,7 @@ pub(crate) struct RegolithIterator {
     /// Snapshot of every range tombstone the iterator must honor, indexed
     /// once at construction so per-key visibility checks do not re-lock
     /// memtables or scan unrelated ranges.
-    range_tombstones: RangeTombstoneSet,
+    range_tombstones: Arc<RangeTombstoneSet>,
     /// Pinning handle - keeping this alive guarantees compaction cannot
     /// drop SSTable metadata out from under us. The SsTableReaders owned
     /// by the level iterators similarly keep file handles live.
@@ -1385,8 +1682,25 @@ impl RegolithIterator {
         prefix_extractor: Option<Arc<dyn PrefixExtractor>>,
         merge_operator: Option<Arc<dyn MergeOperator>>,
     ) -> Self {
-        let mut levels: Vec<LevelIter> = Vec::new();
+        // Every source's range tombstones, gathered before the levels are
+        // built, because a memtable level needs them to decide whether a fold
+        // it holds is still the key's state.
         let mut range_tombstones: Vec<RangeTombstone> = Vec::new();
+        range_tombstones.extend(active.clone_range_tombstones());
+        for mt in frozen.iter().rev() {
+            range_tombstones.extend(mt.clone_range_tombstones());
+        }
+        for file in version.levels[0].iter().rev() {
+            range_tombstones.extend(file.reader.range_tombstones().iter().cloned());
+        }
+        for files in version.levels.iter().skip(1) {
+            for file in files {
+                range_tombstones.extend(file.reader.range_tombstones().iter().cloned());
+            }
+        }
+        let tombstones = Arc::new(RangeTombstoneSet::from_vec(range_tombstones));
+
+        let mut levels: Vec<LevelIter> = Vec::new();
 
         // Split the readahead budget before building anything. L0 gets one
         // iterator per file and every level below it gets one, so a fixed
@@ -1399,15 +1713,20 @@ impl RegolithIterator {
             version.levels[0].len() + version.levels[1..].iter().filter(|l| !l.is_empty()).count();
         let span_cap = SCAN_SPAN_MAX / (sstable_sources.max(1) as u64);
 
-        range_tombstones.extend(active.clone_range_tombstones());
-        levels.push(LevelIter::Memtable(MemtableLevelIter::new(active)));
+        levels.push(LevelIter::Memtable(MemtableLevelIter::new(
+            active,
+            snapshot_seq,
+            Arc::clone(&tombstones),
+        )));
         for mt in frozen.iter().rev() {
-            range_tombstones.extend(mt.clone_range_tombstones());
-            levels.push(LevelIter::Memtable(MemtableLevelIter::new(Arc::clone(mt))));
+            levels.push(LevelIter::Memtable(MemtableLevelIter::new(
+                Arc::clone(mt),
+                snapshot_seq,
+                Arc::clone(&tombstones),
+            )));
         }
         // L0: newest first.
         for file in version.levels[0].iter().rev() {
-            range_tombstones.extend(file.reader.range_tombstones().iter().cloned());
             levels.push(LevelIter::SsTable(SsTableLevelIter::new(
                 Arc::clone(&file.reader),
                 Arc::clone(&cache),
@@ -1422,7 +1741,7 @@ impl RegolithIterator {
         // range is the tombstone's and so can end on the first key of the
         // data file after it: the two overlap at that boundary key. They
         // carry zero point entries, and their tombstones are collected
-        // below for every file in the level regardless, so they are
+        // above for every file in the level regardless, so they are
         // dropped from the concat list: leaving one in place lets
         // `seek_for_prev` bisect onto an empty file and report "no key <=
         // target" while a live key sits in the data file that sorts after
@@ -1430,9 +1749,6 @@ impl RegolithIterator {
         for files in version.levels.iter().skip(1) {
             if files.is_empty() {
                 continue;
-            }
-            for file in files {
-                range_tombstones.extend(file.reader.range_tombstones().iter().cloned());
             }
             let mut sorted: Vec<Arc<LiveSst>> = files
                 .iter()
@@ -1459,7 +1775,7 @@ impl RegolithIterator {
             curr_user_key: Vec::new(),
             reverse_curr: None,
             merge_result: None,
-            range_tombstones: RangeTombstoneSet::from_vec(range_tombstones),
+            range_tombstones: Arc::clone(&tombstones),
             _version: version,
             error: None,
             terminal_error: false,
@@ -2522,5 +2838,498 @@ mod version_skip_tests {
         assert_eq!(iter.key(), Some(key(b"p/b").as_slice()));
         assert!(iter.status().is_ok());
         assert!(iter.visited <= 16, "visited {}", iter.visited);
+    }
+}
+
+#[cfg(test)]
+mod fold_scan_tests {
+    use crate::column_family::{DEFAULT_CF_ID, prefix_key};
+    use crate::{Db, MergeOperator, Options};
+    use std::num::NonZeroUsize;
+    use std::sync::Arc;
+
+    /// Concatenates its operands, oldest first: associative, and not
+    /// commutative, so a fold in the wrong order shows.
+    struct Chain;
+
+    impl MergeOperator for Chain {
+        fn name(&self) -> &'static str {
+            "chain"
+        }
+
+        fn full_merge(
+            &self,
+            _key: &[u8],
+            base: Option<&[u8]>,
+            operands: &[&[u8]],
+        ) -> Option<Vec<u8>> {
+            let mut out = base.map(<[u8]>::to_vec).unwrap_or_default();
+            for operand in operands {
+                out.extend_from_slice(operand);
+            }
+            Some(out)
+        }
+
+        fn partial_merge(&self, _key: &[u8], left: &[u8], right: &[u8]) -> Option<Vec<u8>> {
+            Some([left, right].concat())
+        }
+    }
+
+    fn key(user: &[u8]) -> Vec<u8> {
+        prefix_key(DEFAULT_CF_ID, user)
+    }
+
+    /// A database folding every `operands` merge operands in its memtable.
+    fn open(dir: &tempfile::TempDir, operands: Option<usize>) -> Db {
+        Db::open(
+            dir.path(),
+            Options::default()
+                .merge_operator(Some(Arc::new(Chain)))
+                .memtable_merge_fold(operands.and_then(NonZeroUsize::new))
+                .max_background_compactions(0),
+        )
+        .unwrap()
+    }
+
+    /// `b` merged `MERGES` times between `a` and `c`, all in the memtable.
+    fn merged_db(db: &Db) -> usize {
+        const MERGES: usize = 40;
+        db.put(b"a", b"A").unwrap();
+        db.merge(b"b", b"0").unwrap();
+        for i in 1..MERGES {
+            db.merge(b"b", format!("{i}").as_bytes()).unwrap();
+        }
+        db.put(b"c", b"C").unwrap();
+        MERGES
+    }
+
+    /// Every visible `(key, value)` a forward scan of `db` yields.
+    fn forward(db: &Db) -> Vec<(Vec<u8>, Vec<u8>)> {
+        let mut iter = db.engine.new_iter_at(db.engine.snapshot_seq());
+        iter.seek_to_first();
+        let mut out = Vec::new();
+        while let Some(k) = iter.key() {
+            out.push((
+                k.to_vec(),
+                iter.value().map(<[u8]>::to_vec).unwrap_or_default(),
+            ));
+            iter.next();
+        }
+        assert!(iter.status().is_ok(), "{:?}", iter.status());
+        out
+    }
+
+    /// The same, backward.
+    fn backward(db: &Db) -> Vec<(Vec<u8>, Vec<u8>)> {
+        let mut iter = db.engine.new_iter_at(db.engine.snapshot_seq());
+        iter.seek_to_last();
+        let mut out = Vec::new();
+        while let Some(k) = iter.key() {
+            out.push((
+                k.to_vec(),
+                iter.value().map(<[u8]>::to_vec).unwrap_or_default(),
+            ));
+            iter.prev();
+        }
+        assert!(iter.status().is_ok(), "{:?}", iter.status());
+        out
+    }
+
+    #[test]
+    fn a_forward_scan_over_a_folded_key_reads_as_the_unfolded_one() {
+        let reference_dir = tempfile::tempdir().unwrap();
+        let folded_dir = tempfile::tempdir().unwrap();
+        let reference = open(&reference_dir, None);
+        let folded = open(&folded_dir, Some(4));
+        assert_eq!(merged_db(&reference), merged_db(&folded));
+        assert_eq!(forward(&folded), forward(&reference));
+    }
+
+    #[test]
+    fn a_reverse_scan_over_a_folded_key_reads_as_the_unfolded_one() {
+        let reference_dir = tempfile::tempdir().unwrap();
+        let folded_dir = tempfile::tempdir().unwrap();
+        let reference = open(&reference_dir, None);
+        let folded = open(&folded_dir, Some(4));
+        assert_eq!(merged_db(&reference), merged_db(&folded));
+        assert_eq!(backward(&folded), backward(&reference));
+    }
+
+    #[test]
+    fn a_seek_into_a_folded_key_serves_the_fold_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let folded = open(&dir, Some(4));
+        assert_eq!(merged_db(&folded), 40);
+        // A seek lands inside the run a fold covers; the key still reads once,
+        // with its value, and the next key follows.
+        let mut iter = folded.engine.new_iter_at(folded.engine.snapshot_seq());
+        iter.seek(&key(b"b"));
+        assert_eq!(iter.key(), Some(key(b"b").as_slice()));
+        // A seek into the covered run still reads the key once, as a point
+        // read does.
+        let point = folded.get(b"b").unwrap().expect("the merged key");
+        assert_eq!(iter.value(), Some(point.as_slice()));
+        iter.next();
+        assert_eq!(iter.key(), Some(key(b"c").as_slice()));
+        iter.next();
+        assert!(!iter.valid());
+        assert!(iter.status().is_ok());
+    }
+
+    #[test]
+    fn a_scan_over_a_folded_key_steps_over_its_covered_operands() {
+        let dir = tempfile::tempdir().unwrap();
+        let folded = open(&dir, Some(4));
+        let merges = merged_db(&folded);
+        let mut iter = folded.engine.new_iter_at(folded.engine.snapshot_seq());
+        iter.seek_to_first();
+        while let Some(k) = iter.key() {
+            if k == key(b"b").as_slice() {
+                break;
+            }
+            iter.next();
+        }
+        // The key's 40 operands must not be walked one by one: the fold and at
+        // most one run above it are, which is a handful of steps.
+        assert!(
+            iter.visited <= merges / 2,
+            "a scan walked {} entries over a folded key",
+            iter.visited
+        );
+    }
+
+    /// The scan answers of `folded` and `reference`, compared key by key in
+    /// both directions at the current horizon.
+    fn assert_scans_agree(label: &str, folded: &Db, reference: &Db) {
+        assert_eq!(
+            forward(folded),
+            forward(reference),
+            "{label}: a forward scan disagreed with the unfolded one"
+        );
+        assert_eq!(
+            backward(folded),
+            backward(reference),
+            "{label}: a reverse scan disagreed with the unfolded one"
+        );
+    }
+
+    /// A database folding every `operands` merges, and the same history with
+    /// folding off, both holding `history`.
+    fn mirrored(
+        operands: usize,
+        history: impl Fn(&Db),
+    ) -> (tempfile::TempDir, tempfile::TempDir, Db, Db) {
+        let folded_dir = tempfile::tempdir().unwrap();
+        let reference_dir = tempfile::tempdir().unwrap();
+        let folded = open(&folded_dir, Some(operands));
+        let reference = open(&reference_dir, None);
+        history(&folded);
+        history(&reference);
+        (folded_dir, reference_dir, folded, reference)
+    }
+
+    #[test]
+    fn a_value_fold_scans_as_its_operands() {
+        // The fold over a run with a put under it holds the key's whole value,
+        // not operands alone: a scan must treat it as the terminator it is.
+        let (_fd, _rd, folded, reference) = mirrored(4, |db| {
+            db.put(b"a", b"A").unwrap();
+            db.put(b"b", b"base").unwrap();
+            for i in 0..12u8 {
+                db.merge(b"b", format!("{i}").as_bytes()).unwrap();
+            }
+            db.put(b"c", b"C").unwrap();
+        });
+        let key_b = key(b"b");
+        // The read folds the run it walks; the scan alone never folds.
+        assert_eq!(
+            folded.get(b"b").unwrap(),
+            reference.get(b"b").unwrap(),
+            "the point read and the scans must agree on a value fold"
+        );
+        assert!(
+            folded.engine().memtable_has_fold(&key_b),
+            "a run over a put must have folded"
+        );
+        assert_scans_agree("value fold", &folded, &reference);
+        assert_eq!(
+            folded.get(b"b").unwrap(),
+            reference.get(b"b").unwrap(),
+            "the point read and the scans must agree on a value fold"
+        );
+    }
+
+    #[test]
+    fn trailing_operands_above_a_fold_scan_as_the_unfolded_run() {
+        // `operands = 4` and a run of 14: two folds and six operands above the
+        // newest, so a scan meets operands under a fold and over it.
+        let (_fd, _rd, folded, reference) = mirrored(4, |db| {
+            for i in 0..14u8 {
+                db.merge(b"b", format!("{i}").as_bytes()).unwrap();
+            }
+        });
+        assert_scans_agree("trailing operands", &folded, &reference);
+        assert_eq!(
+            folded.get(b"b").unwrap(),
+            reference.get(b"b").unwrap(),
+            "a point read must fold the trailing operands over the fold"
+        );
+    }
+
+    #[test]
+    fn a_put_over_a_fold_scan_reads_the_put() {
+        // A put after the fold replaces the key's whole value: neither the
+        // fold nor its operands may show through.
+        let (_fd, _rd, folded, reference) = mirrored(2, |db| {
+            db.put(b"a", b"A").unwrap();
+            db.merge(b"b", b"1").unwrap();
+            db.merge(b"b", b"2").unwrap();
+            db.put(b"b", b"replaced").unwrap();
+            db.put(b"c", b"C").unwrap();
+        });
+        assert_scans_agree("put over a fold", &folded, &reference);
+        assert_eq!(folded.get(b"b").unwrap().as_deref(), Some(&b"replaced"[..]));
+    }
+
+    #[test]
+    fn a_delete_over_a_fold_scan_reads_no_key() {
+        let (_fd, _rd, folded, reference) = mirrored(2, |db| {
+            db.put(b"a", b"A").unwrap();
+            db.merge(b"b", b"1").unwrap();
+            db.merge(b"b", b"2").unwrap();
+            db.delete(b"b").unwrap();
+            db.put(b"c", b"C").unwrap();
+        });
+        assert_scans_agree("delete over a fold", &folded, &reference);
+        assert_eq!(folded.get(b"b").unwrap(), None);
+        let keys: Vec<Vec<u8>> = forward(&folded).into_iter().map(|(k, _)| k).collect();
+        assert_eq!(
+            keys,
+            vec![key(b"a"), key(b"c")],
+            "the deleted key must not scan"
+        );
+    }
+
+    #[test]
+    fn a_range_delete_over_a_fold_scan_hides_the_key() {
+        // A range tombstone hides entries a fold's bytes hold, so a scan at a
+        // snapshot it is visible at must not serve the fold.
+        let (_fd, _rd, folded, reference) = mirrored(2, |db| {
+            db.put(b"a", b"A").unwrap();
+            db.put(b"b", b"base").unwrap();
+            // The range delete lands inside the run, between the put it hides
+            // and the operands over it: a fold over the run would carry the
+            // put, so the scan must not take one.
+            db.delete_range(b"b", b"c").unwrap();
+            for i in 0..6u8 {
+                db.merge(b"b", format!("{i}").as_bytes()).unwrap();
+            }
+            db.put(b"d", b"D").unwrap();
+        });
+        assert_scans_agree("range delete inside a run", &folded, &reference);
+        // The delete hides the put, so the key reads its operands alone.
+        let folded_value = folded.get(b"b").unwrap();
+        assert_eq!(folded_value, reference.get(b"b").unwrap());
+        assert_eq!(
+            folded_value.as_deref(),
+            Some(b"012345".as_slice()),
+            "the deleted base must not come back through a fold"
+        );
+        let keys: Vec<Vec<u8>> = forward(&folded).into_iter().map(|(k, _)| k).collect();
+        assert_eq!(keys, vec![key(b"a"), key(b"b"), key(b"d")]);
+    }
+
+    #[test]
+    fn a_scan_below_a_fold_reads_the_operands() {
+        let dir = tempfile::tempdir().unwrap();
+        let folded = open(&dir, Some(4));
+        assert_eq!(merged_db(&folded), 40);
+        // A snapshot taken before the merges landed reads the operands as they
+        // were, and finds the key absent.
+        let reference_dir = tempfile::tempdir().unwrap();
+        let reference = open(&reference_dir, None);
+        folded.put(b"before", b"the").unwrap();
+        let _ = reference.put(b"before", b"the");
+        let early_seq = folded.engine.snapshot_seq();
+        let _early = folded.snapshot();
+        for i in 0..10 {
+            folded.merge(b"b", format!("x{i}").as_bytes()).unwrap();
+        }
+        for snapshot in [early_seq, folded.engine.snapshot_seq()] {
+            let mut iter = folded.engine.new_iter_at(snapshot);
+            iter.seek(&key(b"b"));
+            let value = iter.value().map(<[u8]>::to_vec);
+            assert_eq!(
+                value,
+                folded.engine.get(&key(b"b"), snapshot).unwrap(),
+                "the scan and the point read disagreed at {snapshot}"
+            );
+        }
+        // The 10 operands above the last fold are folded into the value on top
+        // of the fold's bytes, and the read returns the whole run.
+        let expected: usize = (0..40).map(|n| n.to_string().len()).sum::<usize>()
+            + (0..10).map(|n| format!("x{n}").len()).sum::<usize>();
+        assert_eq!(folded.get(b"b").unwrap().unwrap().len(), expected);
+    }
+}
+
+#[cfg(test)]
+mod fold_cursor_tests {
+    use super::{MemtableLevelIter, RangeTombstoneSet};
+    use crate::MergeOperator;
+    use crate::engine::arena::ArenaProfile;
+    use crate::engine::internal_key::{VALUE_TYPE_MERGE, decode_internal_key, encode_internal_key};
+    use crate::engine::lookup_key::LookupKey;
+    use crate::engine::memtable::{MemTable, MemTableConfig};
+    use std::num::NonZeroUsize;
+    use std::sync::Arc;
+
+    /// Concatenates its operands, oldest first: associative and not
+    /// commutative, so a fold in the wrong order or applied twice shows.
+    struct Chain;
+
+    impl MergeOperator for Chain {
+        fn name(&self) -> &'static str {
+            "chain"
+        }
+
+        fn full_merge(
+            &self,
+            _key: &[u8],
+            base: Option<&[u8]>,
+            operands: &[&[u8]],
+        ) -> Option<Vec<u8>> {
+            let mut out = base.map(<[u8]>::to_vec).unwrap_or_default();
+            for operand in operands {
+                out.extend_from_slice(operand);
+            }
+            Some(out)
+        }
+
+        fn partial_merge(&self, _key: &[u8], left: &[u8], right: &[u8]) -> Option<Vec<u8>> {
+            Some([left, right].concat())
+        }
+    }
+
+    /// A memtable folding every `operands` merges of a key.
+    fn folding(operands: usize) -> Arc<MemTable> {
+        Arc::new(
+            MemTable::new(
+                &MemTableConfig::new(ArenaProfile::EMBEDDED, 1 << 20, 2)
+                    .fold_merges(NonZeroUsize::new(operands), Some(Arc::new(Chain))),
+            )
+            .expect("memtable"),
+        )
+    }
+
+    /// Read `key` at `snapshot` the way the engine does, recording the fold
+    /// it walked. Folds are only ever made by a reader now, so a test that
+    /// wants one has to read first.
+    fn read_key(mt: &MemTable, key: &[u8], snapshot: u64) {
+        let lk = LookupKey::from_prefixed(key, snapshot);
+        let hidden = mt.covering_range_tombstone_seq(key, snapshot);
+        let mut chain = crate::engine::MergeChain::default();
+        let _ = mt.collect_merge_chain(&lk, hidden, &mut chain);
+        mt.fold_long_run(&lk, hidden, snapshot);
+    }
+
+    /// An empty tombstone set, which a memtable level iter needs.
+    fn no_tombstones() -> Arc<RangeTombstoneSet> {
+        Arc::new(RangeTombstoneSet::from_vec(Vec::new()))
+    }
+
+    /// Every entry the cursor yields until its key changes, from where it is.
+    fn drain(iter: &mut MemtableLevelIter) -> Vec<u64> {
+        let first = iter
+            .curr
+            .as_ref()
+            .map(|(key, _)| decode_internal_key(key.as_slice()).0.to_vec());
+        let mut out = Vec::new();
+        while let Some((key, _)) = iter.curr.as_ref() {
+            let (user_key, seq, _) = decode_internal_key(key.as_slice());
+            if Some(user_key) != first.as_deref() {
+                break;
+            }
+            out.push(seq);
+            iter.advance();
+        }
+        out
+    }
+
+    #[test]
+    fn a_reverse_step_takes_the_newest_operand_above_its_fold() {
+        // The cursor parks on a fold, with operands written above its
+        // snapshot. Reverse serves a key's fold after the entries it covers
+        // and before the operands above it, so the step back from the fold is
+        // the newest of those, and it needs no second fold lookup: the key
+        // the cursor already holds is all the step reads.
+        let mt = folding(2);
+        for seq in 1..=4u64 {
+            mt.merge(b"k", &[seq as u8], seq);
+        }
+        read_key(&mt, b"k", 4);
+        assert!(mt.fold_at_or_below(b"k", 4).is_some(), "the read folded");
+        let snapshot = 4;
+        let mut iter = MemtableLevelIter::new(Arc::clone(&mt), snapshot, no_tombstones());
+        iter.seek_to_last();
+        let parked = iter
+            .curr
+            .as_ref()
+            .map(|(key, _)| decode_internal_key(key.as_slice()).1);
+        assert_eq!(parked, Some(4), "the reverse cursor starts on the fold");
+
+        // The operands above the cursor's snapshot, written after it parked.
+        for seq in 5..=8u64 {
+            mt.merge(b"k", &[seq as u8], seq);
+        }
+        iter.advance_backward();
+        let landed = iter
+            .curr
+            .as_ref()
+            .map(|(key, _)| decode_internal_key(key.as_slice()));
+        let (user_key, seq, kind) = landed.expect("the step back lands on an entry");
+        assert_eq!(user_key, b"k");
+        assert_eq!(
+            (seq, kind),
+            (5, VALUE_TYPE_MERGE),
+            "reverse walks up from the fold, so the first operand above it is 5"
+        );
+    }
+
+    #[test]
+    fn a_forward_step_never_serves_a_fold_after_the_operands_above_it() {
+        // A seek can land inside the run above a fold, and a fold recorded
+        // while the cursor walks that run covers operands already handed out.
+        // Serving it would apply them twice, so one key's walk must yield
+        // strictly decreasing sequences and never one above where it started.
+        let mt = folding(4);
+        for seq in 1..=43u64 {
+            mt.merge(b"k", &[seq as u8], seq);
+        }
+        read_key(&mt, b"k", 43);
+        assert!(mt.fold_at_or_below(b"k", 43).is_some());
+        let mut iter = MemtableLevelIter::new(Arc::clone(&mt), u64::MAX, no_tombstones());
+        // A reverse seek into the operands above the fold at 40.
+        iter.seek_for_prev(&encode_internal_key(b"k", 43, VALUE_TYPE_MERGE));
+        assert_eq!(
+            iter.curr
+                .as_ref()
+                .map(|(key, _)| decode_internal_key(key.as_slice()).1),
+            Some(43)
+        );
+        // The four operands 44..=47 fold while the cursor walks the run above
+        // them.
+        for seq in 44..=47u64 {
+            mt.merge(b"k", &[seq as u8], seq);
+        }
+        let seqs = drain(&mut iter);
+        assert!(
+            seqs.windows(2).all(|pair| pair[0] > pair[1]),
+            "a step went backwards over a key: {seqs:?}"
+        );
+        assert!(
+            seqs.iter().all(|seq| *seq <= 43),
+            "a fold recorded above the walk was served: {seqs:?}"
+        );
     }
 }

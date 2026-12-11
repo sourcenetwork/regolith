@@ -280,5 +280,13 @@ name = "merge_commit"
 harness = false
 
 [[bench]]
+name = "memtable_fold"
+harness = false
+
+[[bench]]
+name = "memtable_fold_table"
+harness = false
+
+[[bench]]
 name = "txn_buffer_range"
 harness = false

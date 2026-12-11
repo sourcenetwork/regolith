@@ -183,6 +183,44 @@ impl Options {
         self
     }
 
+    /// Fold a hot key's merge operands in the memtable that holds them.
+    /// Default: `None`, off.
+    ///
+    /// Every operand a commit appends stays its own entry: the
+    /// write-ahead log, the tables, the flush and every commit check
+    /// see the writes as the caller made them, and the commit path's cost
+    /// does not change. A read that walks `operands` or more of a key's
+    /// operands folds the run it walked into one buffer and records it at
+    /// the run's newest sequence; every read after it takes the fold and
+    /// steps over those operands. So a key merged `U` times costs a read
+    /// the fold and the operands above it rather than all `U`.
+    ///
+    /// This changes a read's cost, never its answer: the operator's
+    /// associativity law ([`MergeOperator::partial_merge`]) makes the folded
+    /// run read as the unfolded one, and an operator that declines leaves
+    /// the operands as they are.
+    ///
+    /// A fold is recorded only at a snapshot at or below the published
+    /// sequence, where no write can arrive under it, so it stays true until
+    /// it is evicted; a read below an evicted fold reads the operands and
+    /// folds them again. A covering range tombstone, whether older or newer
+    /// than the fold, makes a read walk the operands instead.
+    ///
+    /// Commit validation is unaffected: it reads the operands, so it sees
+    /// the same write kind and asks [`MergeOperator::touches`] about the same
+    /// operand as without folding. No sequence is consumed, and nothing
+    /// about the fold is written to the log or to a table.
+    ///
+    /// A larger `operands` folds later and pays more per read until a key
+    /// folds; a smaller one folds sooner. `None` turns folding off, which is
+    /// what a [`crate::DbWithTtl`] does: its operator keeps every write's
+    /// time apart and never folds two operands ahead of a read.
+    #[must_use]
+    pub fn memtable_merge_fold(mut self, operands: Option<NonZeroUsize>) -> Self {
+        self.memtable_merge_fold = operands;
+        self
+    }
+
     /// Opt-in flag accepted for parity with storage engines that
     /// require an explicit switch to get atomic multi-CF flushes.
     /// Regolith's column-family implementation is key-prefix based:
