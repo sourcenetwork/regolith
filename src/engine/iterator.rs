@@ -32,13 +32,18 @@
 //!
 //! In **forward** mode, entries within a user-key group are visited newest-
 //! seq first, so the first visible entry we see is the answer - the rest
-//! of the group can be consumed quickly.
+//! of the group can be consumed quickly. After
+//! [`MAX_SEQUENTIAL_VERSION_SKIPS`] older versions, memtable levels seek
+//! past the rest of the group; table levels keep stepping inside their
+//! decoded block.
 //!
 //! In **reverse** mode, entries within a user-key group are visited
 //! oldest-seq first (because internal keys are `!seq`-sorted). We must
 //! scan the *entire* group before we know the latest visible version, so
 //! [`RegolithIterator::materialize_prev_visible`] accumulates the most recent
-//! visible entry seen and emits it once the group ends.
+//! visible entry seen and emits it once the group ends. It still steps
+//! through every version of a rewritten key: a known gap, since it must
+//! see the group's newest visible entry, which sorts last.
 //!
 //! # Direction changes
 //!
@@ -1039,6 +1044,9 @@ impl LevelConcatIter {
 struct MergingIter {
     levels: Vec<LevelIter>,
     current_idx: Option<usize>,
+    /// The probe [`Self::skip_user_key`] seeks memtable levels to, reused
+    /// so a skip allocates nothing once it has grown to the key's size.
+    skip_target: Vec<u8>,
 }
 
 impl MergingIter {
@@ -1046,6 +1054,7 @@ impl MergingIter {
         Self {
             levels,
             current_idx: None,
+            skip_target: Vec::new(),
         }
     }
 
@@ -1074,28 +1083,39 @@ impl MergingIter {
     }
 
     /// Moves past every version of `user_key`. Only the levels positioned
-    /// on one of its versions seek; the others already sit past it and keep
-    /// their position, their prefix-bloom pruning and their readahead. A
-    /// level whose seek still lands on `user_key` is corrupt, and fails
-    /// instead of being sought forever.
+    /// on one of its versions move; the others already sit past it and keep
+    /// their position, their prefix-bloom pruning and their readahead.
+    ///
+    /// A memtable level seeks, since each of its steps is a skiplist seek
+    /// anyway. A table level steps: inside a decoded block a step is a cheap
+    /// decode, while a seek resets the readahead span and decodes the block
+    /// again from its start. A memtable seek that still lands on `user_key`
+    /// fails instead of being sought forever.
     fn skip_user_key(&mut self, user_key: &[u8]) -> io::Result<()> {
-        let target = above_all_versions(user_key);
-        for lvl in &mut self.levels {
-            if !lvl
-                .key()
+        let on_key = |lvl: &LevelIter| {
+            lvl.key()
                 .is_some_and(|ik| decode_internal_key(ik).0 == user_key)
-            {
+        };
+        for lvl in &mut self.levels {
+            if !on_key(lvl) {
                 continue;
             }
-            lvl.seek(&target)?;
-            if lvl
-                .key()
-                .is_some_and(|ik| decode_internal_key(ik).0 <= user_key)
-            {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "SSTable seek did not move past a user key: file index or data block is corrupt",
-                ));
+            if matches!(lvl, LevelIter::Memtable(_)) {
+                self.skip_target.clear();
+                self.skip_target.extend_from_slice(user_key);
+                self.skip_target
+                    .extend_from_slice(&[0xff; INTERNAL_KEY_SUFFIX_LEN]);
+                lvl.seek(&self.skip_target)?;
+                if on_key(lvl) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "memtable seek did not move past a user key",
+                    ));
+                }
+            } else {
+                while on_key(lvl) {
+                    lvl.advance()?;
+                }
             }
         }
         self.pick_smallest();
