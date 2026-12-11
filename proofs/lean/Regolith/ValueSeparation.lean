@@ -216,6 +216,60 @@ theorem separated_entry_is_blob_index (len threshold : Nat) :
   -- An operand: never separated, so the type is the one it came with.
   · simp [flushedType, hm]
 
+/-- Whether a read must open a blob file for an entry: only a body written under
+`blobIndex` is one, and no length ever decides it. This is `resolve::body`
+(`src/engine/blob/resolve.rs`), whose first line compares the type and stops. -/
+def resolves (t : ValueType) : Bool :=
+  -- Take the entry's type, since the read side asks nothing else.
+  match t with
+  -- Only the pointer's type names bytes in a blob file.
+  | .blobIndex => true
+  -- A tombstone, a caller's value and an operand are their own bytes.
+  | _ => false
+
+/-- **A read resolves exactly the entries carrying the pointer's type.**
+The read side keys on the tag alone: an inline body of any length, including
+one exactly as long as a pointer, reads as itself, and a tagged one is never
+handed back as its 29 pointer bytes. This is the guard the moved flag used to
+take, now on the type, so no table-level fact can get it wrong. -/
+theorem resolve_iff_blobIndex (t : ValueType) :
+    -- The read resolves an entry exactly when its type is the pointer's.
+    resolves t = true ↔ t = .blobIndex := by
+  -- Four types, so the claim is settled one case at a time.
+  match t with
+  -- A tombstone is its own bytes, and the type is not the pointer's either.
+  | .deletion => simp [resolves]
+  -- A caller's value is its own bytes, whatever its length.
+  | .value => simp [resolves]
+  -- An operand is its own bytes: never resolved here, folded elsewhere.
+  | .merge => simp [resolves]
+  -- The pointer's type is the one the read opens a file for.
+  | .blobIndex => simp [resolves]
+
+/-- The type an entry is copied under: compaction writes the key it read, so the
+type byte comes along unchanged. This is the copy arm of
+`StreamingCompactionWriter` (`src/engine/compaction.rs`), which never re-tags. -/
+def copiedType (t : ValueType) : ValueType :=
+  -- A copy keeps the type it was read with.
+  t
+
+/-- **A compaction changes which entries resolve, not how any of them reads.**
+A copied entry keeps its type, so the set of entries a read opens a blob file for
+is the same before and after a pass: a table that held a pointer still holds it
+and one that held an inline body still does. That is what makes a mixed
+compaction safe, where a table-level flag could only be wrong for one side. -/
+theorem compaction_copy_preserves_type (t : ValueType) :
+    -- The copy carries the same type, so a resolving entry still resolves,
+    copiedType t = t
+    -- and the read's answer is the same for the copy as for what it copied.
+    ∧ (resolves (copiedType t) = resolves t) := by
+  -- The copy is the entry's own type, so the first claim is reflexivity.
+  have hcopy : copiedType t = t := rfl
+  -- Two claims: the copy's type, then the read's answer on it.
+  refine ⟨hcopy, ?_⟩
+  -- Rewriting by the copy's type makes both sides the same test.
+  rw [hcopy]
+
 /-! ## The pointer round trip and the blob-file live set
 
 The section above is the tag. This one follows a tagged pointer into its file

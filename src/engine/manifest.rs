@@ -129,10 +129,6 @@ impl Version {
     /// `None` means no pointer this version can reach may name it: the
     /// file was compacted away or never published, so a pointer to it is
     /// a corruption the read path reports rather than an ordinary miss.
-    // The read path that resolves a pointer through this is not wired yet;
-    // see `engine::blob`'s module comment. Remove this allow with the commit
-    // that calls it from `get`.
-    #[allow(dead_code)]
     pub(crate) fn blob_file(&self, file_number: u64) -> Option<&Arc<BlobReader>> {
         self.blob_files
             .binary_search_by_key(&file_number, |file| file.file_number())
@@ -384,7 +380,6 @@ const TAG_ADD_BLOB_FILE: u8 = 10;
 /// [`ManifestRecord::RemoveBlobFile`]: a blob file's number. A build that
 /// predates the record cannot meet one, since it writes no blob files.
 const TAG_REMOVE_BLOB_FILE: u8 = 11;
-
 impl VersionEdit {
     /// The records this edit is logged as, appended to `records`.
     fn to_records(&self, records: &mut Vec<ManifestRecord>) {
@@ -424,9 +419,9 @@ impl VersionEdit {
     }
 }
 
-/// The records of one table at `level`: its `AddFile`, then its counts when
-/// it has them. The one place a table becomes records, so an edit and a
-/// whole manifest image write a table the same way.
+/// The records of one table at `level`: its `AddFile`, then its counts when it
+/// has them. The one place a table becomes records, so an edit and a whole
+/// manifest image write a table the same way.
 fn push_table(records: &mut Vec<ManifestRecord>, level: usize, meta: SsTableMeta) {
     let counts = meta.deletions.map(|deletions| ManifestRecord::TableCounts {
         file_id: meta.file_id,
@@ -681,10 +676,15 @@ fn raised_last_seq(current: u64, stamp: u64) -> u64 {
 /// A whole MANIFEST describing one version: the stamp, then one frame
 /// holding the file-id counter, the last sequence, the oldest live WAL, the
 /// record that the range deletes were checked when `range_deletes_checked`,
-/// and an `AddFile` per table, level by level in the order given.
+/// an `AddBlobFile` per blob file the tables may name (before the tables,
+/// because a table's pointer must name a file its own batch publishes), and
+/// an `AddFile` per table, level by level in the order given.
 ///
 /// The one encoder of a canonical manifest: the rewrite that bounds the log
-/// and a backup restore both write it, so the two cannot drift apart.
+/// and a backup restore both write it, so the two cannot drift apart. Both
+/// have to hand it the blob files their tables reach: a manifest written
+/// without them names no file the pointers inside those tables land in, and
+/// the open refuses to read a value whose file it does not name.
 ///
 /// With a `keyring` the image is sealed, under a fresh salt and the
 /// keyring's current key, exactly as the open's rewrite seals one; a
@@ -695,6 +695,7 @@ pub(crate) fn encode_manifest_image(
     last_seq: u64,
     min_wal_id: u64,
     range_deletes_checked: bool,
+    blob_files: impl IntoIterator<Item = (u64, u64)>,
     files: impl IntoIterator<Item = (usize, SsTableMeta)>,
     keyring: Option<&Arc<Keyring>>,
 ) -> io::Result<Vec<u8>> {
@@ -704,6 +705,7 @@ pub(crate) fn encode_manifest_image(
         last_seq,
         min_wal_id,
         range_deletes_checked,
+        blob_files,
         files,
         sealing.as_ref(),
     )?
@@ -718,6 +720,7 @@ fn encode_image(
     last_seq: u64,
     min_wal_id: u64,
     range_deletes_checked: bool,
+    blob_files: impl IntoIterator<Item = (u64, u64)>,
     files: impl IntoIterator<Item = (usize, SsTableMeta)>,
     sealing: Option<&ManifestSeal>,
 ) -> io::Result<(Vec<u8>, Option<KeyId>)> {
@@ -728,6 +731,11 @@ fn encode_image(
     ];
     if range_deletes_checked {
         records.push(ManifestRecord::RangeDeletesChecked);
+    }
+    // Before the tables: a replay that stops between the two must not hold a
+    // table whose pointer names a file the version has not published.
+    for (file_number, size) in blob_files {
+        records.push(ManifestRecord::AddBlobFile { file_number, size });
     }
     for (level, meta) in files {
         validate_level_index(level)?;
@@ -1327,6 +1335,12 @@ impl VersionSet {
             version.last_seq,
             version.min_wal_id,
             self.range_deletes_checked,
+            // This version's blob files: a rewrite that dropped them would
+            // name no file the pointers in its own tables land in.
+            version
+                .blob_files
+                .iter()
+                .map(|file| (file.file_number(), file.len())),
             version
                 .levels
                 .iter()

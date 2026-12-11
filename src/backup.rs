@@ -54,7 +54,7 @@ use crate::engine::seal::Keyring;
 use crate::engine::{CheckpointSnapshot, checksum};
 use crate::env::{Env, ReadFileCursor, WriteMode};
 use crate::{Db, Error, KeyProvider, Result};
-use format::{BackupFileEntry, BackupManifest, Listing};
+use format::{BackupBlobFile, BackupFileEntry, BackupManifest, Listing};
 
 /// Opaque identifier for a single backup generation. Monotonically
 /// increasing within a backup directory.
@@ -199,7 +199,7 @@ impl BackupEngine {
         // metadata directory. `checkpoint_capture` holds the
         // engine's compaction gate, which pins the captured file
         // set against concurrent unlink while we hash + copy.
-        let (files, next_file_id, last_seq) = {
+        let (files, blob_files, next_file_id, last_seq) = {
             let snapshot = db.engine().checkpoint_capture_here().map_err(Error::from)?;
 
             let mut files = Vec::new();
@@ -226,8 +226,27 @@ impl BackupEngine {
                     });
                 }
             }
+            // The blob files this version names, deduplicated against the
+            // same pool: a file two backups share is copied once.
+            let blob_dir = crate::engine::blob::blob_dir_for(&snapshot.sst_dir);
+            let mut blob_files = Vec::new();
+            for file in &snapshot.version.blob_files {
+                let number = file.file_number();
+                let src = blob_dir.join(crate::engine::blob::blob_filename(number));
+                let size = file.len();
+                let hash = hash_file(&*self.env, &src).map_err(Error::from)?;
+                let shared_path = self.shared_dir.join(shared_filename(hash));
+                ensure_shared_file(&*self.env, &src, &shared_path, hash, size)
+                    .map_err(Error::from)?;
+                blob_files.push(BackupBlobFile {
+                    file_number: number,
+                    file_size: size,
+                    hash,
+                });
+            }
             (
                 files,
+                blob_files,
                 snapshot.version.next_file_id,
                 snapshot.version.last_seq,
             )
@@ -237,6 +256,7 @@ impl BackupEngine {
         let manifest = BackupManifest {
             created_at_unix,
             files,
+            blob_files,
             next_file_id,
             last_seq,
             sealed_under: sealer.as_ref().map(|s| s.id()),
@@ -348,8 +368,15 @@ impl BackupEngine {
 
         let target_sst = target_dir.join("sst");
         let target_wal = target_dir.join("wal");
+        let target_blobs = crate::engine::blob::blob_dir_for(&target_sst);
         self.env.create_dir_all(&target_sst).map_err(Error::from)?;
         self.env.create_dir_all(&target_wal).map_err(Error::from)?;
+        if !manifest.blob_files.is_empty() {
+            self.env
+                .create_dir_all(&target_blobs)
+                .map_err(Error::from)?;
+            self.env.sync_dir(&target_blobs).map_err(Error::from)?;
+        }
         crate::env::sync_parent_dir(&*self.env, target_dir).map_err(Error::from)?;
         self.env.sync_dir(target_dir).map_err(Error::from)?;
         self.env.sync_dir(&target_sst).map_err(Error::from)?;
@@ -359,6 +386,14 @@ impl BackupEngine {
             let src = self.shared_dir.join(shared_filename(f.hash));
             verify_shared_file(&*self.env, &src, f.hash, f.file_size).map_err(Error::from)?;
             let dst = target_sst.join(CheckpointSnapshot::sst_filename(f.file_id));
+            copy_file_atomic(&*self.env, &src, &dst).map_err(Error::from)?;
+        }
+        // Under the numbers they had: a pointer names its file by number, so
+        // a restored file renamed to its content id would name nothing.
+        for b in &manifest.blob_files {
+            let src = self.shared_dir.join(shared_filename(b.hash));
+            verify_shared_file(&*self.env, &src, b.hash, b.file_size).map_err(Error::from)?;
+            let dst = target_blobs.join(crate::engine::blob::blob_filename(b.file_number));
             copy_file_atomic(&*self.env, &src, &dst).map_err(Error::from)?;
         }
 
@@ -644,6 +679,9 @@ fn encode_engine_manifest(
         m.last_seq,
         m.next_file_id,
         m.range_deletes_checked,
+        // A pointer names its blob file by number, so the restored database
+        // must publish them under the numbers the backup captured.
+        m.blob_files.iter().map(|b| (b.file_number, b.file_size)),
         m.files.iter().map(|f| {
             (
                 f.level as usize,

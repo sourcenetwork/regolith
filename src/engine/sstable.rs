@@ -442,8 +442,9 @@ impl LiveSst {
             meta.global_seq, reader.global_seq,
             "a table's reader reads at the sequence its metadata records"
         );
-        // Every table a read can reach is made here, so this is where its
-        // reader learns how to hand a queued read its own handle.
+        // Every table a read can reach is made here, so the reader learns its
+        // own handle: the walk hands out readers, not tables. Set before any
+        // version names it.
         let _ = reader.me.set(Arc::downgrade(&reader));
         Arc::new(Self {
             sequence_ceiling,
@@ -533,23 +534,12 @@ pub(crate) enum LookupResult<V = DbSlice> {
     /// Found a value at or before the requested snapshot. For the
     /// `DbSlice` form, `value` borrows the decoded block it was read
     /// from and the `Arc<Block>` inside it keeps those bytes alive.
-    Found { seq: u64, value: V },
+    ///
+    /// `value_type` is the type of the entry the bytes came from: only a
+    /// `VALUE_TYPE_BLOB_INDEX` entry's bytes are a pointer to resolve.
+    Found { seq: u64, value_type: u8, value: V },
     /// Found a tombstone at or before the requested snapshot.
     FoundTombstone { seq: u64 },
-}
-
-impl<V> LookupResult<V> {
-    /// Re-wrap a hit's payload, leaving misses and tombstones alone.
-    pub(crate) fn map_value<W>(self, f: impl FnOnce(V) -> W) -> LookupResult<W> {
-        match self {
-            Self::NotInTable => LookupResult::NotInTable,
-            Self::FoundTombstone { seq } => LookupResult::FoundTombstone { seq },
-            Self::Found { seq, value } => LookupResult::Found {
-                seq,
-                value: f(value),
-            },
-        }
-    }
 }
 
 /// Whether a point lookup hands back the value's bytes or only its
@@ -602,13 +592,16 @@ impl PointValue {
 
 /// The winning entry a borrowing block scan landed on, as a position
 /// inside the block rather than as copied bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum BlockHit {
     /// A deletion terminator.
     Tombstone { seq: u64 },
     /// A live value at `value_offset..value_offset + value_len` of the
-    /// block's entry region.
+    /// block's entry region, with the value type its key carries: a
+    /// `VALUE_TYPE_BLOB_INDEX` body is a pointer, not the value.
     Value {
         seq: u64,
+        value_type: u8,
         value_offset: usize,
         value_len: usize,
     },
@@ -2053,13 +2046,18 @@ impl SsTableReader {
                 block,
                 BlockHit::Value {
                     seq,
+                    value_type,
                     value_offset,
                     value_len,
                 },
             )) => {
                 let value = DbSlice::from_block(block, value_offset, value_len)
                     .ok_or_else(|| invalid_data("block value extends past block"))?;
-                LookupResult::Found { seq, value }
+                LookupResult::Found {
+                    seq,
+                    value_type,
+                    value,
+                }
             }
         })
     }
@@ -2080,8 +2078,17 @@ impl SsTableReader {
         Ok(match self.probe(lk, key_buf, cache, limit)? {
             None => LookupResult::NotInTable,
             Some((_, BlockHit::Tombstone { seq })) => LookupResult::FoundTombstone { seq },
-            Some((_, BlockHit::Value { seq, value_len, .. })) => LookupResult::Found {
+            Some((
+                _,
+                BlockHit::Value {
+                    seq,
+                    value_type,
+                    value_len,
+                    ..
+                },
+            )) => LookupResult::Found {
                 seq,
+                value_type,
                 value: value_len,
             },
         })
@@ -2145,6 +2152,7 @@ impl SsTableReader {
                 VALUE_TYPE_DELETION => ControlFlow::Break(Some(BlockHit::Tombstone { seq })),
                 _ => ControlFlow::Break(Some(BlockHit::Value {
                     seq,
+                    value_type: vt,
                     value_offset,
                     value_len,
                 })),
@@ -2592,6 +2600,7 @@ mod tests {
             probe_get(&reader, b"key_0042", u64::MAX, &cache).unwrap(),
             LookupResult::Found {
                 seq: 1,
+                value_type: VALUE_TYPE_VALUE,
                 value: DbSlice::from_vec(b"value_42".to_vec())
             }
         );
@@ -2630,6 +2639,7 @@ mod tests {
             probe_get(&reader, b"k", 4, &cache).unwrap(),
             LookupResult::Found {
                 seq: 3,
+                value_type: VALUE_TYPE_VALUE,
                 value: DbSlice::from_vec(b"v3".to_vec())
             }
         );
@@ -2637,6 +2647,7 @@ mod tests {
             probe_get(&reader, b"k", 2, &cache).unwrap(),
             LookupResult::Found {
                 seq: 1,
+                value_type: VALUE_TYPE_VALUE,
                 value: DbSlice::from_vec(b"v1".to_vec())
             }
         );
@@ -2666,6 +2677,7 @@ mod tests {
             probe_get(&reader, b"hello", u64::MAX, &cache).unwrap(),
             LookupResult::Found {
                 seq: 1,
+                value_type: VALUE_TYPE_VALUE,
                 value: DbSlice::from_vec(b"world".to_vec())
             }
         );
@@ -2673,6 +2685,7 @@ mod tests {
             probe_get(&reader, b"test", u64::MAX, &cache).unwrap(),
             LookupResult::Found {
                 seq: 1,
+                value_type: VALUE_TYPE_VALUE,
                 value: DbSlice::from_vec(b"data".to_vec())
             }
         );
@@ -2798,6 +2811,7 @@ mod tests {
             probe_get(&reader, &prefix_key(1, b"bbbb:key2"), u64::MAX, &cache).unwrap(),
             LookupResult::Found {
                 seq: 1,
+                value_type: VALUE_TYPE_VALUE,
                 value: DbSlice::from_vec(b"v".to_vec())
             }
         );
@@ -3254,6 +3268,7 @@ mod tests {
                 probe_get(&reader, k.as_bytes(), u64::MAX, &cache).unwrap(),
                 LookupResult::Found {
                     seq: 1,
+                    value_type: VALUE_TYPE_VALUE,
                     value: DbSlice::from_vec(expected.into_bytes())
                 },
             );
@@ -3378,6 +3393,7 @@ mod tests {
             probe_get(&reader, b"key_025", u64::MAX, &cache).unwrap(),
             LookupResult::Found {
                 seq: 1,
+                value_type: VALUE_TYPE_VALUE,
                 value: DbSlice::from_vec(b"AAAAAAAAAAAAAAAAAAAAAAAAAA".to_vec())
             }
         );
@@ -3407,6 +3423,7 @@ mod tests {
             probe_get(&reader, b"key_007", u64::MAX, &cache).unwrap(),
             LookupResult::Found {
                 seq: 1,
+                value_type: VALUE_TYPE_VALUE,
                 value: DbSlice::from_vec(b"BBBBBBBBBBBBBBBBBBBBBBBBBB".to_vec())
             }
         );
@@ -3578,6 +3595,7 @@ mod tests {
                 probe_get(&reader, k.as_bytes(), u64::MAX, &cache).unwrap(),
                 LookupResult::Found {
                     seq: 1,
+                    value_type: VALUE_TYPE_VALUE,
                     value: DbSlice::from_vec(b"value".to_vec()),
                 }
             );
@@ -3602,6 +3620,7 @@ mod tests {
             probe_get(&reader, b"k_0150", u64::MAX, &cache).unwrap(),
             LookupResult::Found {
                 seq: 1,
+                value_type: VALUE_TYPE_VALUE,
                 value: DbSlice::from_vec(b"value".to_vec()),
             }
         );
@@ -3959,7 +3978,12 @@ mod tests {
             (LookupResult::FoundTombstone { seq: a }, LookupResult::FoundTombstone { seq: b }) => {
                 assert_eq!(a, b);
             }
-            (LookupResult::Found { seq: a, value }, LookupResult::Found { seq: b, value: len }) => {
+            (
+                LookupResult::Found { seq: a, value, .. },
+                LookupResult::Found {
+                    seq: b, value: len, ..
+                },
+            ) => {
                 assert_eq!(a, b);
                 assert_eq!(value.len(), len);
             }
@@ -3989,11 +4013,19 @@ mod tests {
 
         assert_eq!(
             probe_get_size(&reader, b"alive", u64::MAX, &cache).unwrap(),
-            LookupResult::Found { seq: 2, value: 7 }
+            LookupResult::Found {
+                seq: 2,
+                value_type: VALUE_TYPE_VALUE,
+                value: 7
+            }
         );
         assert_eq!(
             probe_get_size(&reader, b"empty", u64::MAX, &cache).unwrap(),
-            LookupResult::Found { seq: 4, value: 0 },
+            LookupResult::Found {
+                seq: 4,
+                value_type: VALUE_TYPE_VALUE,
+                value: 0
+            },
             "a zero-length value is present with length 0, not absent"
         );
         assert_eq!(

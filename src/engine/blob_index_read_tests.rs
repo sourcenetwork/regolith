@@ -1,10 +1,10 @@
-//! A separated entry is a value whose bytes are the pointer: every read path
-//! hands those bytes back, newest version only, until a resolver lands. These
-//! tests compare the paths against each other, which is what a reader sees.
+//! A separated entry stores a pointer where an inline entry stores a value, so
+//! every read path has to resolve it: these tests compare the paths against
+//! each other and against the bytes that were written, which is what a reader
+//! sees. The table keeps the pointer; only the caller sees the value.
 
 use std::sync::Arc;
 
-use crate::engine::blob::BLOB_POINTER_LEN;
 use crate::engine::block_cache::BlockCache;
 use crate::engine::internal_key::{VALUE_TYPE_BLOB_INDEX, decode_internal_key};
 use crate::{Db, MergeOperator, Options};
@@ -148,17 +148,19 @@ fn a_second_flush_overwriting_separated_keys_reads_the_same_both_ways() {
         let before = first.iter().find(|(k, _)| k == key).map(|(_, v)| v);
         if key.len() != 2 {
             // Only the two-byte keys hold values over the threshold.
+            assert_eq!(value.as_slice(), b"inline", "{:?} changed", key);
             continue;
         }
+        // The second flush's version wins for the even keys, the first for the
+        // odd ones, and each read has to be the bytes that write stored.
+        let newest = if key[1] % 2 == 0 { 700 } else { 512 };
         assert_eq!(
-            value.len(),
-            BLOB_POINTER_LEN,
-            "{:?} read {} bytes, not the pointer it stores",
-            String::from_utf8_lossy(key),
-            value.len()
+            value.as_slice(),
+            large(key, newest).as_slice(),
+            "{:?} did not read the value its newest write stored",
+            String::from_utf8_lossy(key)
         );
         if key[1] % 2 == 0 {
-            // The second flush's version is the one that wins.
             assert_ne!(
                 Some(value),
                 before,
@@ -177,7 +179,7 @@ fn a_second_flush_overwriting_separated_keys_reads_the_same_both_ways() {
 }
 
 #[test]
-fn an_operand_over_a_separated_base_folds_onto_its_pointer() {
+fn an_operand_over_a_separated_base_folds_onto_its_value() {
     let dir = tempfile::tempdir().unwrap();
     let db = Db::open(
         dir.path(),
@@ -199,9 +201,14 @@ fn an_operand_over_a_separated_base_folds_onto_its_pointer() {
         .1
         .as_slice();
     assert_eq!(
-        value.len(),
-        BLOB_POINTER_LEN + b"-tail".len(),
-        "the fold did not build on the stored body"
+        value,
+        large(b"m", 512)
+            .iter()
+            .copied()
+            .chain(*b"-tail")
+            .collect::<Vec<u8>>()
+            .as_slice(),
+        "the fold did not build on the stored value"
     );
     assert!(value.ends_with(b"-tail"), "the operand did not fold");
 }
@@ -234,12 +241,13 @@ fn a_compacted_separated_key_still_reads_both_ways() {
     );
     assert_eq!(scan.len(), 8, "the scan yielded {} keys", scan.len());
     for (key, value) in &scan {
+        // The compacted entry keeps the pointer; the read is still the value.
+        let newest = if key[1] % 2 == 0 { 800 } else { 512 };
         assert_eq!(
-            value.len(),
-            BLOB_POINTER_LEN,
-            "{:?} compacted into {} bytes, not a pointer",
-            String::from_utf8_lossy(key),
-            value.len()
+            value.as_slice(),
+            large(key, newest).as_slice(),
+            "{:?} did not read the value it stored before compaction",
+            String::from_utf8_lossy(key)
         );
     }
 }

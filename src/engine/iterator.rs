@@ -64,8 +64,9 @@ use super::block::encoded_entry_size;
 use super::block::{Block, decode_entry_at};
 use super::block_cache::BlockCache;
 use super::internal_key::{
-    INTERNAL_KEY_SUFFIX_LEN, VALUE_TYPE_DELETION, VALUE_TYPE_MERGE, compare_internal_keys,
-    decode_internal_key, encode_internal_key, is_live_value, user_key_of,
+    INTERNAL_KEY_SUFFIX_LEN, VALUE_TYPE_BLOB_INDEX, VALUE_TYPE_DELETION, VALUE_TYPE_MERGE,
+    VALUE_TYPE_VALUE, compare_internal_keys, decode_internal_key, encode_internal_key,
+    is_live_value, user_key_of,
 };
 use super::lookup_key::LookupKey;
 use super::manifest::Version;
@@ -1191,6 +1192,10 @@ pub(crate) struct RegolithIterator {
     /// Owned storage for the rare merge-result case, where the
     /// value is computed rather than borrowed from a block.
     merge_result: Option<(Vec<u8>, Vec<u8>)>,
+
+    /// The current entry's value when it had to be resolved out of a blob
+    /// file: `None` whenever the cursor's own bytes are the value.
+    resolved_value: Option<DbSlice>,
     /// Snapshot of every range tombstone the iterator must honor, indexed
     /// once at construction so per-key visibility checks do not re-lock
     /// memtables or scan unrelated ranges.
@@ -1385,6 +1390,7 @@ impl RegolithIterator {
             curr_user_key: Vec::new(),
             reverse_curr: None,
             merge_result: None,
+            resolved_value: None,
             range_tombstones: RangeTombstoneSet::from_vec(range_tombstones),
             _version: version,
             error: None,
@@ -1817,6 +1823,9 @@ impl RegolithIterator {
                 if !self.valid_entry {
                     return None;
                 }
+                if let Some(resolved) = &self.resolved_value {
+                    return Some(resolved.as_slice());
+                }
                 self.inner.value()
             }
             Direction::Reverse => self.reverse_curr.as_ref().map(|(_, v)| v.as_slice()),
@@ -1835,6 +1844,9 @@ impl RegolithIterator {
                 }
                 if !self.valid_entry {
                     return None;
+                }
+                if let Some(resolved) = &self.resolved_value {
+                    return Some(resolved.clone());
                 }
                 self.inner.value_slice()
             }
@@ -1892,6 +1904,33 @@ impl RegolithIterator {
                 self.error = Some(e);
                 return;
             }
+        }
+    }
+
+    /// The value the cursor's body must be handed back as: `None` when the
+    /// body is the value itself, which is every body whose entry is not a
+    /// blob index.
+    fn resolve_current_body(&self, user_key: &[u8], value_type: u8) -> io::Result<Option<DbSlice>> {
+        if value_type != VALUE_TYPE_BLOB_INDEX {
+            return Ok(None);
+        }
+        let Some(value) = self.inner.value_slice() else {
+            return Ok(None);
+        };
+        match super::blob::resolve::body(
+            &self._version,
+            user_key,
+            value_type,
+            value.as_slice(),
+            super::blob::resolve::Want::Bytes,
+        )? {
+            super::blob::resolve::Body::Inline => Ok(None),
+            super::blob::resolve::Body::Bytes(bytes) => Ok(Some(DbSlice::from_vec(bytes))),
+            // A `Bytes` request never answers with a length: reading one as
+            // the value would hand back the pointer's 29 bytes.
+            super::blob::resolve::Body::Length(len) => Err(super::blob::corrupt(format!(
+                "the body for {user_key:?} resolved to {len} bytes instead of its bytes"
+            ))),
         }
     }
 
@@ -1980,7 +2019,20 @@ impl RegolithIterator {
                         }
                     }
                 }
-                _ => {
+                vt => {
+                    // Resolved here, before the entry is published, so a scan
+                    // hands back the bytes a point `get` of the key does.
+                    self.resolved_value = if vt == VALUE_TYPE_BLOB_INDEX {
+                        match self.resolve_current_body(uk, vt) {
+                            Ok(resolved) => resolved,
+                            Err(e) => {
+                                self.error = Some(e);
+                                return;
+                            }
+                        }
+                    } else {
+                        None
+                    };
                     // Zero-copy hot path: record the user key for
                     // consume/dedup logic and mark the entry valid.
                     // key()/value() delegate to self.inner.
@@ -2062,7 +2114,19 @@ impl RegolithIterator {
                 self.consume_user_key_forward(user_key);
                 break;
             }
-            let value = self.inner.value().map(|s| s.to_vec()).unwrap_or_default();
+            // A merge operator may not fold a pointer's 29 bytes in place of
+            // the value it names, so a base is resolved before it joins.
+            let value = if vt == VALUE_TYPE_BLOB_INDEX {
+                match self.resolve_current_body(uk, vt) {
+                    Ok(Some(resolved)) => resolved.into_vec(),
+                    Ok(None) => self.inner.value().map(|s| s.to_vec()).unwrap_or_default(),
+                    // The caller reads the error off `self`, as it does for
+                    // every other failure inside this walk.
+                    Err(e) => return Err(e),
+                }
+            } else {
+                self.inner.value().map(|s| s.to_vec()).unwrap_or_default()
+            };
             match vt {
                 VALUE_TYPE_MERGE => {
                     operands_newest_first.push(value);
@@ -2128,7 +2192,25 @@ impl RegolithIterator {
                     break;
                 }
                 if seq <= self.snapshot_seq && (rt_seq == 0 || seq > rt_seq) {
-                    let v = self.inner.value_slice().unwrap_or_else(DbSlice::empty);
+                    // A reverse scan over large rows is exactly the read that
+                    // must see the bytes rather than the pointer, and the
+                    // terminator match below only knows the value type.
+                    let (vt, v) = if vt == VALUE_TYPE_BLOB_INDEX {
+                        match self.resolve_current_body(uk2, vt) {
+                            Ok(Some(resolved)) => (VALUE_TYPE_VALUE, resolved),
+                            Ok(None) => (
+                                VALUE_TYPE_VALUE,
+                                self.inner.value_slice().unwrap_or_else(DbSlice::empty),
+                            ),
+                            Err(e) => {
+                                self.error = Some(e);
+                                self.reverse_curr = None;
+                                return;
+                            }
+                        }
+                    } else {
+                        (vt, self.inner.value_slice().unwrap_or_else(DbSlice::empty))
+                    };
                     collected.push((seq, vt, v));
                 }
                 if let Err(e) = self.inner.advance_backward() {

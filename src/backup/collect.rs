@@ -97,7 +97,7 @@ impl BackupEngine {
                     format!("backup {id} cannot be read, so {what}: {e}"),
                 ))
             })?;
-            for (hash, _) in &listing.objects {
+            for (hash, _) in listing.objects.iter().chain(&listing.blob_objects) {
                 unlisted.remove(hash);
             }
         }

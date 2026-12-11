@@ -14,18 +14,22 @@ fn reduce(
     filter: Option<&dyn CompactionFilter>,
     group: Vec<Entry>,
 ) -> Vec<String> {
-    show(&Stripes::new(live, filter, merge, 1).reduce_group(group))
+    show(
+        &Stripes::new(live, filter, merge, None, 1)
+            .reduce_group(group)
+            .unwrap(),
+    )
 }
 
 #[test]
 fn top_is_the_smallest_live_snapshot_at_or_above_the_sequence() {
-    let stripes = Stripes::new(&[4, 9], None, None, 0);
+    let stripes = Stripes::new(&[4, 9], None, None, None, 0);
     assert_eq!(stripes.top(1), 4);
     assert_eq!(stripes.top(4), 4);
     assert_eq!(stripes.top(5), 9);
     assert_eq!(stripes.top(9), 9);
     assert_eq!(stripes.top(10), u64::MAX);
-    assert_eq!(Stripes::new(&[], None, None, 0).top(7), u64::MAX);
+    assert_eq!(Stripes::new(&[], None, None, None, 0).top(7), u64::MAX);
 }
 
 // Without a live snapshot the key is one stripe. These pin what compaction
@@ -243,7 +247,7 @@ fn tombstone_at(seq: u64) -> RangeTombstoneSet {
 
 #[test]
 fn a_tombstone_shadows_a_covered_entry_older_than_it() {
-    let stripes = Stripes::new(&[], None, None, 0);
+    let stripes = Stripes::new(&[], None, None, None, 0);
     let tombstones = tombstone_at(6);
     assert!(stripes.shadowed(&tombstones, b"c", 5));
     assert!(!stripes.shadowed(&tombstones, b"c", 6), "same sequence");
@@ -254,7 +258,7 @@ fn a_tombstone_shadows_a_covered_entry_older_than_it() {
 
 #[test]
 fn a_snapshot_below_a_tombstone_keeps_the_entries_it_reads() {
-    let stripes = Stripes::new(&[5], None, None, 0);
+    let stripes = Stripes::new(&[5], None, None, None, 0);
     let tombstones = tombstone_at(6);
     assert!(!stripes.shadowed(&tombstones, b"c", 5));
     assert!(!stripes.shadowed(&tombstones, b"c", 3));
@@ -262,7 +266,7 @@ fn a_snapshot_below_a_tombstone_keeps_the_entries_it_reads() {
 
 #[test]
 fn a_snapshot_at_a_tombstone_lets_it_shadow_the_stripe_beneath() {
-    let stripes = Stripes::new(&[6], None, None, 0);
+    let stripes = Stripes::new(&[6], None, None, None, 0);
     let tombstones = tombstone_at(6);
     assert!(stripes.shadowed(&tombstones, b"c", 5));
     assert!(stripes.shadowed(&tombstones, b"c", 1));
@@ -270,7 +274,7 @@ fn a_snapshot_at_a_tombstone_lets_it_shadow_the_stripe_beneath() {
 
 #[test]
 fn only_the_top_stripe_is_shadowed_by_a_tombstone_above_every_snapshot() {
-    let stripes = Stripes::new(&[4], None, None, 0);
+    let stripes = Stripes::new(&[4], None, None, None, 0);
     let tombstones = tombstone_at(9);
     assert!(stripes.shadowed(&tombstones, b"c", 7));
     assert!(!stripes.shadowed(&tombstones, b"c", 4));
@@ -278,6 +282,6 @@ fn only_the_top_stripe_is_shadowed_by_a_tombstone_above_every_snapshot() {
 
 #[test]
 fn an_empty_tombstone_set_shadows_nothing() {
-    let stripes = Stripes::new(&[], None, None, 0);
+    let stripes = Stripes::new(&[], None, None, None, 0);
     assert!(!stripes.shadowed(&RangeTombstoneSet::default(), b"c", 1));
 }

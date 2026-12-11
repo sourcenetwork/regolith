@@ -110,7 +110,7 @@ use compaction_gate::{CompactionGate, Exclusive};
 use drain::ActiveFlush;
 pub(crate) use foreground::Work;
 use lookup_key::{LookupKey, with_key_scratch};
-use manifest::{VersionEdit, VersionSet};
+use manifest::{Version, VersionEdit, VersionSet};
 use memtable::{MemTable, MemTableConfig};
 
 const STOP_TOO_MANY_MEMTABLES: &str = "stop: too many memtables";
@@ -339,6 +339,78 @@ fn resolve_multi_get_value(pseq: u64, popt: Option<DbSlice>, rt_seq: u64) -> Opt
     } else {
         None
     }
+}
+
+/// The body `value` stored under `user_key` with value type `value_type`,
+/// resolved as `want` asks.
+///
+/// Every value body that leaves the engine comes through here, so a pointer
+/// cannot resolve one way at a `get` and another at a scan. A memtable holds no
+/// blob-index entry, so its reads pass [`internal_key::VALUE_TYPE_VALUE`].
+fn resolve_body(
+    version: &Version,
+    user_key: &[u8],
+    value: &DbSlice,
+    value_type: u8,
+    want: blob::resolve::Want,
+) -> std::io::Result<blob::resolve::Body> {
+    blob::resolve::body(version, user_key, value_type, value.as_slice(), want)
+}
+
+/// Resolve one body into the bytes its caller must see: no copy when it is
+/// already the value, an owning slice when a pointer names it.
+fn resolve_value_body(
+    version: &Version,
+    user_key: &[u8],
+    value: DbSlice,
+    value_type: u8,
+) -> std::io::Result<DbSlice> {
+    match resolve_body(
+        version,
+        user_key,
+        &value,
+        value_type,
+        blob::resolve::Want::Bytes,
+    )? {
+        blob::resolve::Body::Inline => Ok(value),
+        blob::resolve::Body::Bytes(bytes) => Ok(DbSlice::from_vec(bytes)),
+        // A `Bytes` request never answers with a length.
+        blob::resolve::Body::Length(len) => Err(blob::corrupt(format!(
+            "a value body for {user_key:?} resolved to {len} bytes instead of its bytes"
+        ))),
+    }
+}
+
+/// The length a length-only read reports: a pointer's 29 bytes are not the
+/// value's length, so the record it names has to be asked.
+fn resolve_value_len(
+    cache: &BlockCache,
+    version: &Version,
+    user_key: &[u8],
+    reader: &SsTableReader,
+    lk: &LookupKey,
+    len: usize,
+    value_type: u8,
+) -> std::io::Result<usize> {
+    if value_type != internal_key::VALUE_TYPE_BLOB_INDEX {
+        return Ok(len);
+    }
+    // The scan that counted 29 bytes took no block, so this read pays the
+    // pointer and its record's header, never its bytes.
+    let body = with_key_scratch(|buf| reader.get(lk, buf, cache))?;
+    let LookupResult::Found { value, .. } = body else {
+        return Err(blob::corrupt(format!(
+            "the body for {user_key:?} is a pointer when counted and not when read"
+        )));
+    };
+    Ok(resolve_body(
+        version,
+        user_key,
+        &value,
+        internal_key::VALUE_TYPE_BLOB_INDEX,
+        blob::resolve::Want::Length,
+    )?
+    .len(value.len()))
 }
 
 fn set_multi_get_result(
@@ -1699,19 +1771,56 @@ impl RegolithEngine {
     /// caller asked for. The two arms run the same bloom check, index
     /// search, block read and block scan; they differ only in whether
     /// the winning value is handed back as bytes or as a length.
+    ///
+    /// A separated value is resolved here, so a caller of [`crate::Db::get`]
+    /// never sees the pointer a `put` of a large value left in the tree.
     fn probe_file(
         &self,
         reader: &SsTableReader,
         lk: &LookupKey,
         materialize: Materialize,
+        version: &Version,
     ) -> std::io::Result<LookupResult<PointValue>> {
+        let user_key = lk.prefixed_user_key();
         with_key_scratch(|buf| match materialize {
-            Materialize::Value => Ok(reader
-                .get(lk, buf, &self.cache)?
-                .map_value(PointValue::Value)),
-            Materialize::LengthOnly(limit) => Ok(reader
-                .get_size(lk, buf, &self.cache, limit)?
-                .map_value(PointValue::Length)),
+            Materialize::Value => Ok(match reader.get(lk, buf, &self.cache)? {
+                LookupResult::NotInTable => LookupResult::NotInTable,
+                LookupResult::FoundTombstone { seq } => LookupResult::FoundTombstone { seq },
+                LookupResult::Found {
+                    seq,
+                    value_type,
+                    value,
+                } => LookupResult::Found {
+                    seq,
+                    value_type,
+                    value: PointValue::Value(resolve_value_body(
+                        version, user_key, value, value_type,
+                    )?),
+                },
+            }),
+            Materialize::LengthOnly(limit) => {
+                Ok(match reader.get_size(lk, buf, &self.cache, limit)? {
+                    LookupResult::NotInTable => LookupResult::NotInTable,
+                    LookupResult::FoundTombstone { seq } => LookupResult::FoundTombstone { seq },
+                    LookupResult::Found {
+                        seq,
+                        value_type,
+                        value: len,
+                    } => LookupResult::Found {
+                        seq,
+                        value_type,
+                        value: PointValue::Length(resolve_value_len(
+                            &self.cache,
+                            version,
+                            user_key,
+                            reader,
+                            lk,
+                            len,
+                            value_type,
+                        )?),
+                    },
+                })
+            }
         })
     }
 
@@ -1841,8 +1950,8 @@ impl RegolithEngine {
                             PerfTimer::new(PerfTimerField::GetFromOutputFiles),
                         ));
                     }
-                    match self.probe_file(reader, lk, materialize)? {
-                        LookupResult::Found { seq, value } => {
+                    match self.probe_file(reader, lk, materialize, view.version.as_ref())? {
+                        LookupResult::Found { seq, value, .. } => {
                             ControlFlow::Break((seq > max_rt_seq).then_some(value))
                         }
                         LookupResult::FoundTombstone { .. } => ControlFlow::Break(None),
@@ -1860,6 +1969,9 @@ impl RegolithEngine {
     /// Every visible entry for `lk`'s key in `view`, newest first, through
     /// the first terminator: a value, a deletion, or a covering range
     /// tombstone standing in as one.
+    ///
+    /// Resolved as each body is collected, while the source it came from is
+    /// still in hand: a merge operator must fold bytes, never a pointer.
     fn merge_chain_in_view(&self, lk: &LookupKey, view: &ReadView) -> std::io::Result<MergeChain> {
         use internal_key::VALUE_TYPE_DELETION;
 
@@ -1891,6 +2003,20 @@ impl RegolithEngine {
                     chain.truncate(start + hidden);
                     chain.push((max_rt_seq, VALUE_TYPE_DELETION, DbSlice::empty()));
                     return Ok(ControlFlow::Break(()));
+                }
+                // Only the entries this source added, and only a pointer among
+                // them: resolving here means the fold below sees bytes.
+                for entry in chain.iter_mut().skip(start) {
+                    if entry.1 != internal_key::VALUE_TYPE_BLOB_INDEX {
+                        continue;
+                    }
+                    entry.2 = resolve_value_body(
+                        view.version.as_ref(),
+                        lk.prefixed_user_key(),
+                        core::mem::replace(&mut entry.2, DbSlice::empty()),
+                        entry.1,
+                    )?;
+                    entry.1 = internal_key::VALUE_TYPE_VALUE;
                 }
                 Ok(if terminated {
                     ControlFlow::Break(())
@@ -2100,7 +2226,14 @@ impl RegolithEngine {
                 }
                 lk.reset_prefixed(&entry.key, snapshot_seq);
                 match with_key_scratch(|buf| file.reader.get(&lk, buf, &self.cache))? {
-                    LookupResult::Found { seq, value } => {
+                    LookupResult::Found {
+                        seq,
+                        value_type,
+                        value,
+                    } => {
+                        // A batched read hands back the same bytes a single-key
+                        // one does, so a pointer is resolved here too.
+                        let value = resolve_value_body(version, &entry.key, value, value_type)?;
                         let value = resolve_multi_get_value(seq, Some(value), entry.max_rt);
                         set_multi_get_result(entry, &mut results, value);
                         unresolved -= 1;
@@ -2144,7 +2277,12 @@ impl RegolithEngine {
                 for file in run.iter().filter(|file| file.meta.num_entries > 0) {
                     lk.reset_prefixed(&entry.key, snapshot_seq);
                     match with_key_scratch(|buf| file.reader.get(&lk, buf, &self.cache))? {
-                        LookupResult::Found { seq, value } => {
+                        LookupResult::Found {
+                            seq,
+                            value_type,
+                            value,
+                        } => {
+                            let value = resolve_value_body(version, &entry.key, value, value_type)?;
                             let value = resolve_multi_get_value(seq, Some(value), entry.max_rt);
                             set_multi_get_result(entry, &mut results, value);
                             unresolved -= 1;

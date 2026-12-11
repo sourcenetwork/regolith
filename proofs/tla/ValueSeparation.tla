@@ -4,8 +4,20 @@
 \* file", and keep a 29-byte pointer in the tree in its place. The bytes are
 \* then written once, and a compaction copies the pointer rather than the
 \* value, and no longer has to guess from its length whether a body is one. This
-\* module models the ten things that can then go wrong, and shows what the
-\* design does that makes each impossible.
+\* module models the fourteen things that can then go wrong, ten on the write
+\* and lifetime side and four on the read side, and shows what the design does
+\* that makes each impossible.
+\*
+\* Tiny example of a read one. A key's value is 10 bytes over the threshold, so
+\* it goes into blob file 1 and the tree keeps 29 bytes of file number, offset
+\* and length instead. A caller reads the key. The read resolves those 29 bytes
+\* through the version it holds and hands back the value; handing back the 29
+\* bytes themselves would give the caller the engine's own bookkeeping. The
+\* other read-side example: a caller's own value is exactly 29 bytes and was
+\* written with separation off, and a compaction copies it beside a pointer, so
+\* the table holds both. A read that told a body by its length would look those
+\* 29 bytes up as an offset and report corruption for a key that never held a
+\* pointer.
 \*
 \* Tiny example of the first. A flush appends a value to blob file 1 and
 \* mints the pointer that replaces it in the table, but the file's bytes
@@ -40,10 +52,11 @@
 \* record of which files are live. So most of the rules this module checks are
 \* the rules the existing table machinery already keeps, applied to a second
 \* directory that src/engine/orphan_sweep.rs walks with its own rule. The two
-\* that are not are about the value type a separated entry carries, which is
-\* what lets the design drop the length test.
+\* that are not are about the value type a separated entry carries: what lets
+\* the design drop the length test, and what a read, a merge fold and a
+\* compaction filter are then handed.
 \*
-\* THE TEN GUARDS, and the invariant each protects.
+\* THE FOURTEEN GUARDS, and the invariant each protects.
 \*   PointerIsTagged       every entry that points into a blob file carries
 \*                         the blob-index value type, so a reader knows it
 \*                         is a pointer without measuring its body. RED
@@ -83,6 +96,37 @@
 \*                         entry, not only durable bytes, so a reopen can
 \*                         find it at all. RED UnsyncedDirEntry publishes a
 \*                         file whose entry never reached the disk.
+\*
+\* THE READ SIDE, the other four guards, about what the engine hands a caller,
+\* a merge operator and a compaction filter.
+\*   ReadReturnsValue      a read of a separated value hands back the bytes it
+\*                         was written with, never the 29 bytes of the pointer
+\*                         that stood in for them. RED ReadLeaksPointer skips
+\*                         the resolve and hands the pointer back.
+\*   InlineStaysInline     a caller's own value of the pointer's own width
+\*                         comes back as itself, in whatever table it sits
+\*                         and beside whatever pointers. RED ResolveByLength
+\*                         tells a body by its length alone and reads this
+\*                         value as a pointer.
+\*   MergeNeverFoldsPointer
+\*                         a merge operator is handed bytes, so a chain that
+\*                         reaches a pointer has resolved it first. RED
+\*                         FoldPointer folds the pointer body itself.
+\*   FilterNeverSeesPointer
+\*                         a compaction filter judges the real value, so a
+\*                         pointer's blob is read before the filter is called.
+\*                         RED FilterSeesPointer hands the filter the 29 bytes.
+\*
+\* WHY THE TYPE AND NOT A TABLE FLAG. A pointer is told from an inline body by
+\* its length alone in the design this one replaced, and 29 bytes is a legal
+\* value length, so the length cannot decide. That design gave each table a
+\* flag saying whether it might hold pointers, and the flag could not survive a
+\* compaction: the output table's flag is the OR of its inputs', so a table
+\* merged from one written with separation on and one written with it off
+\* claimed pointers it did not hold, and the caller's 29-byte value in it read
+\* as an address (CompactMixed below, and InlineStaysInline is the guard).
+\* The type byte is the entry's own, copied by a compaction like every other
+\* byte of the entry, so no table-level fact is needed.
 \*
 \* THE FIXES THIS STAGE MADE, and where they show here.
 \*   Create now syncs the `blobs` directory on every call, not only on the
@@ -170,12 +214,35 @@
 \*   dirDurable    the entries a sync of the `blobs` directory put on the disk,
 \*                 src/engine/blob/write.rs:64
 \*   replayed      RegolithEngine::open having returned
+\*   SeparateValue the flush's separating arm writing the pointer under
+\*                 VALUE_TYPE_BLOB_INDEX (src/engine/blob/separation.rs,
+\*                 src/engine/flush.rs)
+\*   CompactMixed  a compaction copying a pointer entry and a caller's 29-byte
+\*                 entry into one output table, each key and type unchanged
+\*                 (src/engine/compaction.rs)
+\*   ReadValue     resolve::body, src/engine/blob/resolve.rs, the one place a
+\*                 body becomes what a get or a scan sees
+\*   MergeInto     the merge chain resolving a blob-index base before the
+\*                 operator folds onto it, src/engine/mod.rs and
+\*                 src/engine/iterator.rs
+\*   Filter        Stripes::filter_value handing the filter the resolved
+\*                 value, src/engine/compaction/stripes.rs
+\*   separated     the entries a flush wrote under VALUE_TYPE_BLOB_INDEX
+\*                 (src/engine/internal_key.rs)
+\*   inlineBody    the entries under VALUE_TYPE_VALUE whose body is
+\*                 BLOB_POINTER_LEN bytes (src/engine/blob/mod.rs)
+\*   mixed         one table holding both, after a compaction merged a
+\*                 separating table with a plain one (src/engine/compaction.rs)
+\*   read, foldInput, filterInput
+\*                 what each caller, operator and filter is handed, all from
+\*                 resolve::body (src/engine/blob/resolve.rs)
 \*   NextFileId    Version::next_file_id, src/engine/manifest.rs:103, the
 \*                 value the sweep tests against at orphan_sweep.rs:166
 \*   TypeOK, PointerIsTagged, InlineNeverTagged, PointerHasBytes,
 \*   PointersArePublished, SnapshotFilesKept, ReplayKeepsFiles,
 \*   NoGcDuringCompaction, SweepKeepsNamedFiles, SweepKeepsForeignFiles,
-\*   DirEntriesDurable
+\*   DirEntriesDurable, ReadReturnsValue, InlineStaysInline,
+\*   MergeNeverFoldsPointer, FilterNeverSeesPointer
 \*                 properties of the state above; none is a separate check in
 \*                 the code, each is the contract the code above must keep.
 \*
@@ -241,6 +308,10 @@
 \*   MC_ValueSeparation_Red_SweepNamedFile        SweepKeepsNamedFiles fails.
 \*   MC_ValueSeparation_Red_SweepForeignFile      SweepKeepsForeignFiles fails.
 \*   MC_ValueSeparation_Red_UnsyncedDirEntry      DirEntriesDurable fails.
+\*   MC_ValueSeparation_Red_ReadLeaksPointer      ReadReturnsValue fails.
+\*   MC_ValueSeparation_Red_ResolveByLength       InlineStaysInline fails.
+\*   MC_ValueSeparation_Red_FoldPointer           MergeNeverFoldsPointer fails.
+\*   MC_ValueSeparation_Red_FilterSeesPointer     FilterNeverSeesPointer fails.
 
 \* Borrow the standard definitions of numbers and finite sets.
 EXTENDS Naturals, FiniteSets
@@ -275,7 +346,12 @@ CONSTANTS
   NextFileId
 
 \* TLC refuses a configuration that names no known bug.
-ASSUME Mutant \in {"none", "UntaggedPointer", "TagInline", "PointerBeforeFile", "UnpublishedPointer", "DropUnderSnapshot", "ReplayForgetsFiles", "GcDuringCompaction", "SweepNamedFile", "SweepForeignFile", "UnsyncedDirEntry"}
+ASSUME Mutant \in
+  {"none", "UntaggedPointer", "TagInline", "PointerBeforeFile",
+   "UnpublishedPointer", "DropUnderSnapshot", "ReplayForgetsFiles",
+   "GcDuringCompaction", "SweepNamedFile", "SweepForeignFile",
+   "UnsyncedDirEntry", "ReadLeaksPointer", "ResolveByLength", "FoldPointer",
+   "FilterSeesPointer"}
 
 \* The two value types an entry may carry. In the code: the last byte of an
 \* internal key, VALUE_TYPE_BLOB_INDEX for a pointer and VALUE_TYPE_VALUE or
@@ -346,10 +422,39 @@ VARIABLES
   dirDurable,
   \* TRUE once a power cut has happened and the reopen has replayed the
   \* manifest. In the code: the state RegolithEngine::open returns in.
-  replayed
+  replayed,
+  \* The keys whose body in the tree is a pointer: the entries a flush wrote
+  \* under VALUE_TYPE_BLOB_INDEX (src/engine/flush.rs). In the code: the
+  \* entries any read must resolve before a caller sees them.
+  separated,
+  \* The keys whose body in the tree is a caller's own value exactly as wide
+  \* as a pointer. In the code: an entry under VALUE_TYPE_VALUE whose body is
+  \* BLOB_POINTER_LEN bytes, which the type byte is what keeps from being read
+  \* as an address (src/engine/internal_key.rs).
+  inlineBody,
+  \* The keys whose entry now sits in a table that holds both a pointer and
+  \* such a body, because a compaction merged a table written with separation
+  \* on with one written with it off. In the code: a compaction copies every
+  \* entry's value type and nothing else (src/engine/compaction.rs).
+  mixed,
+  \* What each key's most recent read handed back: the value, the pointer's
+  \* own bytes, a corruption error, or nothing yet. In the code: what
+  \* resolve::body returns (src/engine/blob/resolve.rs).
+  read,
+  \* What a merge fold was handed as its base, per key: the value, the
+  \* pointer's bytes, or nothing yet. In the code: the base a merge chain
+  \* folds its operands onto (src/engine/mod.rs), after the chain has
+  \* resolved a pointer entry (src/engine/blob/resolve.rs).
+  foldInput,
+  \* What a compaction filter judged, per key: the value, the pointer's
+  \* bytes, or nothing yet. In the code: the value CompactionFilter::filter
+  \* is called with (src/engine/compaction/stripes.rs).
+  filterInput
 
 \* Every variable, so a step that changes none of them is a stutter.
-vars == <<onDisk, pointers, inline, manifest, snapFiles, compacting, replayFiles, swept, dirDurable, replayed>>
+vars == <<onDisk, pointers, inline, manifest, snapFiles, compacting, replayFiles,
+          swept, dirDurable, replayed, separated, inlineBody, mixed, read, foldInput,
+          filterInput>>
 
 \* Whether any live snapshot's version names blob file f.
 NamedBySnapshot(f) ==
@@ -386,6 +491,18 @@ Init ==
   /\ dirDurable = {}
   \* No power cut has happened.
   /\ replayed    = FALSE
+  \* No value has been separated into a blob file.
+  /\ separated   = {}
+  \* No caller's value of the pointer's own width has been written.
+  /\ inlineBody  = {}
+  \* No compaction has merged a separating table with a plain one.
+  /\ mixed       = {}
+  \* No key has been read.
+  /\ read        = [k \in Keys |-> "unread"]
+  \* No merge fold has run.
+  /\ foldInput   = [k \in Keys |-> "unread"]
+  \* No compaction filter has run.
+  /\ filterInput = [k \in Keys |-> "unread"]
 
 \* A value that was too large to keep in the tree is appended to blob file f
 \* and the file is synced, so its bytes are durable. It is not named by the
@@ -401,7 +518,9 @@ AppendValue(f) ==
   \* Its bytes are durable now.
   /\ onDisk' = onDisk \cup {f}
   \* Nothing else changes.
-  /\ UNCHANGED <<pointers, inline, manifest, snapFiles, compacting, replayFiles, swept, replayed, dirDurable>>
+  /\ UNCHANGED <<pointers, inline, manifest, snapFiles, compacting, replayFiles, swept,
+                 replayed, dirDurable, mixed, separated, inlineBody, read, foldInput,
+                 filterInput>>
 
 \* Blob file f's directory entry is made durable: `sync_parent_dir` fsyncs the
 \* `blobs` directory, which is what puts the entry naming f on the disk. The
@@ -424,7 +543,9 @@ DurableDirEntry(f) ==
   \* "UnsyncedDirEntry" skips it and publishes the file anyway.
   /\ dirDurable' = dirDurable \cup {f}
   \* Nothing else changes.
-  /\ UNCHANGED <<onDisk, pointers, inline, manifest, snapFiles, compacting, replayFiles, swept, replayed>>
+  /\ UNCHANGED <<onDisk, pointers, inline, manifest, snapFiles, compacting,
+                 replayFiles, swept, replayed, mixed, separated, inlineBody, read,
+                 foldInput, filterInput>>
 
 \* Blob file f is sealed, finished and published: its manifest record is
 \* synced, so the manifest names it and a replayed version reopens it. In the
@@ -448,7 +569,9 @@ PublishFile(f) ==
   \* The manifest names it.
   /\ manifest' = manifest \cup {f}
   \* Nothing else changes.
-  /\ UNCHANGED <<onDisk, pointers, inline, snapFiles, compacting, replayFiles, swept, replayed, dirDurable>>
+  /\ UNCHANGED <<onDisk, pointers, inline, snapFiles, compacting, replayFiles, swept,
+                 replayed, dirDurable, mixed, separated, inlineBody, read, foldInput,
+                 filterInput>>
 
 \* A durable table entry pointing into blob file f is written: some key's
 \* value now lives in f, and a reopen will look it up there. The flush mints
@@ -477,7 +600,9 @@ WritePointer(f) ==
   \* the mutant leaves the type as the plain value it was.
   /\ pointers' = pointers \cup {<<f, IF Mutant = "UntaggedPointer" THEN "value" ELSE "blobindex">>}
   \* Nothing else changes.
-  /\ UNCHANGED <<onDisk, inline, manifest, snapFiles, compacting, replayFiles, swept, replayed, dirDurable>>
+  /\ UNCHANGED <<onDisk, inline, manifest, snapFiles, compacting, replayFiles, swept,
+                 replayed, dirDurable, mixed, separated, inlineBody, read, foldInput,
+                 filterInput>>
 
 \* The flush's other arm: a key's body stays in the table itself. The entry
 \* keeps the type the memtable gave it, VALUE_TYPE_VALUE for a value and
@@ -496,9 +621,15 @@ WriteInline(k) ==
   \* The entry is in the table, under the value type, unless the mutant tags
   \* it as a pointer.
   /\ inline' = inline \cup {<<k, IF Mutant = "TagInline" THEN "blobindex" ELSE "value">>}
+  \* The model takes this body to be exactly as wide as a pointer, since that is
+  \* the only width a read can get wrong, and records the key so the read-side
+  \* guards have a caller's own 29 bytes to look at.
+  /\ inlineBody' = inlineBody \cup {k}
   \* Nothing else changes: no blob file is created and no manifest record is
   \* written, which is why a flush that separates nothing writes no blob file.
-  /\ UNCHANGED <<onDisk, pointers, manifest, snapFiles, compacting, replayFiles, swept, replayed, dirDurable>>
+  /\ UNCHANGED <<onDisk, pointers, manifest, snapFiles, compacting, replayFiles, swept,
+                 replayed, dirDurable, mixed, separated, read, foldInput,
+                 filterInput>>
 
 \* A reader pins a version. Every blob file the version names is now held
 \* open by that reader, so its bytes stay readable however the manifest moves
@@ -519,7 +650,9 @@ TakeSnapshot(s) ==
   \* It names the blob files the manifest names now.
   /\ snapFiles' = [snapFiles EXCEPT ![s] = manifest]
   \* Nothing else changes.
-  /\ UNCHANGED <<onDisk, pointers, inline, manifest, compacting, replayFiles, swept, replayed, dirDurable>>
+  /\ UNCHANGED <<onDisk, pointers, inline, manifest, compacting, replayFiles, swept,
+                 replayed, dirDurable, mixed, separated, inlineBody, read, foldInput,
+                 filterInput>>
 
 \* The reader holding snapshot s goes away, so s names nothing and stops
 \* keeping any blob file alive.
@@ -533,7 +666,9 @@ DropSnapshot(s) ==
   \* It names nothing now.
   /\ snapFiles' = [snapFiles EXCEPT ![s] = {}]
   \* Nothing else changes.
-  /\ UNCHANGED <<onDisk, pointers, inline, manifest, compacting, replayFiles, swept, replayed, dirDurable>>
+  /\ UNCHANGED <<onDisk, pointers, inline, manifest, compacting, replayFiles, swept,
+                 replayed, dirDurable, mixed, separated, inlineBody, read, foldInput,
+                 filterInput>>
 
 \* A compaction begins and reads blob file f: the tables it is rewriting hold
 \* records in f, so it needs f's bytes and f's name until it is done.
@@ -547,7 +682,9 @@ StartCompaction(f) ==
   \* A compaction reads it.
   /\ compacting' = compacting \cup {f}
   \* Nothing else changes.
-  /\ UNCHANGED <<onDisk, pointers, inline, manifest, snapFiles, replayFiles, swept, replayed, dirDurable>>
+  /\ UNCHANGED <<onDisk, pointers, inline, manifest, snapFiles, replayFiles, swept,
+                 replayed, dirDurable, mixed, separated, inlineBody, read, foldInput,
+                 filterInput>>
 
 \* The compaction finishes: it no longer reads f.
 EndCompaction(f) ==
@@ -558,7 +695,9 @@ EndCompaction(f) ==
   \* It no longer does.
   /\ compacting' = compacting \ {f}
   \* Nothing else changes.
-  /\ UNCHANGED <<onDisk, pointers, inline, manifest, snapFiles, replayFiles, swept, replayed, dirDurable>>
+  /\ UNCHANGED <<onDisk, pointers, inline, manifest, snapFiles, replayFiles, swept,
+                 replayed, dirDurable, mixed, separated, inlineBody, read, foldInput,
+                 filterInput>>
 
 \* The last table entry pointing into blob file f is compacted away, so no key
 \* the tree can reach points into f any more. Its bytes are then dead.
@@ -570,7 +709,9 @@ DropPointers(f) ==
   \* No durable entry points into it now.
   /\ pointers' = { p \in pointers : p[1] # f }
   \* Nothing else changes.
-  /\ UNCHANGED <<onDisk, inline, manifest, snapFiles, compacting, replayFiles, swept, replayed, dirDurable>>
+  /\ UNCHANGED <<onDisk, inline, manifest, snapFiles, compacting, replayFiles, swept,
+                 replayed, dirDurable, mixed, separated, inlineBody, read, foldInput,
+                 filterInput>>
 
 \* The collector drops blob file f: the manifest stops naming it. This is
 \* NOT the sweep that runs at open. It is manifest-based collection, whose
@@ -601,7 +742,9 @@ CollectFile(f) ==
   \* The manifest stops naming it.
   /\ manifest' = manifest \ {f}
   \* Nothing else changes.
-  /\ UNCHANGED <<onDisk, pointers, inline, snapFiles, compacting, replayFiles, swept, replayed, dirDurable>>
+  /\ UNCHANGED <<onDisk, pointers, inline, snapFiles, compacting, replayFiles, swept,
+                 replayed, dirDurable, mixed, separated, inlineBody, read, foldInput,
+                 filterInput>>
 
 \* The open-time orphan sweep removes blob file f from the disk. This is
 \* `sweep_unreferenced_blob_files` (src/engine/orphan_sweep.rs:120), called
@@ -633,7 +776,9 @@ SweepFile(f) ==
   \* Nothing else changes: the sweep writes no manifest edit, and it runs
   \* before any reader exists, so no snapshot, compaction or pointer moves and
   \* the reopen stays done.
-  /\ UNCHANGED <<pointers, inline, manifest, snapFiles, compacting, replayFiles, swept, replayed, dirDurable>>
+  /\ UNCHANGED <<pointers, inline, manifest, snapFiles, compacting, replayFiles, swept,
+                 replayed, dirDurable, mixed, separated, inlineBody, read, foldInput,
+                 filterInput>>
 
 \* A power cut, then a reopen: the manifest is replayed and the version it
 \* builds is what a reader starts from. The design opens every blob file the
@@ -655,7 +800,133 @@ Replay ==
   \* Nothing else changes: the surviving bytes, the pointers, the manifest, the
   \* snapshots, the compactions and those directory entries all stay as they
   \* were. The sweep that follows is SweepFile's own step.
-  /\ UNCHANGED <<onDisk, pointers, inline, manifest, snapFiles, compacting, dirDurable>>
+  /\ UNCHANGED <<onDisk, pointers, inline, manifest, snapFiles, compacting, dirDurable,
+                 mixed, separated, inlineBody, read, foldInput, filterInput>>
+
+\* A key's value is over the threshold, so it is appended to a blob file and a
+\* pointer to it is what the tree keeps. In the code: the flush appends the
+\* record and writes the entry re-encoded under VALUE_TYPE_BLOB_INDEX
+\* (src/engine/blob/separation.rs, src/engine/flush.rs). The file it points
+\* into is one a durable pointer already names, which is what WritePointer
+\* put in `pointers`.
+SeparateValue(k) ==
+  \* When: no power cut has happened yet,
+  /\ ~replayed
+  \* and k is a key of this run,
+  /\ k \in Keys
+  \* whose entry is not already a body of its own
+  /\ \A t \in Types : <<k, t>> \notin inline
+  \* nor already a pointer,
+  /\ k \notin separated
+  \* and a durable entry points into a blob file, so there is a record a
+  \* pointer can name.
+  /\ PointedFiles # {}
+  \* Its body in the tree is a pointer now.
+  /\ separated' = separated \cup {k}
+  \* Nothing else changes.
+  /\ UNCHANGED <<onDisk, pointers, inline, manifest, snapFiles, compacting, replayFiles,
+                 swept, dirDurable, replayed, inlineBody, mixed, read, foldInput,
+                 filterInput>>
+
+\* A compaction merges a table written with separation on and one written with
+\* it off into one output table, so that table holds a pointer and a caller's
+\* body of the pointer's own width side by side. In the code: compaction copies
+\* each entry's key and body unchanged, the type byte included
+\* (src/engine/compaction.rs). The design this one replaced gave each table a
+\* flag saying it might hold pointers and set the output's to the OR of its
+\* inputs', so this caller's body read as an address; there is no such flag
+\* here, and every entry's own type is what a read asks.
+CompactMixed(k) ==
+  \* When: no power cut has happened yet,
+  /\ ~replayed
+  \* and k's body is a caller's value of the pointer's own width,
+  /\ k \in inlineBody
+  \* and a durable entry points into a blob file, so the output table holds a
+  \* pointer as well,
+  /\ PointedFiles # {}
+  \* and no compaction has put it beside one yet.
+  /\ k \notin mixed
+  \* It sits in a table that holds both now.
+  /\ mixed' = mixed \cup {k}
+  \* Nothing else changes: the type each entry carries is copied, so `separated`
+  \* and `inlineBody` are the same before and after.
+  /\ UNCHANGED <<onDisk, pointers, inline, manifest, snapFiles, compacting, replayFiles,
+                 swept, dirDurable, replayed, separated, inlineBody, read, foldInput,
+                 filterInput>>
+
+\* What a read of key k hands back. In the design a read asks the entry's value
+\* type: a blob-index entry is resolved through the version the reader holds,
+\* and every other entry is its own body. The two mutants are the two ways that
+\* goes wrong. "ReadLeaksPointer" skips the resolve for a pointer and hands its
+\* bytes back. "ResolveByLength" asks the body's width instead of its type, so
+\* a caller's own 29 bytes are decoded as an address, fail the pointer's
+\* checksum, and read as corruption.
+ReadOf(k) ==
+  \* The pointer's bytes, when the resolve is skipped for a separated value,
+  CASE Mutant = "ReadLeaksPointer" /\ k \in separated -> "pointer"
+  \* a corruption error, when a caller's own 29 bytes are taken for a pointer,
+    [] Mutant = "ResolveByLength" /\ k \in inlineBody -> "error"
+  \* and the value itself in every other case.
+    [] OTHER -> "value"
+
+\* A caller reads key k back. In the code: Db::get, which resolves whatever the
+\* entry it finds points into (src/engine/blob/resolve.rs).
+ReadValue(k) ==
+  \* When: no power cut has happened yet,
+  /\ ~replayed
+  \* and k is a key of this run,
+  /\ k \in Keys
+  \* whose value has been written, either way.
+  /\ k \in separated \cup inlineBody
+  \* The caller is handed what ReadOf says.
+  /\ read' = [read EXCEPT ![k] = ReadOf(k)]
+  \* Nothing else changes.
+  /\ UNCHANGED <<onDisk, pointers, inline, manifest, snapFiles, compacting, replayFiles,
+                 swept, dirDurable, replayed, separated, inlineBody, mixed, foldInput,
+                 filterInput>>
+
+\* A merge operand over key k is folded onto the base the chain found. In the
+\* design the chain resolves a blob-index base before the operator sees
+\* anything, so the operator is handed bytes (src/engine/mod.rs, the chain
+\* rewrite; src/engine/iterator.rs). The mutant "FoldPointer" folds the
+\* pointer's own bytes, which the operator then treats as the value.
+MergeInto(k) ==
+  \* When: no power cut has happened yet,
+  /\ ~replayed
+  \* and k is a key of this run,
+  /\ k \in Keys
+  \* whose chain has not been folded yet.
+  /\ foldInput[k] = "unread"
+  \* The operator is handed the base's bytes, unless the mutant hands it a
+  \* pointer's.
+  /\ foldInput' = [foldInput EXCEPT ![k] =
+       IF Mutant = "FoldPointer" /\ k \in separated THEN "pointer" ELSE "value"]
+  \* Nothing else changes.
+  /\ UNCHANGED <<onDisk, pointers, inline, manifest, snapFiles, compacting, replayFiles,
+                 swept, dirDurable, replayed, separated, inlineBody, mixed, read,
+                 filterInput>>
+
+\* A compaction filter judges key k's entry and decides whether to keep it. In
+\* the design a blob-index entry's blob is read before the filter is called, so
+\* the filter judges the value the caller wrote (src/engine/compaction/stripes.rs,
+\* and the TTL filter that has to expire a large value, src/ttl.rs). The mutant
+\* "FilterSeesPointer" calls it with the pointer's 29 bytes.
+Filter(k) ==
+  \* When: no power cut has happened yet,
+  /\ ~replayed
+  \* and k is a key of this run,
+  /\ k \in Keys
+  \* whose entry a filter has not judged yet.
+  /\ filterInput[k] = "unread"
+  \* The filter is handed the value's bytes, unless the mutant hands it a
+  \* pointer's.
+  /\ filterInput' = [filterInput EXCEPT ![k] =
+       IF Mutant = "FilterSeesPointer" /\ k \in separated THEN "pointer" ELSE "value"]
+  \* Nothing else changes.
+  /\ UNCHANGED <<onDisk, pointers, inline, manifest, snapFiles, compacting, replayFiles,
+                 swept, dirDurable, replayed, separated, inlineBody, mixed, read,
+                 foldInput>>
+
 
 \* Every step the system can take.
 Next ==
@@ -683,6 +954,16 @@ Next ==
   \/ \E f \in Files : CollectFile(f)
   \* or the open's sweep removes a file the replayed version does not name,
   \/ \E f \in Files : SweepFile(f)
+  \* or a value over the threshold is written as a pointer into a blob file,
+  \/ \E k \in Keys : SeparateValue(k)
+  \* or a compaction puts it beside a pointer,
+  \/ \E k \in Keys : CompactMixed(k)
+  \* or a caller reads a key's value back,
+  \/ \E k \in Keys : ReadValue(k)
+  \* or a merge operand is folded onto its base,
+  \/ \E k \in Keys : MergeInto(k)
+  \* or a compaction filter judges an entry,
+  \/ \E k \in Keys : Filter(k)
   \* or the power fails and the database reopens.
   \/ Replay
 
@@ -715,6 +996,18 @@ TypeOK ==
   /\ dirDurable \subseteq Files
   \* A yes or a no.
   /\ replayed \in BOOLEAN
+  \* Every separated key is a key of this run.
+  /\ separated \subseteq Keys
+  \* Every key whose body is the pointer's width is a key of this run.
+  /\ inlineBody \subseteq Keys
+  \* Every key a compaction put beside a pointer is a key of this run.
+  /\ mixed \subseteq Keys
+  \* A read reports one of the four things it can report.
+  /\ \A k \in Keys : read[k] \in {"unread", "value", "pointer", "error"}
+  \* A fold was handed a value, a pointer's bytes, or nothing yet.
+  /\ \A k \in Keys : foldInput[k] \in {"unread", "value", "pointer"}
+  \* A filter judged a value, a pointer's bytes, or nothing yet.
+  /\ \A k \in Keys : filterInput[k] \in {"unread", "value", "pointer"}
 
 \* THE FIRST GUARD, and the point of this change: a table entry that points
 \* into a blob file carries the blob-index value type, so a reader knows the
@@ -844,6 +1137,53 @@ DirEntriesDurable ==
   \* never reached the disk before it; the sweep runs after and cannot take an
   \* entry away.
   \/ manifest \subseteq dirDurable
+
+\* THE ELEVENTH GUARD. A read of a separated value hands back the bytes the
+\* value was written with, never the pointer that stood in for them. Example
+\* ruled out: a caller reads a key whose value was separated, is handed 29
+\* bytes of file number, offset and length, and writes them back, so the value
+\* itself is gone. The program needs this because the pointer is the engine's
+\* bookkeeping and no caller can tell it from data
+\* (src/engine/blob/resolve.rs, which every read path goes through).
+ReadReturnsValue ==
+  \* No read of a separated value hands back the pointer's bytes.
+  \A k \in separated : read[k] # "pointer"
+
+\* THE TWELFTH GUARD. A caller's own value of the pointer's own width comes
+\* back as itself, in whatever table it sits: alone, or beside a pointer a
+\* compaction copied next to it. Example ruled out: a key holds a 29-byte
+\* value written with separation off, a read tells it by its length, decodes
+\* it as an address, its checksum does not cover it, and the key reports
+\* corruption although it never held a pointer. The program needs this
+\* because 29 bytes is a legal value length, so only the entry's type byte can
+\* settle it (src/engine/internal_key.rs, VALUE_TYPE_BLOB_INDEX).
+InlineStaysInline ==
+  \* A caller's 29-byte value that has been read hands that value back, and one
+  \* that has not been read yet is no evidence either way.
+  \A k \in inlineBody : read[k] \in {"unread", "value"}
+
+\* THE THIRTEENTH GUARD. A merge operator is handed bytes, never a pointer, so
+\* a chain whose base was separated folds onto the value. Example ruled out: a
+\* key has a 5000-byte value in a blob file and an operand over it, the chain
+\* hands the operator the 29 pointer bytes, and the operator appends them to
+\* the operand: the value is replaced by bookkeeping. The program needs this
+\* because the operator's result is what the tree keeps
+\* (src/engine/mod.rs, the chain rewrite to VALUE_TYPE_VALUE).
+MergeNeverFoldsPointer ==
+  \* No fold was handed a pointer's bytes.
+  \A k \in Keys : foldInput[k] # "pointer"
+
+\* THE FOURTEENTH GUARD. A compaction filter judges the real value, never a
+\* pointer, so a filter that expires or rewrites a value sees the bytes the
+\* caller wrote. Example ruled out: a database with TTL turns separation on,
+\* every large value is separated, the filter's early return skips each
+\* pointer entry, and no large value ever expires while every small one does.
+\* The program needs this because the filter's decision is what the compaction
+\* writes (src/engine/compaction/stripes.rs, src/ttl.rs).
+FilterNeverSeesPointer ==
+  \* No filter judged a pointer's bytes.
+  \A k \in Keys : filterInput[k] # "pointer"
+
 
 \* The witness for the OTHER side of that boundary, which the guard must not
 \* make vacuous: a file BELOW the id and named by no replayed version IS the

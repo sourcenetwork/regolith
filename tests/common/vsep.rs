@@ -34,9 +34,9 @@ const NO_AUTO: usize = 1_000_000;
 
 // ---- options -----------------------------------------------------------------------------
 
-/// Turns separation on for a run: the tests resolve the pointers `get` hands back themselves.
+/// Separation on; reads resolve, so these tests assert on values.
 pub fn on(options: Options) -> Options {
-    options.value_separation_for_write_tests(true)
+    options.value_separation(true)
 }
 
 pub fn separating(options: Options) -> Options {
@@ -589,7 +589,7 @@ pub fn reopen_both_ways(db_dir: &Path, history: &History, acked: &[usize]) {
     }
 }
 
-// ---- checks: #320 (no read path; resolve pointers by hand) -------------------------------------
+// ---- checks shared by both halves --------------------------------------------------------------
 
 fn le32(b: &[u8]) -> u32 {
     u32::from_le_bytes(b[..4].try_into().unwrap())
@@ -598,53 +598,28 @@ fn le64(b: &[u8]) -> u64 {
     u64::from_le_bytes(b[..8].try_into().unwrap())
 }
 
-/// A stored body is a pointer when it is 29 bytes and starts with the format byte 1.
-pub fn pointer_file(body: &[u8]) -> Option<u64> {
-    (body.len() == 29 && body[0] == 1).then(|| le64(&body[1..9]))
+/// The blob files left in the blobs directory after the open's sweep: it removes every blob file
+/// the version does not name, bar one whose id the version has not yet handed out from.
+pub fn live_blob_files(db_dir: &Path) -> BTreeSet<u64> {
+    let dir = db_dir.join("blobs");
+    let entries = match std::fs::read_dir(&dir) {
+        Ok(entries) => entries,
+        Err(_) => return BTreeSet::new(),
+    };
+    entries
+        .filter_map(|e| e.ok())
+        .filter_map(|e| {
+            e.file_name()
+                .to_str()
+                .and_then(|n| n.strip_suffix(".blob"))
+                .and_then(|n| n.parse().ok())
+        })
+        .collect()
 }
 
-/// The value a pointer names, read from its blob file with no engine code.
-pub fn resolve(db_dir: &Path, key: &[u8], body: &[u8]) -> Vec<u8> {
-    let (file, offset, len) = (
-        le64(&body[1..9]),
-        le64(&body[9..17]) as usize,
-        le64(&body[17..25]) as usize,
-    );
-    let path = db_dir.join("blobs").join(blob_name(file));
-    let bytes = std::fs::read(&path).unwrap_or_else(|e| {
-        panic!(
-            "a pointer names {}, which cannot be read: {e}",
-            path.display()
-        )
-    });
-    assert!(
-        offset + 16 <= bytes.len(),
-        "pointer past the end of {}",
-        path.display()
-    );
-    let key_len = le32(&bytes[offset + 4..]) as usize;
-    assert_eq!(
-        le64(&bytes[offset + 8..]) as usize,
-        len,
-        "record length disagrees with its pointer in {}",
-        path.display()
-    );
-    let (start, end) = (offset + 16, offset + 16 + key_len + len);
-    assert!(
-        end <= bytes.len(),
-        "record runs past the end of {}",
-        path.display()
-    );
-    assert!(
-        bytes[start..start + key_len].ends_with(key),
-        "record at {offset} in {} is for another key",
-        path.display()
-    );
-    bytes[start + key_len..end].to_vec()
-}
-
-/// Whole records from byte 0 to the exact end of the file; the record count.
-pub fn walk_blob_file(path: &Path) -> usize {
+/// Whole records from byte 0 to the exact end of the file; the record count. Strict: for a file
+/// the version names, which the open has already held to its recorded size.
+pub fn walk_blob_file_exact(path: &Path) -> usize {
     let bytes = std::fs::read(path)
         .unwrap_or_else(|e| panic!("blob file {} unreadable: {e}", path.display()));
     let (mut at, mut records) = (0usize, 0usize);
@@ -671,31 +646,19 @@ pub fn walk_blob_file(path: &Path) -> usize {
     records
 }
 
-/// Prefix + acked check on the state with pointers resolved; the file numbers live pointers name.
+/// Prefix + acked check on the recovered state; the blob files left on disk after the sweep.
+///
+/// The bytes of a value are checked through the read path, which resolves the pointer the version
+/// publishes; a file the sweep kept is one a cut may have left torn or empty, so walking one here
+/// would assert what the format does not promise.
 pub fn check_recovered(
     db: &Db,
     db_dir: &Path,
     history: &History,
     acked: &[usize],
 ) -> (PrefixReport, BTreeSet<u64>) {
-    let raw = fault::recovered_state(db).unwrap_or_else(|e| panic!("{e}"));
-    let mut files = BTreeSet::new();
-    let resolved: Vec<(Vec<u8>, Vec<u8>)> = raw
-        .into_iter()
-        .map(|(k, v)| match pointer_file(&v) {
-            Some(file) => {
-                files.insert(file);
-                let bytes = resolve(db_dir, &k, &v);
-                (k, bytes)
-            }
-            None => (k, v),
-        })
-        .collect();
-    let report =
-        fault::validate_prefix_of_state(&resolved, history).unwrap_or_else(|e| panic!("{e}"));
+    let state = fault::recovered_state(db).unwrap_or_else(|e| panic!("{e}"));
+    let report = fault::validate_prefix_of_state(&state, history).unwrap_or_else(|e| panic!("{e}"));
     fault::assert_acked_survived(&report, acked);
-    for file in &files {
-        walk_blob_file(&db_dir.join("blobs").join(blob_name(*file)));
-    }
-    (report, files)
+    (report, live_blob_files(db_dir))
 }

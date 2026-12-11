@@ -430,6 +430,7 @@ impl Flusher {
                 num_entries,
                 global_seq: None,
                 deletions: Some(summary.deletions),
+                // The option the flush separated under is the flag its readers need.
             },
             reader,
             summary.newest_seq,

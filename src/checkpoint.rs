@@ -192,6 +192,27 @@ fn capture_into_between(
             }
         }
 
+        // A pointer inside one of those tables names a blob file by number,
+        // and the manifest written below names it too: a checkpoint without
+        // the file would fail the open, or lose the value.
+        let blob_dir = crate::engine::blob::blob_dir_for(&snapshot.sst_dir);
+        let target_blobs = crate::engine::blob::blob_dir_for(&target_sst);
+        if !snapshot.version.blob_files.is_empty() {
+            env.create_dir_all(&target_blobs).map_err(Error::from)?;
+            env.sync_dir(target_dir).map_err(Error::from)?;
+        }
+        for blob in &snapshot.version.blob_files {
+            let name = crate::engine::blob::blob_filename(blob.file_number());
+            let src = blob_dir.join(&name);
+            let dst = target_blobs.join(&name);
+            if env.capabilities().hard_link {
+                env.hard_link(&src, &dst).map_err(Error::from)?;
+            } else {
+                let len = env.metadata(&src).map_err(Error::from)?.len;
+                copy_truncated(&**env, &src, &dst, len).map_err(Error::from)?;
+            }
+        }
+
         // Written from the bytes captured under the version lock, not
         // re-read from the source. Re-reading would race a concurrent
         // flush appending records for files this checkpoint did not
@@ -523,6 +544,43 @@ mod tests {
             None,
             "the checkpoint picked up a write that happened after its capture"
         );
+    }
+
+    /// A pointer names a blob file by number, so a checkpoint that copied the
+    /// tables but not the files would restore none of the large values.
+    #[test]
+    fn a_checkpoint_copies_the_blob_files_its_tables_point_into() {
+        let src_dir = TempDir::new().unwrap();
+        let tgt_dir = TempDir::new().unwrap();
+        let db = Db::open(
+            src_dir.path(),
+            tiny_flush_opts()
+                .value_separation(true)
+                .value_separation_threshold(64)
+                .blob_file_size(1024),
+        )
+        .unwrap();
+
+        let mut expected = Vec::new();
+        for i in 0..40u32 {
+            let key = format!("big_{i:03}").into_bytes();
+            let value: Vec<u8> = (0..512u32).map(|b| (b * 7 + i) as u8).collect();
+            crate::through_stalls(|| db.put(&key, &value)).unwrap();
+            expected.push((key, value));
+        }
+        db.flush().unwrap();
+
+        let cp = Checkpoint::new(&db).unwrap();
+        cp.create(tgt_dir.path()).wait().unwrap();
+
+        let reopened = Db::open(tgt_dir.path(), Options::default()).unwrap();
+        for (key, value) in &expected {
+            assert_eq!(
+                reopened.get(key).unwrap().as_deref(),
+                Some(&value[..]),
+                "{key:?} was in the checkpoint's tables but its blob file was not copied"
+            );
+        }
     }
 
     /// A checkpoint's manifest must not name a file the checkpoint did
