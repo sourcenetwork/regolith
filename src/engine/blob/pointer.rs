@@ -1,5 +1,4 @@
-//! The pointer a separated value leaves in the tree, and how a reader
-//! tells a pointer from an ordinary inline value.
+//! The pointer a separated value leaves in the tree.
 //!
 //! A value at least [`crate::Options::value_separation_threshold`] bytes
 //! long is written to a blob file and what the tree stores in its place is
@@ -14,35 +13,9 @@
 //!     25    4  checksum of bytes 0..25, little endian
 //! ```
 //!
-//! # How a pointer is told from an inline value
-//!
-//! By its length, and only by its length: a value body of exactly
-//! [`BLOB_POINTER_LEN`] bytes is a pointer and nothing else. That is
-//! exact, not a heuristic, because the write path guarantees that no
-//! inline value is ever that long while separation is on: a caller's value
-//! of exactly that length is separated whatever the threshold says
-//! (`blob::separation::Separation::separates`). Every other length is an
-//! inline value and is handed back untouched.
-//!
-//! The alternative, a marker byte inside the body, looks simpler and is
-//! worse: recognising a pointer would then depend on a byte the checksum
-//! covers, so a single flipped bit there would turn a damaged pointer into
-//! a well-formed inline value of garbage and the caller would receive it
-//! as data. With length as the whole test and every byte under the
-//! checksum, a damaged pointer is always [`super::corrupt`] and never
-//! data.
-//!
-//! # Why a value body and not a new value type
-//!
-//! The internal key already carries a value type byte (`VALUE_TYPE_VALUE`,
-//! `VALUE_TYPE_DELETION`, `VALUE_TYPE_MERGE`) that every layer switches
-//! on: the commit fast paths, the merge folding, recovery, the iterator,
-//! the compaction stripes and the transaction conflict rules. A fourth
-//! type would have to be taught to each of them, and any one that missed
-//! it would read a blob pointer as a deletion or as a merge operand. A
-//! value body instead flows through every one of those paths unread,
-//! exactly as an ordinary value does, and is resolved at the single point
-//! where a resolved value is handed to a caller.
+//! A pointer is the body of a `VALUE_TYPE_BLOB_INDEX` entry. Its length is
+//! not a test, and an entry of any other type is not a pointer whatever it
+//! holds: the type byte in the internal key is what says so.
 
 use super::BLOB_POINTER_LEN;
 use crate::engine::checksum;
@@ -71,26 +44,19 @@ pub(crate) struct BlobPointer {
 }
 
 impl BlobPointer {
-    /// Whether `value` is a pointer rather than an inline value.
+    /// Read a pointer out of the body of a `VALUE_TYPE_BLOB_INDEX` entry.
     ///
-    /// Exact, by the write path's guarantee that an inline value is never
-    /// [`BLOB_POINTER_LEN`] bytes long while separation is on. Says
-    /// nothing about whether an intact pointer is inside: that is
-    /// [`Self::decode`].
-    pub(crate) fn is_pointer(value: &[u8]) -> bool {
-        value.len() == BLOB_POINTER_LEN
-    }
-
-    /// Read a pointer out of a value body.
-    ///
-    /// `Ok(None)` when `value` is an ordinary inline value. An error when
-    /// it is pointer-shaped but says something a pointer cannot say: an
-    /// unknown version, or a checksum that does not cover its bytes. Both
-    /// are corruption, and a caller must never read either as "not a
-    /// pointer", or a damaged pointer would be returned as a value.
-    pub(crate) fn decode(value: &[u8]) -> std::io::Result<Option<Self>> {
-        if !Self::is_pointer(value) {
-            return Ok(None);
+    /// An error, never `Ok`, when the body is not one this build can
+    /// resolve: a length that is not the pointer's, an unknown version, or a
+    /// checksum that does not cover its bytes. A caller must never read
+    /// either as "not a pointer", or a damaged pointer would be returned as
+    /// a value.
+    pub(crate) fn decode(value: &[u8]) -> std::io::Result<Self> {
+        if value.len() != BLOB_POINTER_LEN {
+            return Err(super::corrupt(format!(
+                "a blob-index entry holds {} bytes, not the {BLOB_POINTER_LEN} a pointer is",
+                value.len()
+            )));
         }
         if value[0] != POINTER_VERSION {
             return Err(super::corrupt(format!(
@@ -109,11 +75,11 @@ impl BlobPointer {
                  was damaged, and reading it would return bytes that belong to another key",
             ));
         }
-        Ok(Some(Self {
+        Ok(Self {
             file_number: u64::from_le_bytes(read_u64(value, 1)),
             offset: u64::from_le_bytes(read_u64(value, 9)),
             len: u64::from_le_bytes(read_u64(value, 17)),
-        }))
+        })
     }
 
     /// Write this pointer into a fresh value body.
@@ -162,14 +128,20 @@ mod tests {
     fn round_trips_every_field() {
         let encoded = ptr().encode();
         assert_eq!(encoded.len(), BLOB_POINTER_LEN);
-        assert_eq!(BlobPointer::decode(&encoded).unwrap(), Some(ptr()));
+        assert_eq!(BlobPointer::decode(&encoded).unwrap(), ptr());
     }
 
     #[test]
-    fn an_ordinary_value_is_not_a_pointer() {
-        assert_eq!(BlobPointer::decode(b"hello").unwrap(), None);
-        assert_eq!(BlobPointer::decode(b"").unwrap(), None);
-        assert_eq!(BlobPointer::decode(&[0u8; 4]).unwrap(), None);
+    fn a_body_of_the_wrong_length_is_corruption() {
+        // A type-3 entry's body is a pointer or it is damage; a caller that
+        // got anything else back would be handed pointer bytes as a value.
+        for body in [b"hello".as_slice(), b"", &[0u8; 4]] {
+            let err = BlobPointer::decode(body).unwrap_err();
+            assert!(err.to_string().contains("blob-index entry"), "{err}");
+        }
+        let body = vec![0xFFu8; BLOB_POINTER_LEN];
+        assert!(BlobPointer::decode(&body[..BLOB_POINTER_LEN - 1]).is_err());
+        assert!(BlobPointer::decode(&body).is_err());
     }
 
     #[test]
@@ -210,17 +182,5 @@ mod tests {
         let mut encoded = ptr().encode();
         encoded[POINTER_BODY_LEN] ^= 0x01;
         assert!(BlobPointer::decode(&encoded).is_err());
-    }
-
-    #[test]
-    fn a_pointer_length_value_is_never_treated_as_inline() {
-        // The whole discrimination rests on this: a body of exactly this
-        // length is a pointer or corruption, never data.
-        let body = vec![0xFFu8; BLOB_POINTER_LEN];
-        assert!(BlobPointer::decode(&body).is_err());
-        assert_eq!(
-            BlobPointer::decode(&body[..BLOB_POINTER_LEN - 1]).unwrap(),
-            None
-        );
     }
 }

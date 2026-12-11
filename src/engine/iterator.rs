@@ -64,8 +64,8 @@ use super::block::encoded_entry_size;
 use super::block::{Block, decode_entry_at};
 use super::block_cache::BlockCache;
 use super::internal_key::{
-    INTERNAL_KEY_SUFFIX_LEN, VALUE_TYPE_DELETION, VALUE_TYPE_MERGE, VALUE_TYPE_VALUE,
-    compare_internal_keys, decode_internal_key, encode_internal_key, user_key_of,
+    INTERNAL_KEY_SUFFIX_LEN, VALUE_TYPE_DELETION, VALUE_TYPE_MERGE, compare_internal_keys,
+    decode_internal_key, encode_internal_key, is_live_value, user_key_of,
 };
 use super::lookup_key::LookupKey;
 use super::manifest::Version;
@@ -2068,14 +2068,14 @@ impl RegolithIterator {
                     operands_newest_first.push(value);
                     self.inner.advance()?;
                 }
-                VALUE_TYPE_VALUE => {
-                    base = Some(value);
+                VALUE_TYPE_DELETION => {
+                    base = None;
                     had_terminator = true;
                     self.consume_user_key_forward(user_key);
                     break;
                 }
-                VALUE_TYPE_DELETION => {
-                    base = None;
+                vt if is_live_value(vt) => {
+                    base = Some(value);
                     had_terminator = true;
                     self.consume_user_key_forward(user_key);
                     break;
@@ -2152,8 +2152,7 @@ impl RegolithIterator {
 
             let (base, operand_range_start) = match terminator_idx {
                 Some(i) => match collected[i].1 {
-                    VALUE_TYPE_VALUE => (Some(collected[i].2.clone()), i + 1),
-                    VALUE_TYPE_DELETION => (None, i + 1),
+                    vt if is_live_value(vt) => (Some(collected[i].2.clone()), i + 1),
                     _ => (None, i + 1),
                 },
                 None => (None, 0),
@@ -2162,7 +2161,7 @@ impl RegolithIterator {
             let operand_slice = &collected[operand_range_start..];
             if operand_slice.is_empty() {
                 match terminator_idx {
-                    Some(i) if collected[i].1 == VALUE_TYPE_VALUE => {
+                    Some(i) if is_live_value(collected[i].1) => {
                         self.reverse_curr = Some((group, base.unwrap()));
                         return;
                     }

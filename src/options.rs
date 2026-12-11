@@ -47,19 +47,6 @@ pub const DEFAULT_MAX_BACKGROUND_COMPACTIONS: usize = 0;
 #[cfg(not(target_family = "wasm"))]
 pub const DEFAULT_MAX_BACKGROUND_COMPACTIONS: usize = 1;
 
-/// Smallest value [`Options::value_separation_threshold`] accepts while
-/// value separation is on: one byte past
-/// [`BLOB_POINTER_LEN`](crate::engine::blob::BLOB_POINTER_LEN).
-///
-/// The read path tells a separated value from an inline one by the
-/// stored body's length alone, so a threshold at or below the pointer's
-/// own length would make a separated 29-byte value indistinguishable
-/// from a caller's inline 29-byte value. The write path separates a
-/// caller's value of exactly that length whatever the threshold says
-/// (`Separation::separates`), which is what keeps the discrimination
-/// exact; this bound is the same rule stated where the caller can see it.
-pub const MIN_VALUE_SEPARATION_THRESHOLD: usize = crate::engine::blob::BLOB_POINTER_LEN + 1;
-
 /// Default value of [`Options::value_separation_threshold`]: 4096 bytes.
 ///
 /// Chosen against the same rule LevelDB's own tuning follows: a value
@@ -1493,17 +1480,13 @@ impl Options {
             );
         }
 
-        // A separated value's body is told from an inline body by its
-        // length alone, so the threshold may not sit at or below the
-        // pointer's own length: that would leave two different things
-        // with the same stored length and no way to tell them apart.
+        // A threshold of zero would separate every value, empty ones
+        // included, into a blob file apiece.
         if self.value_separation {
-            if self.value_separation_threshold < MIN_VALUE_SEPARATION_THRESHOLD {
+            if self.value_separation_threshold == 0 {
                 return invalid_option(
                     "value_separation_threshold",
-                    format!(
-                        "must be >= {MIN_VALUE_SEPARATION_THRESHOLD} while value_separation is on"
-                    ),
+                    "must be >= 1 while value_separation is on",
                 );
             }
             require_nonzero_u64("blob_file_size", self.blob_file_size)?;
@@ -1814,24 +1797,21 @@ mod tests {
             .unwrap();
     }
 
-    /// The threshold is bounded below by the pointer's own length: at or
-    /// below it, a separated value and an inline value would have the same
-    /// stored length.
+    /// A threshold of zero would separate every value there is, so the
+    /// smallest one that names a length is the smallest accepted.
     #[test]
-    fn a_separation_threshold_at_or_below_the_pointer_length_is_refused() {
+    fn a_separation_threshold_of_zero_is_refused() {
         let at = |threshold| {
             Options::default()
                 .value_separation(true)
                 .value_separation_threshold(threshold)
         };
-        at(MIN_VALUE_SEPARATION_THRESHOLD).validate().unwrap();
-        for too_low in [MIN_VALUE_SEPARATION_THRESHOLD - 1, 0] {
-            let err = at(too_low).validate().unwrap_err();
-            assert!(
-                err.to_string().contains("value_separation_threshold"),
-                "{too_low}: {err}"
-            );
-        }
+        at(1).validate().unwrap();
+        let err = at(0).validate().unwrap_err();
+        assert!(
+            err.to_string().contains("value_separation_threshold"),
+            "{err}"
+        );
         // Off, the number is not consulted: a caller that turns separation
         // off all at once does not have to fix the threshold in the same
         // step.

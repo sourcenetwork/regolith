@@ -414,10 +414,8 @@ pub(crate) struct EngineOptions {
     pub(crate) value_separation: bool,
     /// A value at least this many bytes long is separated.
     ///
-    /// Not consulted unless [`Self::value_separation`] is set. A value of
-    /// exactly [`blob::BLOB_POINTER_LEN`] bytes is separated whatever this
-    /// says: the read path recognises a pointer by its length alone, so an
-    /// inline value of that length would be read as one.
+    /// Not consulted unless [`Self::value_separation`] is set, and never
+    /// zero then: a zero threshold lists every value as a candidate.
     pub(crate) value_separation_threshold: usize,
     /// Bytes a blob file holds before the writer seals it and starts the
     /// next one.
@@ -1918,7 +1916,7 @@ impl RegolithEngine {
     /// `self.options.merge_operator.is_some()`; this helper asserts
     /// internally.
     fn get_with_merge(&self, lk: &LookupKey, view: &ReadView) -> std::io::Result<Option<DbSlice>> {
-        use internal_key::{VALUE_TYPE_DELETION, VALUE_TYPE_MERGE, VALUE_TYPE_VALUE};
+        use internal_key::{VALUE_TYPE_DELETION, VALUE_TYPE_MERGE, is_live_value};
 
         let merge_op = self
             .options
@@ -1936,7 +1934,7 @@ impl RegolithEngine {
                 .is_none_or(|version| version.1 != VALUE_TYPE_MERGE)
         {
             return Ok(match chain.pop() {
-                Some((_, VALUE_TYPE_VALUE, value)) => Some(value),
+                Some((_, vt, value)) if is_live_value(vt) => Some(value),
                 _ => None,
             });
         }
@@ -1944,7 +1942,7 @@ impl RegolithEngine {
         // entry (if any) is either a real VALUE / DELETION terminator
         // or (if !terminated) the oldest visible merge operand.
         let (base_slice, has_terminator) = match chain.last() {
-            Some((_, VALUE_TYPE_VALUE, value)) => (Some(value.as_slice()), true),
+            Some((_, vt, value)) if is_live_value(*vt) => (Some(value.as_slice()), true),
             Some((_, VALUE_TYPE_DELETION, _)) => (None, true),
             _ => (None, false),
         };
@@ -1969,7 +1967,7 @@ impl RegolithEngine {
             // Value / Deletion / nothing. Return the base directly.
             drop(operands_owned);
             return Ok(match chain.pop() {
-                Some((_, vt, value)) if vt == VALUE_TYPE_VALUE => Some(value),
+                Some((_, vt, value)) if is_live_value(vt) => Some(value),
                 _ => None,
             });
         }
@@ -3682,5 +3680,7 @@ fn apply_replayed_wal_entry(memtable: &MemTable, entry: WalEntry) -> u64 {
     }
 }
 
+#[cfg(test)]
+mod blob_index_read_tests;
 #[cfg(test)]
 mod recovery_tests;

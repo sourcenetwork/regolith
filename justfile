@@ -1611,13 +1611,18 @@ tla:
     check MC_LockTableCalls_Red_NewestShadows          RED OneQueuedWait
     check MC_LockTableCalls_Red_NoHandBack             RED NobodyStranded
     # A large value goes once to a blob file and the tree keeps a 29-byte
-    # pointer in its place; blob files are Version members with the tables'
-    # lifetime rules. Lean: Regolith/ValueSeparation.lean,
-    # mem_addFile, mem_removeFile, mem_union, pointer_round_trips.
+    # pointer in its place, tagged with its own value type rather than told
+    # from an inline body by its length; blob files are Version members with
+    # the tables' lifetime rules. Lean: Regolith/ValueSeparation.lean,
+    # mem_addFile, mem_removeFile, mem_union, pointer_round_trips,
+    # value_type_round_trips, blob_index_byte_distinct, unknown_byte_rejected,
+    # separated_entry_is_blob_index.
     spec=ValueSeparation
     check MC_ValueSeparation_Green                     GREEN
     check MC_ValueSeparation_Green_AtNextFileId        GREEN
     check MC_ValueSeparation_Green_ReachesBelowBound   RED NeverRemovesBelowBound
+    check MC_ValueSeparation_Red_UntaggedPointer       RED PointerIsTagged
+    check MC_ValueSeparation_Red_TagInline             RED InlineNeverTagged
     check MC_ValueSeparation_Red_PointerBeforeFile     RED PointerHasBytes
     check MC_ValueSeparation_Red_UnpublishedPointer    RED PointersArePublished
     check MC_ValueSeparation_Red_SnapshotFileDropped   RED SnapshotFilesKept

@@ -3,8 +3,9 @@
 \* A database can store a large value outside its sorted tables, in a "blob
 \* file", and keep a 29-byte pointer in the tree in its place. The bytes are
 \* then written once, and a compaction copies the pointer rather than the
-\* value. This module models the six things that can then go wrong, and
-\* shows what the design does that makes each impossible.
+\* value, and no longer has to guess from its length whether a body is one. This
+\* module models the ten things that can then go wrong, and shows what the
+\* design does that makes each impossible.
 \*
 \* Tiny example of the first. A flush appends a value to blob file 1 and
 \* mints the pointer that replaces it in the table, but the file's bytes
@@ -23,14 +24,35 @@
 \* record and puts the pointer in the table, then carries the AddBlobFile edit
 \* in front of the AddFile edit of the table that points into it.
 \*
+\* WHAT A SEPARATED ENTRY SAYS ABOUT ITSELF. Every table entry is a user key, a
+\* sequence number and a value type byte (src/engine/internal_key.rs). A
+\* separated value's entry carries the blob-index type,
+\* VALUE_TYPE_BLOB_INDEX = 3, a type of its own, so nothing has to guess from
+\* the body's length whether 29 bytes are a pointer or a caller's value: the
+\* type says which. A caller's value keeps VALUE_TYPE_VALUE however long it
+\* is, the pointer's own width included, and a merge operand keeps
+\* VALUE_TYPE_MERGE. That is the whole of this stage's change on the write
+\* side: flush.rs retags the entry it separates, and nothing else moves.
+\*
 \* WHAT THE MODEL IS ABOUT. Blob files are Version members with the same
 \* lifetime rules as the SSTables (src/engine/manifest.rs): a version names a
 \* set of them, a reader holds a version, and the manifest is the durable
-\* record of which files are live. So the six rules this module checks are
+\* record of which files are live. So most of the rules this module checks are
 \* the rules the existing table machinery already keeps, applied to a second
-\* directory that src/engine/orphan_sweep.rs walks with its own rule.
+\* directory that src/engine/orphan_sweep.rs walks with its own rule. The two
+\* that are not are about the value type a separated entry carries, which is
+\* what lets the design drop the length test.
 \*
-\* THE EIGHT GUARDS, and the invariant each protects.
+\* THE TEN GUARDS, and the invariant each protects.
+\*   PointerIsTagged       every entry that points into a blob file carries
+\*                         the blob-index value type, so a reader knows it
+\*                         is a pointer without measuring its body. RED
+\*                         UntaggedPointer writes the pointer as a plain
+\*                         value, which is what a build before the type did.
+\*   InlineNeverTagged     an inline body never carries the blob-index type,
+\*                         whatever its length, so a caller's value of the
+\*                         pointer's own width is never read as a pointer.
+\*                         RED TagInline writes such a body with that type.
 \*   PointerHasBytes       a durable pointer names a file whose bytes are on
 \*                         disk. RED PointerBeforeFile writes the pointer
 \*                         before the bytes (write.rs's ordering).
@@ -93,9 +115,23 @@
 \*                 VersionEdit::AddBlobFile in the flush's batch,
 \*                 src/engine/flush.rs:447-453
 \*   WritePointer  the flush's AddFile record in that same batch,
-\*                 src/engine/flush.rs:454; the `pointers` entries a durable
-\*                 table holds. No log record carries a pointer, so the
-\*                 batch is the only way a pointer reaches the disk.
+\*                 src/engine/flush.rs:454, for the entries whose body was
+\*                 separated; the `pointers` entries a durable table holds.
+\*                 No log record carries a pointer, so the batch is the only
+\*                 way a pointer reaches the disk. The entry it writes
+\*                 carries VALUE_TYPE_BLOB_INDEX, the re-encoded key of the
+\*                 `writer.add` on the separating arm (src/engine/flush.rs:
+\*                 369-372, src/engine/internal_key.rs:
+\*                 VALUE_TYPE_BLOB_INDEX). Which bodies take that arm is
+\*                 Separation::separates, src/engine/blob/separation.rs:57:
+\*                 a VALUE_TYPE_VALUE body at or above the threshold, never
+\*                 an operand's.
+\*   WriteInline   the flush's other arm, `_ => writer.add(internal_key,
+\*                 value)`, src/engine/flush.rs:374: the entry carries the
+\*                 type the memtable gave it, VALUE_TYPE_VALUE for a value and
+\*                 VALUE_TYPE_MERGE for an operand, whatever the body's
+\*                 length, so a body of the pointer's own width keeps the
+\*                 type that says it is a value.
 \*   TakeSnapshot  the Arc<BlobReader> list a pinned Version carries,
 \*                 Version::add_blob_file, src/engine/manifest.rs:102,144
 \*   DropSnapshot  those Arcs going away with the Version that held them,
@@ -116,8 +152,14 @@
 \*                 opening each named file at :1685 and adding it at :1710
 \*   onDisk        the `.blob` files the blob directory holds
 \*                 (blob_dir_for, src/engine/blob/mod.rs:95)
-\*   pointers      the pointer bodies durable tables hold (BLOB_POINTER_LEN,
-\*                 src/engine/blob/mod.rs:77)
+\*   pointers      the entries durable tables hold that point into a blob
+\*                 file, each a `<<file, type>>` pair (BLOB_POINTER_LEN,
+\*                 src/engine/blob/mod.rs:77; VALUE_TYPE_BLOB_INDEX,
+\*                 src/engine/internal_key.rs)
+\*   inline        the entries durable tables hold whose body is the value
+\*                 itself, each a `<<key, type>>` pair under
+\*                 VALUE_TYPE_VALUE or VALUE_TYPE_MERGE
+\*                 (src/engine/internal_key.rs)
 \*   manifest      the AddBlobFile records, src/engine/manifest.rs:296
 \*   snapFiles     Version::blob_files, src/engine/manifest.rs:102
 \*   compacting    the files a running compaction's inputs point into
@@ -130,9 +172,10 @@
 \*   replayed      RegolithEngine::open having returned
 \*   NextFileId    Version::next_file_id, src/engine/manifest.rs:103, the
 \*                 value the sweep tests against at orphan_sweep.rs:166
-\*   TypeOK, PointerHasBytes, PointersArePublished, SnapshotFilesKept,
-\*   ReplayKeepsFiles, NoGcDuringCompaction, SweepKeepsNamedFiles,
-\*   SweepKeepsForeignFiles, DirEntriesDurable
+\*   TypeOK, PointerIsTagged, InlineNeverTagged, PointerHasBytes,
+\*   PointersArePublished, SnapshotFilesKept, ReplayKeepsFiles,
+\*   NoGcDuringCompaction, SweepKeepsNamedFiles, SweepKeepsForeignFiles,
+\*   DirEntriesDurable
 \*                 properties of the state above; none is a separate check in
 \*                 the code, each is the contract the code above must keep.
 \*
@@ -149,7 +192,16 @@
 \* WHAT THE MODEL LEAVES OUT, and why that loses nothing.
 \*   - Value lengths and offsets: the pointer's fields are opaque here. The
 \*     encoding of them is the Lean module's subject, and a wrong offset is
-\*     the record's key check (record.rs), not a lifetime question.
+\*     the record's key check (record.rs), not a lifetime question. Body
+\*     lengths are left out with them: what a body's length must NOT decide is
+\*     whether it is a pointer, which is the type byte's job and is what
+\*     PointerIsTagged and InlineNeverTagged state. A key in `inline` stands
+\*     for a body of any length, the pointer's own width included.
+\*   - The threshold's arithmetic: SeparateValue is not an action here but the
+\*     name of a choice, and whether a 29-byte body lands on one side of the
+\*     threshold or the other changes nothing either type guard says. Only the
+\*     type each of the flush's two arms writes does, and those are
+\*     WritePointer and WriteInline.
 \*   - Record de-duplication: the collector walks a sealed file and asks the
 \*     tree once per record. What matters for liveness is only whether any
 \*     pointer still names the file, which is the `pointers` set.
@@ -174,6 +226,8 @@
 \*
 \* CONFIGURATIONS.
 \*   MC_ValueSeparation_Green                     Mutant = "none"
+\*   MC_ValueSeparation_Red_UntaggedPointer       PointerIsTagged fails.
+\*   MC_ValueSeparation_Red_TagInline             InlineNeverTagged fails.
 \*   MC_ValueSeparation_Green_AtNextFileId        the design at the boundary:
 \*                                                Files = {2, 3}, NextFileId = 3.
 \*   MC_ValueSeparation_Green_ReachesBelowBound   witness: NeverRemovesBelowBound
@@ -202,6 +256,12 @@ CONSTANTS
   \* holds, each naming the blob files its Version names (Version::blob_files,
   \* src/engine/manifest.rs).
   Snaps,
+  \* The user keys a flush may write. In the code: the entries a flush walks
+  \* out of the frozen memtable, each one taken by one of the two arms below
+  \* (src/engine/flush.rs:359-374). The bodies are not modelled (WHAT THE MODEL
+  \* LEAVES OUT, below): what matters here is only the value type an entry
+  \* carries, and that a body of the pointer's own width may go either way.
+  Keys,
   \* "none" for the design, or the name of a planted bug.
   Mutant,
   \* The id the open hands file ids out from: the last `SetNextFileId` the
@@ -215,7 +275,14 @@ CONSTANTS
   NextFileId
 
 \* TLC refuses a configuration that names no known bug.
-ASSUME Mutant \in {"none", "PointerBeforeFile", "UnpublishedPointer", "DropUnderSnapshot", "ReplayForgetsFiles", "GcDuringCompaction", "SweepNamedFile", "SweepForeignFile", "UnsyncedDirEntry"}
+ASSUME Mutant \in {"none", "UntaggedPointer", "TagInline", "PointerBeforeFile", "UnpublishedPointer", "DropUnderSnapshot", "ReplayForgetsFiles", "GcDuringCompaction", "SweepNamedFile", "SweepForeignFile", "UnsyncedDirEntry"}
+
+\* The two value types an entry may carry. In the code: the last byte of an
+\* internal key, VALUE_TYPE_BLOB_INDEX for a pointer and VALUE_TYPE_VALUE or
+\* VALUE_TYPE_MERGE for a body stored in the entry itself
+\* (src/engine/internal_key.rs). A merge operand and a value are one thing to
+\* these guards, since neither may be tagged, so one name stands for both.
+Types == {"blobindex", "value"}
 
 \* The sweep compares a file's number with this one, so it is a positive
 \* number and not something no file can be below.
@@ -229,13 +296,23 @@ VARIABLES
   \* BlobWriter::sync returned (src/engine/blob/write.rs), less the files the
   \* open-time sweep unlinked (SweepFile).
   onDisk,
-  \* The blob files a durable record names: some value the tree will read
-  \* back is stored in one. In the code: the pointers a flush writes into a
-  \* table, which replay turns into table entries (src/engine/flush.rs,
-  \* src/engine/manifest.rs). No log record carries a pointer: the log and the
-  \* memtable hold each value in full, and a pointer is minted only where the
-  \* value leaves the memtable, in the flush.
+  \* The entries a durable table holds that point into a blob file: a
+  \* `<<file, type>>` pair, the blob file the entry names and the value type
+  \* the entry carries. In the code: the pointers a flush writes into a table,
+  \* which replay turns into table entries (src/engine/flush.rs,
+  \* src/engine/manifest.rs), each under VALUE_TYPE_BLOB_INDEX
+  \* (src/engine/internal_key.rs). No log record carries a pointer: the log
+  \* and the memtable hold each value in full, and a pointer is minted only
+  \* where the value leaves the memtable, in the flush.
   pointers,
+  \* The entries a durable table holds whose body is the value itself: a
+  \* `<<key, type>>` pair. In the code: the flush's other arm, `_ =>
+  \* writer.add(internal_key, value)` (src/engine/flush.rs:374), which copies
+  \* the type the memtable gave the entry. Bodies are not modelled (WHAT THE
+  \* MODEL LEAVES OUT, below), so a key here may stand for a body of any
+  \* length, the pointer's own width included: the type byte is what tells a
+  \* pointer from a value, not the length.
+  inline,
   \* The blob files the durable manifest names, so a replayed version reopens
   \* each one. In the code: the AddBlobFile records (ManifestRecord::
   \* AddBlobFile, tag 10, src/engine/manifest.rs).
@@ -272,7 +349,7 @@ VARIABLES
   replayed
 
 \* Every variable, so a step that changes none of them is a stutter.
-vars == <<onDisk, pointers, manifest, snapFiles, compacting, replayFiles, swept, dirDurable, replayed>>
+vars == <<onDisk, pointers, inline, manifest, snapFiles, compacting, replayFiles, swept, dirDurable, replayed>>
 
 \* Whether any live snapshot's version names blob file f.
 NamedBySnapshot(f) ==
@@ -280,13 +357,21 @@ NamedBySnapshot(f) ==
   \* is empty, so it names nothing.
   \E s \in Snaps : f \in snapFiles[s]
 
+\* The blob files some durable table entry points into, each pair's first
+\* component. Every guard about pointers is a guard about these files.
+PointedFiles ==
+  \* Take each pair's first component: the file it points into.
+  { p[1] : p \in pointers }
+
 \* The start: nothing has been written, published, pinned, compacted or
 \* replayed.
 Init ==
   \* No blob file has its bytes on disk.
   /\ onDisk      = {}
-  \* No durable table record names a blob file.
+  \* No durable table record points into a blob file.
   /\ pointers    = {}
+  \* No durable table record holds a body of its own.
+  /\ inline      = {}
   \* The manifest names no blob file.
   /\ manifest    = {}
   \* Every snapshot is untaken, so it names nothing.
@@ -316,7 +401,7 @@ AppendValue(f) ==
   \* Its bytes are durable now.
   /\ onDisk' = onDisk \cup {f}
   \* Nothing else changes.
-  /\ UNCHANGED <<pointers, manifest, snapFiles, compacting, replayFiles, swept, replayed, dirDurable>>
+  /\ UNCHANGED <<pointers, inline, manifest, snapFiles, compacting, replayFiles, swept, replayed, dirDurable>>
 
 \* Blob file f's directory entry is made durable: `sync_parent_dir` fsyncs the
 \* `blobs` directory, which is what puts the entry naming f on the disk. The
@@ -339,7 +424,7 @@ DurableDirEntry(f) ==
   \* "UnsyncedDirEntry" skips it and publishes the file anyway.
   /\ dirDurable' = dirDurable \cup {f}
   \* Nothing else changes.
-  /\ UNCHANGED <<onDisk, pointers, manifest, snapFiles, compacting, replayFiles, swept, replayed>>
+  /\ UNCHANGED <<onDisk, pointers, inline, manifest, snapFiles, compacting, replayFiles, swept, replayed>>
 
 \* Blob file f is sealed, finished and published: its manifest record is
 \* synced, so the manifest names it and a replayed version reopens it. In the
@@ -363,16 +448,19 @@ PublishFile(f) ==
   \* The manifest names it.
   /\ manifest' = manifest \cup {f}
   \* Nothing else changes.
-  /\ UNCHANGED <<onDisk, pointers, snapFiles, compacting, replayFiles, swept, replayed, dirDurable>>
+  /\ UNCHANGED <<onDisk, pointers, inline, snapFiles, compacting, replayFiles, swept, replayed, dirDurable>>
 
-\* A durable table record carrying a pointer to a record in blob file f is
-\* published: some key's value now lives in f, and a reopen will look it up
-\* there. The flush mints the pointer and names the file in ONE batch, so in
-\* the design a pointer is durable only once the manifest names the file it
-\* points into (flush.rs: the AddBlobFile edits and the AddFile edit are
-\* pushed onto one `edits` vector and applied together). The mutant
-\* "PointerBeforeFile" makes the pointer durable before f's bytes are;
-\* "UnpublishedPointer" makes it durable with no record naming f at all.
+\* A durable table entry pointing into blob file f is written: some key's
+\* value now lives in f, and a reopen will look it up there. The flush mints
+\* the pointer and names the file in ONE batch, so in the design a pointer is
+\* durable only once the manifest names the file it points into (flush.rs:
+\* the AddBlobFile edits and the AddFile edit are pushed onto one `edits`
+\* vector and applied together). The entry carries VALUE_TYPE_BLOB_INDEX, so
+\* a reader knows the body is an address without measuring it. The mutants:
+\* "UntaggedPointer" writes the entry as a plain value, which is what a build
+\* before the type did; "PointerBeforeFile" makes the pointer durable before
+\* f's bytes are; "UnpublishedPointer" makes it durable with no record naming
+\* f at all.
 WritePointer(f) ==
   \* When: no power cut has happened yet,
   /\ ~replayed
@@ -383,10 +471,34 @@ WritePointer(f) ==
   \* and, in the design, the batch that carries the pointer names the file too,
   \* which is what makes the version a reopen builds able to reach it.
   /\ (Mutant \in {"PointerBeforeFile", "UnpublishedPointer"} \/ f \in manifest)
-  \* A durable table record names it.
-  /\ pointers' = pointers \cup {f}
+  \* and no durable entry points into it yet.
+  /\ \A t \in Types : <<f, t>> \notin pointers
+  \* A durable table entry points into it, under the blob-index type, unless
+  \* the mutant leaves the type as the plain value it was.
+  /\ pointers' = pointers \cup {<<f, IF Mutant = "UntaggedPointer" THEN "value" ELSE "blobindex">>}
   \* Nothing else changes.
-  /\ UNCHANGED <<onDisk, manifest, snapFiles, compacting, replayFiles, swept, replayed, dirDurable>>
+  /\ UNCHANGED <<onDisk, inline, manifest, snapFiles, compacting, replayFiles, swept, replayed, dirDurable>>
+
+\* The flush's other arm: a key's body stays in the table itself. The entry
+\* keeps the type the memtable gave it, VALUE_TYPE_VALUE for a value and
+\* VALUE_TYPE_MERGE for an operand, and the type does not depend on how long
+\* the body is: a caller's value of the pointer's own width is a value like
+\* any other. The mutant "TagInline" writes such a body under the
+\* blob-index type, which is the mistake a length test makes: 29 bytes would
+\* then be read as an address into a blob file that has no such record.
+WriteInline(k) ==
+  \* When: no power cut has happened yet,
+  /\ ~replayed
+  \* and k is a key of this run,
+  /\ k \in Keys
+  \* and no durable entry is under it yet.
+  /\ \A t \in Types : <<k, t>> \notin inline
+  \* The entry is in the table, under the value type, unless the mutant tags
+  \* it as a pointer.
+  /\ inline' = inline \cup {<<k, IF Mutant = "TagInline" THEN "blobindex" ELSE "value">>}
+  \* Nothing else changes: no blob file is created and no manifest record is
+  \* written, which is why a flush that separates nothing writes no blob file.
+  /\ UNCHANGED <<onDisk, pointers, manifest, snapFiles, compacting, replayFiles, swept, replayed, dirDurable>>
 
 \* A reader pins a version. Every blob file the version names is now held
 \* open by that reader, so its bytes stay readable however the manifest moves
@@ -407,7 +519,7 @@ TakeSnapshot(s) ==
   \* It names the blob files the manifest names now.
   /\ snapFiles' = [snapFiles EXCEPT ![s] = manifest]
   \* Nothing else changes.
-  /\ UNCHANGED <<onDisk, pointers, manifest, compacting, replayFiles, swept, replayed, dirDurable>>
+  /\ UNCHANGED <<onDisk, pointers, inline, manifest, compacting, replayFiles, swept, replayed, dirDurable>>
 
 \* The reader holding snapshot s goes away, so s names nothing and stops
 \* keeping any blob file alive.
@@ -421,7 +533,7 @@ DropSnapshot(s) ==
   \* It names nothing now.
   /\ snapFiles' = [snapFiles EXCEPT ![s] = {}]
   \* Nothing else changes.
-  /\ UNCHANGED <<onDisk, pointers, manifest, compacting, replayFiles, swept, replayed, dirDurable>>
+  /\ UNCHANGED <<onDisk, pointers, inline, manifest, compacting, replayFiles, swept, replayed, dirDurable>>
 
 \* A compaction begins and reads blob file f: the tables it is rewriting hold
 \* records in f, so it needs f's bytes and f's name until it is done.
@@ -435,7 +547,7 @@ StartCompaction(f) ==
   \* A compaction reads it.
   /\ compacting' = compacting \cup {f}
   \* Nothing else changes.
-  /\ UNCHANGED <<onDisk, pointers, manifest, snapFiles, replayFiles, swept, replayed, dirDurable>>
+  /\ UNCHANGED <<onDisk, pointers, inline, manifest, snapFiles, replayFiles, swept, replayed, dirDurable>>
 
 \* The compaction finishes: it no longer reads f.
 EndCompaction(f) ==
@@ -446,19 +558,19 @@ EndCompaction(f) ==
   \* It no longer does.
   /\ compacting' = compacting \ {f}
   \* Nothing else changes.
-  /\ UNCHANGED <<onDisk, pointers, manifest, snapFiles, replayFiles, swept, replayed, dirDurable>>
+  /\ UNCHANGED <<onDisk, pointers, inline, manifest, snapFiles, replayFiles, swept, replayed, dirDurable>>
 
-\* The last table naming a record in blob file f is compacted away, so no key
+\* The last table entry pointing into blob file f is compacted away, so no key
 \* the tree can reach points into f any more. Its bytes are then dead.
 DropPointers(f) ==
   \* When: no power cut has happened yet,
   /\ ~replayed
-  \* and a durable table record names f.
-  /\ f \in pointers
-  \* No durable record names it now.
-  /\ pointers' = pointers \ {f}
+  \* and a durable table entry points into f.
+  /\ f \in PointedFiles
+  \* No durable entry points into it now.
+  /\ pointers' = { p \in pointers : p[1] # f }
   \* Nothing else changes.
-  /\ UNCHANGED <<onDisk, manifest, snapFiles, compacting, replayFiles, swept, replayed, dirDurable>>
+  /\ UNCHANGED <<onDisk, inline, manifest, snapFiles, compacting, replayFiles, swept, replayed, dirDurable>>
 
 \* The collector drops blob file f: the manifest stops naming it. This is
 \* NOT the sweep that runs at open. It is manifest-based collection, whose
@@ -476,8 +588,8 @@ CollectFile(f) ==
   /\ ~replayed
   \* and the manifest names f,
   /\ f \in manifest
-  \* and no durable table record names it,
-  /\ f \notin pointers
+  \* and no durable table entry points into it,
+  /\ f \notin PointedFiles
   \* and, in the design, no live snapshot's version names it. The mutant
   \* "DropUnderSnapshot" collects it anyway, and that reader's next value
   \* read names a file the reopened version no longer has.
@@ -489,7 +601,7 @@ CollectFile(f) ==
   \* The manifest stops naming it.
   /\ manifest' = manifest \ {f}
   \* Nothing else changes.
-  /\ UNCHANGED <<onDisk, pointers, snapFiles, compacting, replayFiles, swept, replayed, dirDurable>>
+  /\ UNCHANGED <<onDisk, pointers, inline, snapFiles, compacting, replayFiles, swept, replayed, dirDurable>>
 
 \* The open-time orphan sweep removes blob file f from the disk. This is
 \* `sweep_unreferenced_blob_files` (src/engine/orphan_sweep.rs:120), called
@@ -521,7 +633,7 @@ SweepFile(f) ==
   \* Nothing else changes: the sweep writes no manifest edit, and it runs
   \* before any reader exists, so no snapshot, compaction or pointer moves and
   \* the reopen stays done.
-  /\ UNCHANGED <<pointers, manifest, snapFiles, compacting, replayFiles, swept, replayed, dirDurable>>
+  /\ UNCHANGED <<pointers, inline, manifest, snapFiles, compacting, replayFiles, swept, replayed, dirDurable>>
 
 \* A power cut, then a reopen: the manifest is replayed and the version it
 \* builds is what a reader starts from. The design opens every blob file the
@@ -543,7 +655,7 @@ Replay ==
   \* Nothing else changes: the surviving bytes, the pointers, the manifest, the
   \* snapshots, the compactions and those directory entries all stay as they
   \* were. The sweep that follows is SweepFile's own step.
-  /\ UNCHANGED <<onDisk, pointers, manifest, snapFiles, compacting, dirDurable>>
+  /\ UNCHANGED <<onDisk, pointers, inline, manifest, snapFiles, compacting, dirDurable>>
 
 \* Every step the system can take.
 Next ==
@@ -555,6 +667,8 @@ Next ==
   \/ \E f \in Files : PublishFile(f)
   \* or a pointer to a record in one becomes durable,
   \/ \E f \in Files : WritePointer(f)
+  \* or a body stays in the table itself,
+  \/ \E k \in Keys : WriteInline(k)
   \* or a reader pins a version,
   \/ \E s \in Snaps : TakeSnapshot(s)
   \* or a reader lets one go,
@@ -582,8 +696,11 @@ Spec == Init /\ [][Next]_vars
 TypeOK ==
   \* Every file whose bytes are durable is a blob file of this run.
   /\ onDisk \subseteq Files
-  \* Every file a durable record names is one of this run's.
-  /\ pointers \subseteq Files
+  \* A pointer entry names a blob file of this run and carries one of the two
+  \* value types an entry may have.
+  /\ \A p \in pointers : p[1] \in Files /\ p[2] \in Types
+  \* An inline entry is under a key of this run and carries one of those types.
+  /\ \A e \in inline : e[1] \in Keys /\ e[2] \in Types
   \* Every file the manifest names is one of this run's.
   /\ manifest \subseteq Files
   \* Every file a compaction reads is one of this run's.
@@ -599,17 +716,42 @@ TypeOK ==
   \* A yes or a no.
   /\ replayed \in BOOLEAN
 
-\* THE FIRST GUARD. A durable pointer names bytes that are on the disk, so a
+\* THE FIRST GUARD, and the point of this change: a table entry that points
+\* into a blob file carries the blob-index value type, so a reader knows the
+\* body is an address without measuring it. Example ruled out: a 29-byte
+\* caller value and a 29-byte pointer are told apart by a length test, and the
+\* read side hands the caller a record offset as its own bytes. The program
+\* needs this because `VALUE_TYPE_BLOB_INDEX` is the only mark a separated
+\* entry carries (src/engine/internal_key.rs): the flush re-encodes the key it
+\* writes under it (src/engine/flush.rs:369-372) and nothing else in the entry
+\* says "this is a pointer". A build before the type wrote the pointer as a
+\* plain value, which is the mutant UntaggedPointer.
+PointerIsTagged ==
+  \* Every durable pointer entry carries the blob-index type.
+  \A p \in pointers : p[2] = "blobindex"
+
+\* THE SECOND GUARD. An inline body never carries the blob-index type,
+\* however long it is. Example ruled out: a caller stores a 29-byte value, a
+\* length test decides it must be a pointer, and the read side looks its bytes
+\* up in a blob file that has no such record. The program needs this because
+\* the body's length says nothing about what the body is: the flush's other
+\* arm copies the key unchanged, so the type the memtable gave the entry, a
+\* value or an operand, is what a reader sees (src/engine/flush.rs:374).
+InlineNeverTagged ==
+  \* No durable entry whose body is the value itself carries that type.
+  \A e \in inline : e[2] # "blobindex"
+
+\* THE THIRD GUARD. A durable pointer names bytes that are on the disk, so a
 \* reopen can read the value back. Example ruled out: the edit batch carrying a
 \* pointer to a record in blob file 1 becomes durable while file 1 holds
 \* nothing, and a power cut leaves a key whose value is gone. The program needs
 \* this because the pointer is the only record of where the value is, and the
 \* bytes it names cannot be reconstructed.
 PointerHasBytes ==
-  \* Every blob file a durable table record names has its bytes on disk.
-  \A f \in pointers : f \in onDisk
+  \* Every blob file a durable table entry points into has its bytes on disk.
+  \A f \in PointedFiles : f \in onDisk
 
-\* THE SECOND GUARD. A durable pointer names a file the manifest names, so the
+\* THE FOURTH GUARD. A durable pointer names a file the manifest names, so the
 \* version a reopen builds from that manifest can reach it. Example ruled out:
 \* a table holding a pointer to a record in blob file 1 becomes durable while no
 \* record names file 1: the reopen does not open it, and every value in it reads
@@ -617,15 +759,15 @@ PointerHasBytes ==
 \* names the file in one edit batch (src/engine/flush.rs:447-454), so the two
 \* are durable together or not at all.
 PointersArePublished ==
-  \* Every blob file a durable table record names is one the manifest names,
-  /\ pointers \subseteq manifest
+  \* Every blob file a durable table entry points into is one the manifest names,
+  /\ PointedFiles \subseteq manifest
   \* and, once the reopen has replayed that manifest, one the version replay
   \* builds names too. The second conjunct is the one the omitted-publication
   \* trace failed: a pointer whose file no record names leaves the reopen with
   \* nothing to open.
-  /\ (~replayed \/ pointers \subseteq replayFiles)
+  /\ (~replayed \/ PointedFiles \subseteq replayFiles)
 
-\* THE THIRD GUARD. A live snapshot's version names only files the manifest
+\* THE FIFTH GUARD. A live snapshot's version names only files the manifest
 \* still names, so a reader that pinned a version keeps every value it can
 \* reach. Example ruled out: a reader takes a snapshot naming blob file 1, the
 \* collector drops file 1, the reader reads a key whose value is in it. The
@@ -635,7 +777,7 @@ SnapshotFilesKept ==
   \* Every blob file a live snapshot's version names is in the manifest.
   \A s \in Snaps : snapFiles[s] \subseteq manifest
 
-\* THE FOURTH GUARD. Replaying the manifest restores every blob file it names,
+\* THE SIXTH GUARD. Replaying the manifest restores every blob file it names,
 \* so no pointer in a replayed table reads as corruption. Example ruled out:
 \* the manifest names file 1, the reopen's version names nothing, and every
 \* key whose value was separated becomes an error. This is Gap 1 of the stage
@@ -646,7 +788,7 @@ ReplayKeepsFiles ==
   \* or the replayed version names every blob file the manifest names.
   \/ replayFiles = manifest
 
-\* THE FIFTH GUARD. A running compaction reads only files the manifest names,
+\* THE SEVENTH GUARD. A running compaction reads only files the manifest names,
 \* so the collector never takes a file out from under it. Example ruled out: a
 \* compaction is copying records out of file 1 when the collector drops file
 \* 1, and the compaction writes a pointer into a file the reopened database
@@ -656,7 +798,7 @@ NoGcDuringCompaction ==
   \* Every blob file a running compaction reads is in the manifest.
   \A f \in compacting : f \in manifest
 
-\* THE SIXTH GUARD. The open-time sweep removes only files the version the
+\* THE EIGHTH GUARD. The open-time sweep removes only files the version the
 \* reopen built does not name, so a file some table still points into keeps its
 \* bytes. Example ruled out: the reopen names blob file 1, the sweep unlinks it
 \* anyway, and every separated value in it reads as corruption twice over: the
@@ -669,7 +811,7 @@ SweepKeepsNamedFiles ==
   \* is the only step that takes bytes away, and it leaves the named ones.
   \/ replayFiles \subseteq onDisk
 
-\* THE SEVENTH GUARD, on the same sweep but on its other test: it removes only
+\* THE NINTH GUARD, on the same sweep but on its other test: it removes only
 \* files numbered BELOW the id the reopen hands out from. A file at or above
 \* that id was never allocated by this database, or its AddBlobFile record was
 \* lost, so the reopen must keep it rather than judge it unreferenced. Example
@@ -684,7 +826,7 @@ SweepKeepsForeignFiles ==
   \* or every file the walk saw at or above that id is still on disk.
   \/ { f \in swept : f >= NextFileId } \subseteq onDisk
 
-\* THE EIGHTH GUARD. A file the manifest names has a durable directory entry,
+\* THE TENTH GUARD. A file the manifest names has a durable directory entry,
 \* so a reopen can find it at all: synced bytes are not reachable bytes. A
 \* file's bytes can reach the disk while the directory entry that names it is
 \* still in the OS cache, and a power cut then leaves the manifest naming a

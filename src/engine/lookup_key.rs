@@ -280,6 +280,19 @@ mod tests {
         );
     }
 
+    #[test]
+    fn the_search_key_sorts_before_a_blob_index_entry() {
+        // The search key names type 0, the smallest, so a pointer entry of
+        // the same sequence still sorts after it.
+        let lk = LookupKey::new(0, b"k", 9);
+        let pointer = encode_internal_key(
+            &prefix_key(0, b"k"),
+            9,
+            crate::engine::internal_key::VALUE_TYPE_BLOB_INDEX,
+        );
+        assert!(lk.internal() < pointer.as_slice());
+    }
+
     proptest! {
         #[test]
         fn matches_reference_encoding(

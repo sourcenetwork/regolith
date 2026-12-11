@@ -771,13 +771,9 @@ impl Options {
     /// Values of at least this many bytes are separated into a blob file
     /// while value separation is on. Shorter values stay inline.
     ///
-    /// Must be at least 30, one past the 29-byte pointer a separated
-    /// value leaves behind; [`Options::validate`] rejects anything lower
-    /// while separation is on. The bound exists because the read path
-    /// tells a separated value from an inline one by the stored body's
-    /// length alone, and a caller's value of exactly the pointer's length
-    /// is separated whatever this says, so no inline value is ever that
-    /// long.
+    /// Must be at least 1: a threshold of zero would separate every value
+    /// there is, empty ones included. [`Options::validate`] rejects zero
+    /// while separation is on.
     ///
     /// Set it to the size below which a value is cheaper inline: the
     /// pointer, the record header in the blob file and the second read
