@@ -12,7 +12,7 @@ use std::io;
 use std::ops::ControlFlow;
 
 use super::super::callback::{self, InCommit};
-use super::super::internal_key::{VALUE_TYPE_MERGE, VALUE_TYPE_VALUE, write_kind};
+use super::super::internal_key::{VALUE_TYPE_MERGE, is_live_value, write_kind};
 use super::super::source_walk::{Above, Source};
 use super::super::{
     ConflictKey, LookupKey, Materialize, PointValue, ReadRule, ReadView, RegolithEngine,
@@ -153,7 +153,7 @@ impl RegolithEngine {
                     ControlFlow::Break(Decisive::Operand { seq })
                 }
                 VALUE_TYPE_MERGE => ControlFlow::Continue(()),
-                VALUE_TYPE_VALUE => ControlFlow::Break(Decisive::Replaced {
+                vt if is_live_value(vt) => ControlFlow::Break(Decisive::Replaced {
                     seq,
                     kind: WriteKind::Put,
                     value: Some(value),

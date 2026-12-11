@@ -49,7 +49,7 @@ use crate::sst_file_writer::IngestOptions;
 
 use super::block_cache::BlockCache;
 use super::commit::{Help, Needs, OrderedTicket};
-use super::internal_key::decode_internal_key;
+use super::internal_key::{VALUE_TYPE_BLOB_INDEX, decode_internal_key};
 use super::lookup_key::with_key_scratch;
 use super::manifest::{MAX_LEVELS, Version, VersionEdit, overlapping};
 use super::memtable::MemTable;
@@ -499,6 +499,15 @@ impl RegolithEngine {
         let mut entries = reader.iter_internal_stream(&self.cache)?;
         while let Some((ik, value)) = entries.next_entry()? {
             let (user_key, _, value_type) = decode_internal_key(&ik);
+            // A pointer names a blob file of the database that wrote it. An
+            // ingested file comes from outside, so a pointer in it names
+            // nothing this database can read.
+            if value_type == VALUE_TYPE_BLOB_INDEX {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "holds a blob pointer, which names no blob file of this database",
+                ));
+            }
             deletions.see(user_key, 0, value_type, true);
             self.validate_prefixed_key_size(user_key)?;
             self.validate_value_size(&value)?;

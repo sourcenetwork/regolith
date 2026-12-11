@@ -251,3 +251,7 @@ import Regolith.LandingReclaim
 -- returns the exact in-bounds union, and snapshot plus tail covers every
 -- write at every size. Backs `proofs/tla/TxnBufferRangeIndex.tla`.
 import Regolith.TxnBufferRangeIndex
+-- Value separation: the pointer round trip loses no field, and the blob-file
+-- live set names every file any version a reader can hold names. Backs
+-- `proofs/tla/ValueSeparation.tla`.
+import Regolith.ValueSeparation
