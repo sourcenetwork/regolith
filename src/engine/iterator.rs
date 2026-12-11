@@ -1082,6 +1082,12 @@ impl MergingIter {
         Ok(())
     }
 
+    /// Whether the level holding the current entry is a memtable.
+    fn current_is_memtable(&self) -> bool {
+        self.current_idx
+            .is_some_and(|i| matches!(self.levels[i], LevelIter::Memtable(_)))
+    }
+
     /// Moves past every version of `user_key`. Only the levels positioned
     /// on one of its versions move; the others already sit past it and keep
     /// their position, their prefix-bloom pruning and their readahead.
@@ -1090,7 +1096,9 @@ impl MergingIter {
     /// anyway. A table level steps: inside a decoded block a step is a cheap
     /// decode, while a seek resets the readahead span and decodes the block
     /// again from its start. A memtable seek that still lands on `user_key`
-    /// fails instead of being sought forever.
+    /// fails instead of being sought forever. Callers skip only while the
+    /// current entry is in a memtable: versions that live only in tables are
+    /// stepped by the caller's own loop, which costs what it did before.
     fn skip_user_key(&mut self, user_key: &[u8]) -> io::Result<()> {
         let on_key = |lvl: &LevelIter| {
             lvl.key()
@@ -1949,7 +1957,7 @@ impl RegolithIterator {
             {
                 self.visited += 1;
             }
-            if steps == MAX_SEQUENTIAL_VERSION_SKIPS {
+            if steps >= MAX_SEQUENTIAL_VERSION_SKIPS && self.inner.current_is_memtable() {
                 if let Err(e) = self.inner.skip_user_key(&self.curr_user_key) {
                     self.error = Some(e);
                 }
@@ -2272,7 +2280,7 @@ impl RegolithIterator {
             {
                 self.visited += 1;
             }
-            if steps == MAX_SEQUENTIAL_VERSION_SKIPS {
+            if steps >= MAX_SEQUENTIAL_VERSION_SKIPS && self.inner.current_is_memtable() {
                 if let Err(e) = self.inner.skip_user_key(user_key) {
                     self.error = Some(e);
                 }
@@ -2490,7 +2498,6 @@ mod version_skip_tests {
         }
         db.put(b"p/b", b"live").unwrap();
         db.put(b"q", b"outside").unwrap();
-        db.flush().unwrap();
         let mut iter = db.engine.new_iter_at(db.engine.snapshot_seq());
         iter.seek_prefix(&key(b"p/"));
         assert_eq!(iter.key(), Some(key(b"p/a").as_slice()));
