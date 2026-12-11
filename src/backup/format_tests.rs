@@ -19,10 +19,20 @@ fn entry(file_id: u64, seal_key: Option<KeyId>) -> BackupFileEntry {
     }
 }
 
+/// One blob file a test backup captured.
+fn blob(file_number: u64) -> BackupBlobFile {
+    BackupBlobFile {
+        file_number,
+        file_size: 4096,
+        hash: 0xB10B,
+    }
+}
+
 fn manifest(sealed_under: Option<KeyId>, seal_key: Option<KeyId>) -> BackupManifest {
     BackupManifest {
         created_at_unix: 1_700_000_000,
         files: vec![entry(9, seal_key), entry(12, None)],
+        blob_files: vec![blob(4)],
         next_file_id: 13,
         last_seq: 5,
         sealed_under,
@@ -58,9 +68,13 @@ fn a_version_2_backup_manifest_still_reads() {
     let current = decode(&encode(&m, BackupId(1), None).unwrap(), BackupId(1), None).unwrap();
     assert_eq!(current.files[0].global_seq, Some(5));
 
-    // Version 2: the same body with no sequence per table.
+    // Version 2: the same body with no sequence per table and no blob files.
+    // Both are dropped, not merely out-of-range, so the fixture is a body 0.1.x
+    // could have written rather than one this build writes and titles older.
     let mut body = encode(&m, BackupId(1), None).unwrap();
-    body.truncate(body.len() - 8 - 8);
+    const BLOB_ENTRY_LEN: usize = 8 + 8 + 16;
+    let trailing = 8 * m.files.len() + 4 + BLOB_ENTRY_LEN * m.blob_files.len() + 8;
+    body.truncate(body.len() - trailing);
     let at = MAGIC.len();
     body[at..at + 4].copy_from_slice(&2u32.to_le_bytes());
     let checksum = checksum::backup_manifest(&body);
@@ -68,6 +82,7 @@ fn a_version_2_backup_manifest_still_reads() {
     let older = decode(&body, BackupId(1), None).unwrap();
     assert_eq!(older.files[0].global_seq, None);
     assert_eq!(older.files[0].largest_key, LARGEST);
+    assert!(older.blob_files.is_empty(), "version 2 held no blob file");
     // 0.1.x wrote version 2: a database restored from it is checked for
     // range deletes behind older keys at its first open; this build's own
     // backups were checked when their database opened.
@@ -76,7 +91,7 @@ fn a_version_2_backup_manifest_still_reads() {
 }
 
 #[test]
-fn a_plaintext_backup_stays_version_3_and_needs_no_key() {
+fn a_plaintext_backup_needs_no_key() {
     let m = manifest(None, None);
     let data = encode(&m, BackupId(3), None).unwrap();
     assert_eq!(&data[MAGIC.len()..HEAD_LEN], &VERSION_PLAIN.to_le_bytes());
@@ -200,12 +215,13 @@ fn the_metadata_names_its_key_so_it_opens_after_a_rotation() {
 #[test]
 fn a_newer_version_is_refused() {
     let mut data = encode(&manifest(None, None), BackupId(1), None).unwrap();
-    data[MAGIC.len()..HEAD_LEN].copy_from_slice(&5u32.to_le_bytes());
+    let newer = VERSION_SEALED + 1;
+    data[MAGIC.len()..HEAD_LEN].copy_from_slice(&newer.to_le_bytes());
     rechecksum(&mut data);
     let err = decode_listing(&data).unwrap_err();
     assert!(
         err.to_string()
-            .contains("unsupported backup manifest version 5"),
+            .contains(&format!("unsupported backup manifest version {newer}")),
         "{err}"
     );
 }
@@ -228,7 +244,8 @@ fn a_hostile_table_count_is_refused_without_reserving_room_for_it() {
 #[test]
 fn a_sealed_file_too_short_to_hold_its_seal_has_no_listing() {
     let data = sealed(&manifest(Some(KeyId(1)), None), 1, &[1], 1);
-    let listing_end = HEAD_LEN + 8 + 4 + 2 * LISTING_ENTRY_LEN;
+    // Past the two tables, the one blob file they point into, and its count.
+    let listing_end = HEAD_LEN + 8 + 4 + 2 * LISTING_ENTRY_LEN + 4 + LISTING_ENTRY_LEN;
     let mut cut = data[..listing_end + 4].to_vec();
     cut.extend_from_slice(&[0; 8]);
     rechecksum(&mut cut);

@@ -12,9 +12,15 @@
 //! count x [level u32][file_id u64][file_size u64][num_entries u64]
 //!         [content id u128][smallest len u32][smallest]
 //!         [largest len u32][largest][ingest seq u64, 0 for none]
+//! [blob count u32]
+//! blob count x [file number u64][file_size u64][content id u128]
 //! ```
 //!
 //! Version 2 is version 3 without the ingest sequence, and still reads.
+//! Versions 3 and 4 recorded no blob file, so a backup of a database with
+//! value separation could not be restored from one: `blob count` is absent
+//! there and reads as zero. **Version 5** is the plaintext version that adds
+//! them, and 3 still reads.
 //!
 //! **Version 4** is written for a database encrypted at rest. It keeps in
 //! plaintext only the listing, which `shared/` shows anyway (each shared
@@ -23,12 +29,20 @@
 //!
 //! ```text
 //! listing  [created_at u64][count u32] count x [content id u128][file_size u64]
+//!          [blob count u32] blob count x [content id u128][file_size u64]
 //! seal     [key id u32][nonce: 12][sealed contents][tag: 16]
 //! contents [next_file_id u64][last_seq u64]
 //!          count x [level u32][file_id u64][num_entries u64][ingest seq u64]
 //!                  [table sealed u8][table key id u32]
 //!                  [smallest len u32][smallest][largest len u32][largest]
+//!          [blob count u32] blob count x [file number u64]
 //! ```
+//!
+//! A blob file's number is sealed with the tables' keys, because a pointer
+//! names its file by number; only its content id and size are clear, so a
+//! collection can strike it without a key. **Version 6** is the sealed
+//! version that adds blob files; 4 still reads, and its listing held no
+//! blob count.
 //!
 //! Listing, deleting and purging backups read only the listing, so they
 //! need no key and count every backup's shared objects, sealed or not. The
@@ -72,11 +86,26 @@ pub(super) struct BackupFileEntry {
     pub(super) seal_key: Option<KeyId>,
 }
 
+/// One blob file a backup captured: the separated values its tables point at
+/// live in it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct BackupBlobFile {
+    /// The number the restored database must open it under, since a pointer
+    /// names the file by this number.
+    pub(super) file_number: u64,
+    pub(super) file_size: u64,
+    /// The content id: the file's name in `shared/`.
+    pub(super) hash: u128,
+}
+
 /// Everything one backup holds.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct BackupManifest {
     pub(super) created_at_unix: u64,
     pub(super) files: Vec<BackupFileEntry>,
+    /// The blob files the tables above may point into. A restore must write
+    /// them under the numbers they had: a pointer names its file by number.
+    pub(super) blob_files: Vec<BackupBlobFile>,
     pub(super) next_file_id: u64,
     pub(super) last_seq: u64,
     /// The key the metadata is sealed under, `None` when it is plaintext.
@@ -84,7 +113,7 @@ pub(super) struct BackupManifest {
     /// The database it was taken from had its range deletes checked for
     /// ones an earlier release left behind older keys they cover
     /// (`engine::buried_range_deletes`), so the manifest a restore writes
-    /// says so. True for versions 3 and 4, which only this release line
+    /// says so. True for versions 3 and up, which only this release line
     /// writes, and every database it backs up was checked when it opened;
     /// false for version 2, which 0.1.x wrote, so the restored database is
     /// checked at its first open. Not stored: the version says it.
@@ -96,18 +125,45 @@ pub(super) struct BackupManifest {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Listing {
     pub(super) created_at_unix: u64,
+    /// The tables, in the order the sealed body stores them.
     pub(super) objects: Vec<(u128, u64)>,
+    /// The blob files the tables point into, listed too so a collection
+    /// strikes none of them without a key
+    /// (`proofs/tla/BackupSeal.tla`, `SweepRemovesEveryUnlisted`).
+    pub(super) blob_objects: Vec<(u128, u64)>,
 }
 
 /// Identifier at the head of a backup manifest: `REGOMBKP`.
 pub(super) const MAGIC: [u8; 8] = *b"REGOMBKP";
 
 /// The version written for a database without a key provider. Version 3
-/// adds each table's ingest sequence, 0 for none, to version 2.
-pub(super) const VERSION_PLAIN: u32 = 3;
+/// adds each table's ingest sequence, 0 for none, to version 2; version 5
+/// adds the blob files the tables point into, which version 3 never
+/// recorded and so never held.
+pub(super) const VERSION_PLAIN: u32 = 5;
 
 /// The version written for a database encrypted at rest.
-pub(super) const VERSION_SEALED: u32 = 4;
+pub(super) const VERSION_SEALED: u32 = 6;
+
+/// The sealed version before blob files were recorded.
+const VERSION_SEALED_WITHOUT_BLOBS: u32 = 4;
+
+/// Whether version `version`'s metadata is sealed. Only two versions were
+/// ever sealed, 4 and 6; the plaintext line ran 2, 3 and then 5 beside
+/// them, so every other version this build reads is plaintext.
+fn is_sealed(version: u32) -> bool {
+    version == VERSION_SEALED || version == VERSION_SEALED_WITHOUT_BLOBS
+}
+
+/// The first version whose database had its range deletes checked for ones an
+/// earlier release left behind (`VERSION_PLAIN` when it was 3), so a restore
+/// need not run the check again.
+const VERSION_FIRST_CHECKED: u32 = 3;
+
+/// The last version that recorded no blob file, sealed or plain: value
+/// separation and its blob files landed after it, and a backup of one holds
+/// tables with no pointer in them.
+const VERSION_LAST_WITHOUT_BLOBS: u32 = 4;
 
 /// The oldest version this build reads.
 const VERSION_OLDEST: u32 = 2;
@@ -126,8 +182,8 @@ const PLAIN_ENTRY_MIN_LEN: usize = 4 + 8 + 8 + 8 + 16 + 4 + 4;
 /// The fewest bytes one table takes in sealed contents.
 const SEALED_ENTRY_MIN_LEN: usize = 4 + 8 + 8 + 8 + 1 + 4 + 4 + 4;
 
-/// Encode `m` as backup `id`'s metadata: sealed under `sealer` (version 4)
-/// when given, plaintext (version 3) otherwise.
+/// Encode `m` as backup `id`'s metadata: sealed under `sealer`
+/// ([`VERSION_SEALED`]) when given, plaintext ([`VERSION_PLAIN`]) otherwise.
 pub(super) fn encode(
     m: &BackupManifest,
     id: BackupId,
@@ -165,6 +221,12 @@ fn encode_plain(m: &BackupManifest, out: &mut Vec<u8>) -> io::Result<()> {
         put_var_bytes(out, &f.largest_key)?;
         out.extend_from_slice(&f.global_seq.unwrap_or(0).to_le_bytes());
     }
+    out.extend_from_slice(&count_field(m.blob_files.len())?.to_le_bytes());
+    for b in &m.blob_files {
+        out.extend_from_slice(&b.file_number.to_le_bytes());
+        out.extend_from_slice(&b.file_size.to_le_bytes());
+        out.extend_from_slice(&b.hash.to_le_bytes());
+    }
     Ok(())
 }
 
@@ -179,6 +241,13 @@ fn encode_sealed(
     for f in &m.files {
         out.extend_from_slice(&f.hash.to_le_bytes());
         out.extend_from_slice(&f.file_size.to_le_bytes());
+    }
+    // Every object the backup holds is listed here, blobs included, so a
+    // collection can strike all of them without a key.
+    out.extend_from_slice(&count_field(m.blob_files.len())?.to_le_bytes());
+    for b in &m.blob_files {
+        out.extend_from_slice(&b.hash.to_le_bytes());
+        out.extend_from_slice(&b.file_size.to_le_bytes());
     }
     out.extend_from_slice(&sealer.id().0.to_le_bytes());
 
@@ -195,11 +264,16 @@ fn encode_sealed(
         put_var_bytes(&mut contents, &f.smallest_key)?;
         put_var_bytes(&mut contents, &f.largest_key)?;
     }
+    // The numbers are what a pointer names, so they are sealed with the keys.
+    contents.extend_from_slice(&count_field(m.blob_files.len())?.to_le_bytes());
+    for b in &m.blob_files {
+        contents.extend_from_slice(&b.file_number.to_le_bytes());
+    }
     let aad = aad(id, out);
     sealer.seal_frame(&aad, &contents, out)
 }
 
-/// The associated data a version 4 file's tag binds: the domain, the
+/// The associated data a sealed file's tag binds: the domain, the
 /// backup id its name carries, and `head`, every byte from the magic
 /// through the key id.
 fn aad(id: BackupId, head: &[u8]) -> Vec<u8> {
@@ -221,11 +295,11 @@ pub(super) fn decode(
     keyring: Option<&Keyring>,
 ) -> io::Result<BackupManifest> {
     let (version, body) = checked_body(data)?;
-    if version != VERSION_SEALED {
+    if !is_sealed(version) {
         return decode_plain(body, version);
     }
     let mut p = HEAD_LEN;
-    let listing = decode_sealed_listing(body, &mut p)?;
+    let listing = decode_sealed_listing(body, &mut p, version)?;
     let key = KeyId(read_u32(body, &mut p)?);
     let keyring = keyring.ok_or_else(|| crate::Error::KeyProviderRequired.into_io_error())?;
     let sealer = keyring.sealer(key)?;
@@ -276,14 +350,32 @@ pub(super) fn decode(
             seal_key,
         });
     }
+    // The blob numbers, one per listed blob, sealed beside the tables they
+    // belong to. The listing already gave each its id and its size.
+    let sealed_blobs = blob_count(contents, &mut q, version)? as usize;
+    if sealed_blobs != listing.blob_objects.len() {
+        return Err(invalid_data(format!(
+            "backup {id}: its listing names {} blob files but its sealed body holds {sealed_blobs}",
+            listing.blob_objects.len()
+        )));
+    }
+    let mut blob_files = Vec::with_capacity(sealed_blobs);
+    for &(hash, file_size) in &listing.blob_objects {
+        blob_files.push(BackupBlobFile {
+            file_number: read_u64(contents, &mut q)?,
+            file_size,
+            hash,
+        });
+    }
     if q != contents.len() {
         return Err(invalid_data(format!(
-            "backup {id}: its metadata holds bytes after its last table"
+            "backup {id}: its metadata holds bytes after its last blob file"
         )));
     }
     Ok(BackupManifest {
         created_at_unix: listing.created_at_unix,
         files,
+        blob_files,
         next_file_id,
         last_seq,
         sealed_under: Some(key),
@@ -295,9 +387,9 @@ pub(super) fn decode(
 /// key is needed to read it.
 pub(super) fn decode_listing(data: &[u8]) -> io::Result<Listing> {
     let (version, body) = checked_body(data)?;
-    if version == VERSION_SEALED {
+    if is_sealed(version) {
         let mut p = HEAD_LEN;
-        let listing = decode_sealed_listing(body, &mut p)?;
+        let listing = decode_sealed_listing(body, &mut p, version)?;
         // The seal must be there whole, even though nothing here opens it.
         if body.len().saturating_sub(p) < 4 + OVERHEAD {
             return Err(invalid_data("backup manifest ends before its seal"));
@@ -308,6 +400,7 @@ pub(super) fn decode_listing(data: &[u8]) -> io::Result<Listing> {
     Ok(Listing {
         created_at_unix: m.created_at_unix,
         objects: m.files.iter().map(|f| (f.hash, f.file_size)).collect(),
+        blob_objects: m.blob_files.iter().map(|b| (b.hash, b.file_size)).collect(),
     })
 }
 
@@ -333,7 +426,7 @@ fn checked_body(data: &[u8]) -> io::Result<(u32, &[u8])> {
     Ok((version, body))
 }
 
-fn decode_sealed_listing(body: &[u8], p: &mut usize) -> io::Result<Listing> {
+fn decode_sealed_listing(body: &[u8], p: &mut usize, version: u32) -> io::Result<Listing> {
     let created_at_unix = read_u64(body, p)?;
     let count = read_u32(body, p)? as usize;
     let mut objects = Vec::with_capacity(count.min(body.len() / LISTING_ENTRY_LEN));
@@ -342,10 +435,29 @@ fn decode_sealed_listing(body: &[u8], p: &mut usize) -> io::Result<Listing> {
         let size = read_u64(body, p)?;
         objects.push((hash, size));
     }
+    // A sealed backup lists its blob files here too, in head position, so a
+    // collection sees them without a key. The listing stops here; the rest
+    // of the head is the key id and the seal.
+    let mut blob_objects = Vec::new();
+    for _ in 0..blob_count(body, p, version)? {
+        let hash = read_u128(body, p)?;
+        let size = read_u64(body, p)?;
+        blob_objects.push((hash, size));
+    }
     Ok(Listing {
         created_at_unix,
         objects,
+        blob_objects,
     })
+}
+
+/// The count of an object list that follows the tables: zero for a version
+/// written before blob files were recorded, so those still decode.
+fn blob_count(body: &[u8], p: &mut usize, version: u32) -> io::Result<u32> {
+    if version <= VERSION_LAST_WITHOUT_BLOBS {
+        return Ok(0);
+    }
+    read_u32(body, p)
 }
 
 fn decode_plain(body: &[u8], version: u32) -> io::Result<BackupManifest> {
@@ -380,13 +492,22 @@ fn decode_plain(body: &[u8], version: u32) -> io::Result<BackupManifest> {
             seal_key: None,
         });
     }
+    let mut blob_files = Vec::with_capacity(blob_count(body, &mut p, version)? as usize);
+    for _ in 0..blob_files.capacity() {
+        blob_files.push(BackupBlobFile {
+            file_number: read_u64(body, &mut p)?,
+            file_size: read_u64(body, &mut p)?,
+            hash: read_u128(body, &mut p)?,
+        });
+    }
     Ok(BackupManifest {
         created_at_unix,
         files,
+        blob_files,
         next_file_id,
         last_seq,
         sealed_under: None,
-        range_deletes_checked: version >= VERSION_PLAIN,
+        range_deletes_checked: version >= VERSION_FIRST_CHECKED,
     })
 }
 

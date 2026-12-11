@@ -23,7 +23,7 @@ use super::blob::separation::Separation;
 use super::blob::{blob_dir_for, pointer::BlobPointer};
 use super::callback::{self, InBackground};
 use super::commit::StallSignal;
-use super::internal_key::user_key_of;
+use super::internal_key::{VALUE_TYPE_BLOB_INDEX, decode_internal_key, encode_internal_key};
 use super::io::parked::Parked;
 use super::io::scope;
 use super::io::shared::thread_token;
@@ -356,18 +356,21 @@ impl Flusher {
         let mut walk = || {
             memtable.try_for_each_entry(|internal_key, value| match separation.as_mut() {
                 Some(sep) if sep.separates(internal_key.last(), value) => {
-                    let pointer =
-                        sep.append(user_key_of(internal_key), value, &mut pending, || {
-                            self.versions.take_file_id()
-                        })?;
+                    let (user_key, seq, _) = decode_internal_key(internal_key);
+                    let pointer = sep.append(user_key, value, &mut pending, || {
+                        self.versions.take_file_id()
+                    })?;
                     debug_assert!(
                         matches!(
                             BlobPointer::decode(&pointer),
-                            Ok(Some(pointing)) if pointing.len == value.len() as u64
+                            Ok(pointing) if pointing.len == value.len() as u64
                         ),
                         "a separated value's body must be the pointer that names it"
                     );
-                    writer.add(internal_key, &pointer)
+                    // The entry says it is a pointer, so a reader needs no
+                    // other test to resolve it.
+                    let tagged = encode_internal_key(user_key, seq, VALUE_TYPE_BLOB_INDEX);
+                    writer.add(&tagged, &pointer)
                 }
                 _ => writer.add(internal_key, value),
             })
@@ -428,7 +431,6 @@ impl Flusher {
                 global_seq: None,
                 deletions: Some(summary.deletions),
                 // The option the flush separated under is the flag its readers need.
-                may_hold_pointers: self.options.value_separation,
             },
             reader,
             summary.newest_seq,

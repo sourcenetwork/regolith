@@ -50,16 +50,12 @@ impl Separation {
     /// Whether the body of an entry of `value_type` is one this flush
     /// separates.
     ///
-    /// The length test comes first and is exact rather than a heuristic: a
-    /// body exactly [`BLOB_POINTER_LEN`] bytes long is read back as a
-    /// pointer, so a body of that length is separated whatever the threshold
-    /// says and whatever kind of entry carries it. A merge operand is a body
-    /// like any other and a reader resolves it the same way, so leaving one
-    /// inline at that length would put a record's offset in the place a value
-    /// is folded from.
+    /// Only a plain value is separated, and only once it reaches the
+    /// threshold. A merge operand is never separated whatever its length:
+    /// the entry's type is what says a body is a pointer, so an operand keeps
+    /// its own type and is folded as the bytes it is.
     pub(crate) fn separates(&self, value_type: Option<&u8>, value: &[u8]) -> bool {
-        value.len() == BLOB_POINTER_LEN
-            || (value_type == Some(&VALUE_TYPE_VALUE) && value.len() >= self.threshold)
+        value_type == Some(&VALUE_TYPE_VALUE) && value.len() >= self.threshold
     }
 
     /// Append `value` under `key` and hand back the pointer body that goes

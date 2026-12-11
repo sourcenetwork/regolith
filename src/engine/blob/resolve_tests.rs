@@ -12,6 +12,7 @@ use crate::engine::blob::file::encode_record;
 use crate::engine::blob::pointer::BlobPointer;
 use crate::engine::blob::record::RECORD_HEADER_LEN;
 use crate::engine::blob::{self, BLOB_POINTER_LEN, blob_filename};
+use crate::engine::internal_key::{VALUE_TYPE_BLOB_INDEX, VALUE_TYPE_MERGE, VALUE_TYPE_VALUE};
 use crate::engine::manifest::Version;
 use crate::env::{Env, MemEnv, WriteMode};
 use crate::{Db, Error, MergeOperator, Options};
@@ -62,8 +63,24 @@ fn body_of(db: &Db, user_key: &[u8]) -> Vec<u8> {
     panic!("no table of the current version holds {user_key:?}");
 }
 
-/// Every body the tables of the current version hold for `user_key`, in table order.
-fn bodies_of(db: &Db, user_key: &[u8]) -> Vec<Vec<u8>> {
+/// The value type the current version's tables tag `user_key`'s entry with.
+fn type_of(db: &Db, user_key: &[u8]) -> u8 {
+    let version = db.engine().versions.current();
+    let cache = crate::engine::block_cache::BlockCache::new(0);
+    let prefixed = prefix_key(DEFAULT_CF_ID, user_key);
+    for table in version.levels.iter().flatten() {
+        for (key, _) in table.reader.iter_internal(&cache).unwrap() {
+            if crate::engine::internal_key::user_key_of(&key) == prefixed {
+                return crate::engine::internal_key::decode_internal_key(&key).2;
+            }
+        }
+    }
+    panic!("no table of the current version holds {user_key:?}");
+}
+
+/// Every body the tables of the current version hold for `user_key`, with the
+/// type each entry carries, in table order.
+fn typed_bodies_of(db: &Db, user_key: &[u8]) -> Vec<(u8, Vec<u8>)> {
     let version = db.engine().versions.current();
     let cache = crate::engine::block_cache::BlockCache::new(0);
     let prefixed = prefix_key(DEFAULT_CF_ID, user_key);
@@ -71,7 +88,10 @@ fn bodies_of(db: &Db, user_key: &[u8]) -> Vec<Vec<u8>> {
     for table in version.levels.iter().flatten() {
         for (key, value) in table.reader.iter_internal(&cache).unwrap() {
             if crate::engine::internal_key::user_key_of(&key) == prefixed {
-                out.push(value);
+                out.push((
+                    crate::engine::internal_key::decode_internal_key(&key).2,
+                    value,
+                ));
             }
         }
     }
@@ -88,8 +108,7 @@ fn pointer_of(db: &Db, user_key: &[u8]) -> BlobPointer {
         body.len()
     );
     BlobPointer::decode(&body)
-        .unwrap()
-        .unwrap_or_else(|| panic!("{user_key:?}'s body is not a pointer"))
+        .unwrap_or_else(|e| panic!("{user_key:?}'s body is not a pointer: {e}"))
 }
 
 #[test]
@@ -186,35 +205,53 @@ fn separation_turned_off_after_the_write_still_reads_the_pointers_written() {
 }
 
 #[test]
-fn a_merge_over_a_separated_base_and_a_separated_operand_sees_the_values() {
+fn a_merge_over_a_separated_base_and_a_pointer_width_operand_sees_the_values() {
     let dir = tempfile::tempdir().unwrap();
     let db = Db::open(
         dir.path(),
         separating().merge_operator(Some(Arc::new(Append))),
     )
     .unwrap();
-    // The operand is a pointer's exact width, so it is separated too.
+    // The operand is a pointer's exact width: only the type may decide, and a
+    // merge entry is never separated.
     let base = vec![b'B'; 4096];
     let operand = vec![b'O'; BLOB_POINTER_LEN];
     db.put(b"k", &base).unwrap();
     db.merge(b"k", &operand).unwrap();
     db.flush().unwrap();
 
-    // A fold that read either pointer as 29 bytes would splice an offset in.
-    let bodies = bodies_of(&db, b"k");
+    let bodies = typed_bodies_of(&db, b"k");
     assert_eq!(bodies.len(), 2, "the flush wrote {} entries", bodies.len());
-    for body in &bodies {
-        assert_eq!(
-            body.len(),
-            BLOB_POINTER_LEN,
-            "a body of {} bytes was stored inline",
-            body.len()
-        );
-        BlobPointer::decode(body).unwrap().unwrap();
+    let mut seen = Vec::new();
+    for (value_type, body) in &bodies {
+        seen.push(*value_type);
+        if *value_type == VALUE_TYPE_BLOB_INDEX {
+            assert_eq!(
+                body.len(),
+                BLOB_POINTER_LEN,
+                "a pointer of {} bytes",
+                body.len()
+            );
+            BlobPointer::decode(body).unwrap();
+        } else {
+            assert_eq!(*value_type, VALUE_TYPE_MERGE, "the operand lost its type");
+            assert_eq!(
+                body.as_slice(),
+                operand.as_slice(),
+                "the operand was rewritten"
+            );
+        }
     }
+    seen.sort_unstable();
+    assert_eq!(
+        seen,
+        vec![VALUE_TYPE_MERGE, VALUE_TYPE_BLOB_INDEX],
+        "the flush wrote types {seen:?}"
+    );
+
+    // A fold that read the base as its 29-byte pointer would splice an offset in.
     let mut expected = base.clone();
     expected.extend_from_slice(&operand);
-
     assert_eq!(db.get(b"k").unwrap().as_deref(), Some(expected.as_slice()));
     assert_eq!(db.get_size(b"k").unwrap(), Some(expected.len()));
     let scanned = db.scan(None, None).unwrap();
@@ -226,7 +263,7 @@ fn a_merge_over_a_separated_base_and_a_separated_operand_sees_the_values() {
 }
 
 #[test]
-fn a_compacted_table_still_says_it_may_hold_pointers() {
+fn a_compaction_copies_the_pointer_with_its_type() {
     let dir = tempfile::tempdir().unwrap();
     let db = Db::open(dir.path(), separating()).unwrap();
     let large = vec![b'L'; 4096];
@@ -236,8 +273,8 @@ fn a_compacted_table_still_says_it_may_hold_pointers() {
     db.flush().unwrap();
     db.compact_range(None, None).wait().unwrap();
 
-    // A rewritten table that stopped saying it may hold pointers would hand
-    // its pointers back as values.
+    // A rewritten entry that lost its type would hand its pointer back as the
+    // value, so the output has to carry both.
     let version = db.engine().versions.current();
     let tables: Vec<_> = version.levels.iter().flatten().collect();
     assert_eq!(
@@ -246,10 +283,12 @@ fn a_compacted_table_still_says_it_may_hold_pointers() {
         "the compaction left {} tables",
         tables.len()
     );
-    assert!(
-        tables[0].reader.holds_pointers(),
-        "the compacted table does not say it may hold pointers"
+    assert_eq!(
+        type_of(&db, b"a-large"),
+        VALUE_TYPE_BLOB_INDEX,
+        "the compacted entry is not a blob index\n"
     );
+    assert_eq!(type_of(&db, b"b-small"), VALUE_TYPE_VALUE);
     assert_eq!(pointer_of(&db, b"a-large").len, large.len() as u64);
     assert_eq!(
         db.get(b"a-large").unwrap().as_deref(),
@@ -326,48 +365,65 @@ fn a_pointer_resolves_to_the_bytes_it_names() {
     let body = pointer.encode();
 
     assert_eq!(
-        blob::resolve::body(&version, b"the-key", &body, true, Want::Bytes).unwrap(),
+        blob::resolve::body(
+            &version,
+            b"the-key",
+            VALUE_TYPE_BLOB_INDEX,
+            &body,
+            Want::Bytes
+        )
+        .unwrap(),
         Body::Bytes(b"the-value".to_vec())
     );
     assert_eq!(
-        blob::resolve::body(&version, b"the-key", &body, true, Want::Length).unwrap(),
+        blob::resolve::body(
+            &version,
+            b"the-key",
+            VALUE_TYPE_BLOB_INDEX,
+            &body,
+            Want::Length
+        )
+        .unwrap(),
         Body::Length(b"the-value".len())
     );
 }
 
 #[test]
-fn a_body_that_is_not_pointer_shaped_is_the_value_and_costs_no_copy() {
+fn a_value_entry_is_the_value_whatever_its_length_and_costs_no_copy() {
     let env = MemEnv::new();
     let (version, _) = one_record_version(&env, b"the-key", b"the-value");
-    for holds in [true, false] {
+    // Every length, the pointer's included: a value entry is never resolved.
+    for body in [&b"short"[..], &[b'X'; BLOB_POINTER_LEN][..]] {
         assert_eq!(
-            blob::resolve::body(&version, b"the-key", b"short", holds, Want::Bytes).unwrap(),
+            blob::resolve::body(&version, b"the-key", VALUE_TYPE_VALUE, body, Want::Bytes).unwrap(),
             Body::Inline
+        );
+        assert_eq!(
+            blob::resolve::body(&version, b"the-key", VALUE_TYPE_VALUE, body, Want::Length)
+                .unwrap()
+                .len(body.len()),
+            body.len()
         );
     }
 }
 
 #[test]
-fn a_pointer_shaped_body_from_a_table_that_may_not_hold_pointers_is_the_value() {
+fn a_blob_index_entry_that_does_not_decode_is_corruption_not_a_value() {
     let env = MemEnv::new();
     let (version, _) = one_record_version(&env, b"the-key", b"the-value");
-    // A real 29-byte inline value, never looked at: the table says no.
+    // Being tagged a pointer is the test: bytes that do not decode are damage
+    // of some kind, and which one is the decoder's to name.
     let inline = [b'X'; BLOB_POINTER_LEN];
-    assert_eq!(
-        blob::resolve::body(&version, b"the-key", &inline, false, Want::Bytes).unwrap(),
-        Body::Inline
-    );
-    assert_eq!(
-        blob::resolve::body(&version, b"the-key", &inline, false, Want::Length)
-            .unwrap()
-            .len(BLOB_POINTER_LEN),
-        BLOB_POINTER_LEN
-    );
-    // From a table that does say so, the same bytes are damage, not a value.
-    assert!(
-        blob::resolve::body(&version, b"the-key", &inline, true, Want::Bytes).is_err(),
-        "a pointer-shaped body from a table that may hold pointers read as a value"
-    );
+    let err = blob::resolve::body(
+        &version,
+        b"the-key",
+        VALUE_TYPE_BLOB_INDEX,
+        &inline,
+        Want::Bytes,
+    )
+    .unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+    assert!(err.to_string().contains("format version"), "{err}");
 }
 
 #[test]
@@ -380,7 +436,8 @@ fn a_pointer_whose_checksum_does_not_cover_it_is_corruption() {
     let last = body.len() - 1;
     body[last] ^= 0xff;
     for want in [Want::Bytes, Want::Length] {
-        let err = blob::resolve::body(&version, b"the-key", &body, true, want).unwrap_err();
+        let err = blob::resolve::body(&version, b"the-key", VALUE_TYPE_BLOB_INDEX, &body, want)
+            .unwrap_err();
         assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
         assert!(err.to_string().contains("checksum"), "{err}");
     }
@@ -388,7 +445,14 @@ fn a_pointer_whose_checksum_does_not_cover_it_is_corruption() {
     // As is a format version this build does not read.
     let mut body = pointer.encode();
     body[0] = 0xff;
-    let err = blob::resolve::body(&version, b"the-key", &body, true, Want::Bytes).unwrap_err();
+    let err = blob::resolve::body(
+        &version,
+        b"the-key",
+        VALUE_TYPE_BLOB_INDEX,
+        &body,
+        Want::Bytes,
+    )
+    .unwrap_err();
     assert!(err.to_string().contains("format version"), "{err}");
 }
 
@@ -400,8 +464,14 @@ fn a_pointer_into_a_file_the_version_does_not_name_is_corruption() {
         file_number: pointer.file_number + 1,
         ..pointer
     };
-    let err = blob::resolve::body(&version, b"the-key", &missing.encode(), true, Want::Bytes)
-        .unwrap_err();
+    let err = blob::resolve::body(
+        &version,
+        b"the-key",
+        VALUE_TYPE_BLOB_INDEX,
+        &missing.encode(),
+        Want::Bytes,
+    )
+    .unwrap_err();
     assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
     assert!(
         err.to_string().contains("does not name"),
@@ -415,14 +485,26 @@ fn a_record_that_is_not_the_one_the_pointer_names_is_corruption() {
     let (version, pointer) = one_record_version(&env, b"the-key", b"the-value");
 
     // The record holds another key's bytes, at a key of the same length.
-    let err = blob::resolve::body(&version, b"the-kez", &pointer.encode(), true, Want::Bytes)
-        .unwrap_err();
+    let err = blob::resolve::body(
+        &version,
+        b"the-kez",
+        VALUE_TYPE_BLOB_INDEX,
+        &pointer.encode(),
+        Want::Bytes,
+    )
+    .unwrap_err();
     assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
     assert!(err.to_string().contains("holds the key"), "{err}");
 
     // A key of another length is caught before the bytes are compared.
-    let err = blob::resolve::body(&version, b"other-key", &pointer.encode(), true, Want::Bytes)
-        .unwrap_err();
+    let err = blob::resolve::body(
+        &version,
+        b"other-key",
+        VALUE_TYPE_BLOB_INDEX,
+        &pointer.encode(),
+        Want::Bytes,
+    )
+    .unwrap_err();
     assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
     assert!(
         err.to_string().contains("byte key"),
@@ -434,8 +516,14 @@ fn a_record_that_is_not_the_one_the_pointer_names_is_corruption() {
         len: pointer.len + 1,
         ..pointer
     };
-    let err =
-        blob::resolve::body(&version, b"the-key", &wrong.encode(), true, Want::Length).unwrap_err();
+    let err = blob::resolve::body(
+        &version,
+        b"the-key",
+        VALUE_TYPE_BLOB_INDEX,
+        &wrong.encode(),
+        Want::Length,
+    )
+    .unwrap_err();
     assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
     assert!(err.to_string().contains("holds"), "{err}");
 }
@@ -463,8 +551,14 @@ fn a_record_whose_bytes_were_damaged_fails_its_checksum() {
         offset: 0,
         len: b"the-value".len() as u64,
     };
-    let err = blob::resolve::body(&version, b"the-key", &pointer.encode(), true, Want::Bytes)
-        .unwrap_err();
+    let err = blob::resolve::body(
+        &version,
+        b"the-key",
+        VALUE_TYPE_BLOB_INDEX,
+        &pointer.encode(),
+        Want::Bytes,
+    )
+    .unwrap_err();
     assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
     assert!(err.to_string().contains("checksum"), "{err}");
 }
@@ -480,8 +574,8 @@ fn a_length_read_refuses_a_pointer_whose_record_is_not_there() {
     let err = blob::resolve::body(
         &version,
         b"the-key",
+        VALUE_TYPE_BLOB_INDEX,
         &past_the_end.encode(),
-        true,
         Want::Length,
     )
     .unwrap_err();

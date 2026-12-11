@@ -10,7 +10,9 @@ use crate::column_family::{DEFAULT_CF_ID, prefix_key};
 use crate::engine::blob::BLOB_POINTER_LEN;
 use crate::engine::blob::pointer::BlobPointer;
 use crate::engine::block_cache::BlockCache;
-use crate::engine::internal_key::user_key_of;
+use crate::engine::internal_key::{
+    VALUE_TYPE_BLOB_INDEX, VALUE_TYPE_MERGE, VALUE_TYPE_VALUE, decode_internal_key, user_key_of,
+};
 use crate::{Db, MergeOperator, Options};
 
 /// Joins an operand onto the base, so every operand shows in the result.
@@ -30,8 +32,7 @@ impl MergeOperator for Append {
     }
 }
 
-/// Small enough that every value these tests call large is separated, and
-/// above [`crate::options::MIN_VALUE_SEPARATION_THRESHOLD`].
+/// Small enough that every value these tests call large is separated.
 const THRESHOLD: usize = 64;
 
 fn separating() -> Options {
@@ -53,14 +54,23 @@ fn entries(db: &Db) -> Vec<(Vec<u8>, Vec<u8>)> {
     out
 }
 
+/// The entry the flush stored for `user_key`, as `(internal key, body)`.
+fn entry_of<'a>(entries: &'a [(Vec<u8>, Vec<u8>)], user_key: &[u8]) -> &'a (Vec<u8>, Vec<u8>) {
+    let prefixed = prefix_key(DEFAULT_CF_ID, user_key);
+    entries
+        .iter()
+        .find(|(key, _)| user_key_of(key) == prefixed)
+        .unwrap_or_else(|| panic!("the flush dropped {user_key:?}"))
+}
+
 /// The body the flush stored for `user_key`.
 fn body_of<'a>(entries: &'a [(Vec<u8>, Vec<u8>)], user_key: &[u8]) -> &'a [u8] {
-    let prefixed = prefix_key(DEFAULT_CF_ID, user_key);
-    let at = entries
-        .iter()
-        .position(|(key, _)| user_key_of(key) == prefixed)
-        .unwrap_or_else(|| panic!("the flush dropped {user_key:?}"));
-    &entries[at].1
+    &entry_of(entries, user_key).1
+}
+
+/// The value type the flush stamped on `user_key`'s entry.
+fn type_of(entries: &[(Vec<u8>, Vec<u8>)], user_key: &[u8]) -> u8 {
+    decode_internal_key(&entry_of(entries, user_key).0).2
 }
 
 /// The blob files in the database directory's `blobs`, as file names.
@@ -99,6 +109,7 @@ fn a_flush_writes_large_values_to_a_blob_file_and_keeps_small_ones_inline() {
         (b"a-large".as_slice(), large.as_slice()),
         (b"c-medium".as_slice(), medium.as_slice()),
     ] {
+        assert_eq!(type_of(&entries, key), VALUE_TYPE_BLOB_INDEX);
         let body = body_of(&entries, key);
         assert_eq!(
             body.len(),
@@ -107,14 +118,14 @@ fn a_flush_writes_large_values_to_a_blob_file_and_keeps_small_ones_inline() {
             body.len()
         );
         let pointer = BlobPointer::decode(body)
-            .unwrap()
-            .unwrap_or_else(|| panic!("{key:?}'s body is not a pointer"));
+            .unwrap_or_else(|_| panic!("{key:?}'s body does not decode as a pointer"));
         assert_eq!(
             pointer.len,
             value.len() as u64,
             "{key:?} names another length"
         );
     }
+    assert_eq!(type_of(&entries, b"b-small"), VALUE_TYPE_VALUE);
 
     let names = blob_files(dir.path());
     assert_eq!(names.len(), 1, "the flush wrote blob files {names:?}");
@@ -136,53 +147,62 @@ fn a_flush_writes_large_values_to_a_blob_file_and_keeps_small_ones_inline() {
 }
 
 #[test]
-fn a_value_as_long_as_a_pointer_is_separated_below_the_threshold() {
+fn a_value_as_long_as_a_pointer_stays_inline_below_the_threshold() {
     let dir = tempfile::tempdir().unwrap();
     let db = Db::open(dir.path(), separating()).unwrap();
-    // Exactly the pointer's width and below the threshold: a reader tells a
-    // pointer from an inline value by length alone, so this body has to be a
-    // pointer or it would be read back as one.
+    // Exactly the pointer's width and below the threshold: the type byte says
+    // whether a body is a pointer, so these bytes stay the value they are.
     let value = vec![b'X'; BLOB_POINTER_LEN];
     db.put(b"k", &value).unwrap();
     db.flush().unwrap();
 
     let entries = entries(&db);
-    let body = body_of(&entries, b"k");
-    assert_eq!(body.len(), BLOB_POINTER_LEN, "the body was stored inline");
-    let pointer = BlobPointer::decode(body)
-        .unwrap()
-        .expect("a value as long as a pointer was stored as one");
-    assert_eq!(pointer.len, BLOB_POINTER_LEN as u64);
-    assert_eq!(blob_files(dir.path()).len(), 1, "no blob file was written");
+    assert_eq!(type_of(&entries, b"k"), VALUE_TYPE_VALUE);
+    assert_eq!(body_of(&entries, b"k"), value.as_slice());
+    assert_eq!(blob_files(dir.path()).len(), 0, "a blob file was written");
 }
 
 #[test]
-fn a_merge_operand_as_long_as_a_pointer_is_separated_too() {
+fn a_merge_operand_as_long_as_a_pointer_stays_inline() {
     let dir = tempfile::tempdir().unwrap();
     let db = Db::open(
         dir.path(),
         separating().merge_operator(Some(Arc::new(Append))),
     )
     .unwrap();
-    // A merge operand is a body like any other, and a reader resolves it the
-    // same way, so the length rule has to hold for it as well: an operand of
-    // the pointer's own width left inline would be read back as a pointer.
+    // Only a plain value is separated: an operand keeps its own type whatever
+    // its length, so a reader folds it as the bytes it is.
     let operand = vec![b'O'; BLOB_POINTER_LEN];
     db.merge(b"k", &operand).unwrap();
     db.flush().unwrap();
 
     let entries = entries(&db);
-    let body = body_of(&entries, b"k");
-    assert_eq!(
-        body.len(),
-        BLOB_POINTER_LEN,
-        "the operand was stored inline"
-    );
-    let pointer = BlobPointer::decode(body)
-        .unwrap()
-        .expect("an operand as long as a pointer was stored as one");
-    assert_eq!(pointer.len, operand.len() as u64);
-    assert_eq!(blob_files(dir.path()).len(), 1, "no blob file was written");
+    assert_eq!(type_of(&entries, b"k"), VALUE_TYPE_MERGE);
+    assert_eq!(body_of(&entries, b"k"), operand.as_slice());
+    assert_eq!(blob_files(dir.path()).len(), 0, "a blob file was written");
+}
+
+#[test]
+fn separated_entry_carries_the_blob_index_type() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Db::open(
+        dir.path(),
+        separating().merge_operator(Some(Arc::new(Append))),
+    )
+    .unwrap();
+    let large = vec![b'L'; 4096];
+    db.put(b"a-large", &large).unwrap();
+    db.put(b"b-small", b"inline").unwrap();
+    db.merge(b"c-operand", b"operand").unwrap();
+    db.flush().unwrap();
+
+    let entries = entries(&db);
+    assert_eq!(type_of(&entries, b"a-large"), VALUE_TYPE_BLOB_INDEX);
+    assert_eq!(type_of(&entries, b"b-small"), VALUE_TYPE_VALUE);
+    assert_eq!(type_of(&entries, b"c-operand"), VALUE_TYPE_MERGE);
+    let pointer = BlobPointer::decode(body_of(&entries, b"a-large"))
+        .expect("a separated value's body is not a pointer");
+    assert_eq!(pointer.len, large.len() as u64);
 }
 
 #[test]

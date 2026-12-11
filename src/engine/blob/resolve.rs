@@ -1,10 +1,12 @@
 //! The one place a value body becomes the bytes a caller sees, so no read
-//! resolves a pointer differently: only from a table that may hold them.
+//! resolves a pointer differently: the entry's value type says whether its
+//! body is a pointer, and nothing else does.
 
 use std::io;
 
+use super::corrupt;
 use super::pointer::BlobPointer;
-use super::{BLOB_POINTER_LEN, corrupt};
+use crate::engine::internal_key::VALUE_TYPE_BLOB_INDEX;
 use crate::engine::manifest::Version;
 
 /// What a caller wants out of a body.
@@ -40,29 +42,26 @@ impl Body {
     }
 }
 
-/// Resolve `value`, the body stored under `user_key`, into what `want` asks for.
+/// Resolve `value`, the body stored under `user_key` with value type
+/// `value_type`, into what `want` asks for.
 ///
-/// A memtable hands values back as they were written, so its reads pass `false`.
+/// The type is the only test: a value entry's body is the value whatever its
+/// length, and a blob-index entry's body is a pointer or damage. A memtable
+/// holds no blob-index entry, so its reads resolve to inline.
 pub(crate) fn body(
     version: &Version,
     user_key: &[u8],
+    value_type: u8,
     value: &[u8],
-    may_hold_pointers: bool,
     want: Want,
 ) -> io::Result<Body> {
-    // Not a table that may hold pointers, or not the pointer's width: the value.
-    if !may_hold_pointers || !BlobPointer::is_pointer(value) {
+    if value_type != VALUE_TYPE_BLOB_INDEX {
         return Ok(Body::Inline);
     }
 
-    // A length check cannot explain this arm: separation writes every 29-byte
-    // body in such a table as a pointer, so these bytes are damage.
-    let pointer = BlobPointer::decode(value)?.ok_or_else(|| {
-        corrupt(format!(
-            "a {BLOB_POINTER_LEN}-byte body for {user_key:?} is not a blob pointer, and the \
-             table that holds it says it may hold pointers"
-        ))
-    })?;
+    // A wrong length, a wrong version or a bad checksum is damage: read as
+    // "not a pointer", a caller would be handed pointer bytes.
+    let pointer = BlobPointer::decode(value)?;
 
     let file = version.blob_file(pointer.file_number).ok_or_else(|| {
         corrupt(format!(

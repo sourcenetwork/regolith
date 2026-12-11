@@ -64,8 +64,9 @@ use super::block::encoded_entry_size;
 use super::block::{Block, decode_entry_at};
 use super::block_cache::BlockCache;
 use super::internal_key::{
-    INTERNAL_KEY_SUFFIX_LEN, VALUE_TYPE_DELETION, VALUE_TYPE_MERGE, VALUE_TYPE_VALUE,
-    compare_internal_keys, decode_internal_key, encode_internal_key, user_key_of,
+    INTERNAL_KEY_SUFFIX_LEN, VALUE_TYPE_BLOB_INDEX, VALUE_TYPE_DELETION, VALUE_TYPE_MERGE,
+    VALUE_TYPE_VALUE, compare_internal_keys, decode_internal_key, encode_internal_key,
+    is_live_value, user_key_of,
 };
 use super::lookup_key::LookupKey;
 use super::manifest::Version;
@@ -206,16 +207,6 @@ impl LevelIter {
             Self::Memtable(it) => it.curr.as_ref().map(|(_, v)| v.as_slice()),
             Self::SsTable(it) => it.value(),
             Self::LevelConcat(it) => it.value(),
-        }
-    }
-
-    /// The table the cursor sits in, or `None` for a memtable, which never
-    /// holds pointers. The source walk hands out readers, not tables.
-    fn reader(&self) -> Option<&SsTableReader> {
-        match self {
-            Self::Memtable(_) => None,
-            Self::SsTable(it) => Some(&it.reader),
-            Self::LevelConcat(it) => it.current.as_ref().map(|it| &*it.reader),
         }
     }
 
@@ -1123,11 +1114,6 @@ impl MergingIter {
         self.current_idx.and_then(|i| self.levels[i].value_slice())
     }
 
-    /// The table the winning cursor sits in, or `None` for a memtable.
-    fn current_reader(&self) -> Option<&SsTableReader> {
-        self.current_idx.and_then(|i| self.levels[i].reader())
-    }
-
     fn pick_smallest(&mut self) {
         let mut best: Option<usize> = None;
         for (i, lvl) in self.levels.iter().enumerate() {
@@ -1922,14 +1908,10 @@ impl RegolithIterator {
     }
 
     /// The value the cursor's body must be handed back as: `None` when the
-    /// body is the value itself, which is every body no table wrote as a
-    /// pointer.
-    fn resolve_current_body(&self, user_key: &[u8]) -> io::Result<Option<DbSlice>> {
-        let Some(reader) = self.inner.current_reader() else {
-            // A memtable's values are the ones the caller handed in.
-            return Ok(None);
-        };
-        if !reader.holds_pointers() {
+    /// body is the value itself, which is every body whose entry is not a
+    /// blob index.
+    fn resolve_current_body(&self, user_key: &[u8], value_type: u8) -> io::Result<Option<DbSlice>> {
+        if value_type != VALUE_TYPE_BLOB_INDEX {
             return Ok(None);
         }
         let Some(value) = self.inner.value_slice() else {
@@ -1938,8 +1920,8 @@ impl RegolithIterator {
         match super::blob::resolve::body(
             &self._version,
             user_key,
+            value_type,
             value.as_slice(),
-            true,
             super::blob::resolve::Want::Bytes,
         )? {
             super::blob::resolve::Body::Inline => Ok(None),
@@ -2037,15 +2019,11 @@ impl RegolithIterator {
                         }
                     }
                 }
-                _ => {
+                vt => {
                     // Resolved here, before the entry is published, so a scan
                     // hands back the bytes a point `get` of the key does.
-                    self.resolved_value = if self
-                        .inner
-                        .current_reader()
-                        .is_some_and(|reader| reader.holds_pointers())
-                    {
-                        match self.resolve_current_body(uk) {
+                    self.resolved_value = if vt == VALUE_TYPE_BLOB_INDEX {
+                        match self.resolve_current_body(uk, vt) {
                             Ok(resolved) => resolved,
                             Err(e) => {
                                 self.error = Some(e);
@@ -2137,27 +2115,31 @@ impl RegolithIterator {
                 break;
             }
             // A merge operator may not fold a pointer's 29 bytes in place of
-            // the value it names, so resolve before the body joins the chain.
-            let value = match self.resolve_current_body(uk) {
-                Ok(Some(resolved)) => resolved.into_vec(),
-                Ok(None) => self.inner.value().map(|s| s.to_vec()).unwrap_or_default(),
-                // The caller reads the error off `self`, as it does for
-                // every other failure inside this walk.
-                Err(e) => return Err(e),
+            // the value it names, so a base is resolved before it joins.
+            let value = if vt == VALUE_TYPE_BLOB_INDEX {
+                match self.resolve_current_body(uk, vt) {
+                    Ok(Some(resolved)) => resolved.into_vec(),
+                    Ok(None) => self.inner.value().map(|s| s.to_vec()).unwrap_or_default(),
+                    // The caller reads the error off `self`, as it does for
+                    // every other failure inside this walk.
+                    Err(e) => return Err(e),
+                }
+            } else {
+                self.inner.value().map(|s| s.to_vec()).unwrap_or_default()
             };
             match vt {
                 VALUE_TYPE_MERGE => {
                     operands_newest_first.push(value);
                     self.inner.advance()?;
                 }
-                VALUE_TYPE_VALUE => {
-                    base = Some(value);
+                VALUE_TYPE_DELETION => {
+                    base = None;
                     had_terminator = true;
                     self.consume_user_key_forward(user_key);
                     break;
                 }
-                VALUE_TYPE_DELETION => {
-                    base = None;
+                vt if is_live_value(vt) => {
+                    base = Some(value);
                     had_terminator = true;
                     self.consume_user_key_forward(user_key);
                     break;
@@ -2211,15 +2193,23 @@ impl RegolithIterator {
                 }
                 if seq <= self.snapshot_seq && (rt_seq == 0 || seq > rt_seq) {
                     // A reverse scan over large rows is exactly the read that
-                    // must see the bytes rather than the pointer.
-                    let v = match self.resolve_current_body(uk2) {
-                        Ok(Some(resolved)) => resolved,
-                        Ok(None) => self.inner.value_slice().unwrap_or_else(DbSlice::empty),
-                        Err(e) => {
-                            self.error = Some(e);
-                            self.reverse_curr = None;
-                            return;
+                    // must see the bytes rather than the pointer, and the
+                    // terminator match below only knows the value type.
+                    let (vt, v) = if vt == VALUE_TYPE_BLOB_INDEX {
+                        match self.resolve_current_body(uk2, vt) {
+                            Ok(Some(resolved)) => (VALUE_TYPE_VALUE, resolved),
+                            Ok(None) => (
+                                VALUE_TYPE_VALUE,
+                                self.inner.value_slice().unwrap_or_else(DbSlice::empty),
+                            ),
+                            Err(e) => {
+                                self.error = Some(e);
+                                self.reverse_curr = None;
+                                return;
+                            }
                         }
+                    } else {
+                        (vt, self.inner.value_slice().unwrap_or_else(DbSlice::empty))
                     };
                     collected.push((seq, vt, v));
                 }
@@ -2244,8 +2234,7 @@ impl RegolithIterator {
 
             let (base, operand_range_start) = match terminator_idx {
                 Some(i) => match collected[i].1 {
-                    VALUE_TYPE_VALUE => (Some(collected[i].2.clone()), i + 1),
-                    VALUE_TYPE_DELETION => (None, i + 1),
+                    vt if is_live_value(vt) => (Some(collected[i].2.clone()), i + 1),
                     _ => (None, i + 1),
                 },
                 None => (None, 0),
@@ -2254,7 +2243,7 @@ impl RegolithIterator {
             let operand_slice = &collected[operand_range_start..];
             if operand_slice.is_empty() {
                 match terminator_idx {
-                    Some(i) if collected[i].1 == VALUE_TYPE_VALUE => {
+                    Some(i) if is_live_value(collected[i].1) => {
                         self.reverse_curr = Some((group, base.unwrap()));
                         return;
                     }

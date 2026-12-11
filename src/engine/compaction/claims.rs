@@ -185,7 +185,6 @@ mod tests {
                 num_entries: 1,
                 global_seq: None,
                 deletions: None,
-                may_hold_pointers: false,
             },
             Arc::new(SsTableReader::open(&path, file_id).unwrap()),
             1,

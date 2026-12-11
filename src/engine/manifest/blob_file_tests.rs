@@ -223,3 +223,34 @@ fn the_next_file_id_is_past_the_highest_id_in_either_directory() {
 
     assert_eq!(vs.current().next_file_id, 21);
 }
+
+#[test]
+fn a_rewritten_manifest_still_names_the_blob_files_its_tables_point_into() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = crate::Db::open(
+        dir.path(),
+        crate::Options::default()
+            .max_background_compactions(0)
+            .value_separation(true)
+            .value_separation_threshold(64),
+    )
+    .unwrap();
+    let big = vec![9u8; 4096];
+    db.put(b"k", &big).unwrap();
+    db.flush().unwrap();
+    assert_eq!(&*db.get(b"k").unwrap().unwrap(), &big[..]);
+
+    db.engine().force_manifest_rewrite().unwrap();
+    assert_eq!(&*db.get(b"k").unwrap().unwrap(), &big[..]);
+    drop(db);
+
+    // A rewrite that dropped the `AddBlobFile` records would leave this open
+    // naming no file the flushed table's pointer lands in.
+    let reopened =
+        crate::Db::open(dir.path(), crate::Options::default().value_separation(true)).unwrap();
+    assert_eq!(&*reopened.get(b"k").unwrap().unwrap(), &big[..]);
+    assert!(
+        !reopened.engine().versions.current().blob_files.is_empty(),
+        "the reopened version named no blob file"
+    );
+}

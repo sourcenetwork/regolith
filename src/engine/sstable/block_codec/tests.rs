@@ -71,6 +71,7 @@ fn a_table_holds_an_uncompressed_block_among_compressed_ones() {
     let reader = SsTableReader::open(&path, 1).unwrap();
     let found = |value: &[u8]| LookupResult::Found {
         seq: 1,
+        value_type: VALUE_TYPE_VALUE,
         value: crate::DbSlice::from_vec(value.to_vec()),
     };
     // The block holding the long value crossed the limit; the one after it

@@ -34,7 +34,7 @@ const NO_AUTO: usize = 1_000_000;
 
 // ---- options -----------------------------------------------------------------------------
 
-/// Separation on.
+/// Separation on; reads resolve, so these tests assert on values.
 pub fn on(options: Options) -> Options {
     options.value_separation(true)
 }
@@ -325,7 +325,7 @@ pub fn blob_cuts(j: &Journal, n: usize) -> Vec<Cut> {
             Stage::Before,
         ),
         cut(
-            "inside the first blob append",
+            "after the first blob append, before any sync",
             DieKind::Write,
             ".blob",
             w(writes[0]),
@@ -333,7 +333,7 @@ pub fn blob_cuts(j: &Journal, n: usize) -> Vec<Cut> {
             Stage::Before,
         ),
         cut(
-            "inside a middle blob append",
+            "after a middle blob append, before any sync",
             DieKind::Write,
             ".blob",
             w(writes[writes.len() / 2]),

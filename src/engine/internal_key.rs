@@ -31,6 +31,14 @@ pub(crate) const VALUE_TYPE_DELETION: u8 = 0;
 /// with an older base value (or other operands) at read time via the
 /// configured [`crate::MergeOperator`].
 pub(crate) const VALUE_TYPE_MERGE: u8 = 2;
+/// Entry is a pointer to a value kept in a blob file.
+pub(crate) const VALUE_TYPE_BLOB_INDEX: u8 = 3;
+
+/// Whether an entry of `value_type` ends a key's chain as a value: a plain
+/// value, or a separated one, whose bytes are its pointer until a resolver lands.
+pub(crate) fn is_live_value(value_type: u8) -> bool {
+    matches!(value_type, VALUE_TYPE_VALUE | VALUE_TYPE_BLOB_INDEX)
+}
 
 /// Size of the trailing `(seq, value_type)` suffix in an internal key.
 pub(crate) const INTERNAL_KEY_SUFFIX_LEN: usize = 9;
@@ -143,8 +151,17 @@ mod tests {
     #[test]
     fn each_value_type_records_its_own_kind_of_write() {
         assert_eq!(write_kind(VALUE_TYPE_VALUE), WriteKind::Put);
+        assert_eq!(write_kind(VALUE_TYPE_BLOB_INDEX), WriteKind::Put);
         assert_eq!(write_kind(VALUE_TYPE_DELETION), WriteKind::Delete);
         assert_eq!(write_kind(VALUE_TYPE_MERGE), WriteKind::Merge);
+    }
+
+    #[test]
+    fn only_a_value_and_a_pointer_are_live_values() {
+        assert!(is_live_value(VALUE_TYPE_VALUE));
+        assert!(is_live_value(VALUE_TYPE_BLOB_INDEX));
+        assert!(!is_live_value(VALUE_TYPE_DELETION));
+        assert!(!is_live_value(VALUE_TYPE_MERGE));
     }
 
     #[test]
@@ -212,11 +229,25 @@ mod tests {
 
     #[test]
     fn every_value_type_round_trips() {
-        for vt in [VALUE_TYPE_VALUE, VALUE_TYPE_DELETION, VALUE_TYPE_MERGE] {
+        for vt in [
+            VALUE_TYPE_VALUE,
+            VALUE_TYPE_DELETION,
+            VALUE_TYPE_MERGE,
+            VALUE_TYPE_BLOB_INDEX,
+        ] {
             let ik = encode_internal_key(b"k", 3, vt);
             let (_, _, decoded_vt) = decode_internal_key(&ik);
             assert_eq!(decoded_vt, vt);
         }
+    }
+
+    /// The search key names type 0, the smallest, and a pointer is type 3:
+    /// a stored pointer of the same sequence still sorts at or after it.
+    #[test]
+    fn a_pointer_sorts_after_the_search_key() {
+        let probe = encode_internal_key(b"k", 9, VALUE_TYPE_DELETION);
+        let pointer = encode_internal_key(b"k", 9, VALUE_TYPE_BLOB_INDEX);
+        assert!(compare_internal_keys(&probe, &pointer).is_lt());
     }
 
     #[test]
@@ -345,8 +376,8 @@ mod tests {
             a_seq in any::<u64>(),
             b_key in proptest::collection::vec(any::<u8>(), 0..24),
             b_seq in any::<u64>(),
-            a_vt in 0u8..3,
-            b_vt in 0u8..3,
+            a_vt in 0u8..4,
+            b_vt in 0u8..4,
         ) {
             let a = encode_internal_key(&a_key, a_seq, a_vt);
             let b = encode_internal_key(&b_key, b_seq, b_vt);

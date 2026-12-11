@@ -31,8 +31,7 @@ use crate::env::{
 };
 use crate::{Db, Options};
 
-/// Small enough that the values below are separated, and above
-/// [`crate::options::MIN_VALUE_SEPARATION_THRESHOLD`].
+/// Small enough that the values below are separated.
 const THRESHOLD: usize = 64;
 
 /// The value every test writes, long enough to be separated.

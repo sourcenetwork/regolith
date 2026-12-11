@@ -123,6 +123,59 @@ fn an_ingested_table_restores_at_its_recorded_sequence() {
     assert_eq!(restored.get(b"k").unwrap().as_deref(), Some(&b"new"[..]));
 }
 
+/// A backed-up table's pointers name blob files, so a backup that did not copy
+/// them would restore a database that reads none of its separated values.
+#[test]
+fn a_restore_reads_every_separated_value() {
+    let src_dir = TempDir::new().unwrap();
+    let bkp_dir = TempDir::new().unwrap();
+    let tgt_dir = TempDir::new().unwrap();
+
+    let db = Db::open(
+        src_dir.path(),
+        tiny_flush_opts()
+            .value_separation(true)
+            .value_separation_threshold(64)
+            // More than one file, so a pointer names one of several.
+            .blob_file_size(1024),
+    )
+    .unwrap();
+    let mut expected = Vec::new();
+    for i in 0..40 {
+        let key = format!("big_{i:03}").into_bytes();
+        // Distinct bodies, so a pointer resolved to another record reads as
+        // another key's value rather than going unnoticed.
+        let value: Vec<u8> = (0..512u32).map(|b| (b * 7 + i as u32) as u8).collect();
+        crate::through_stalls(|| db.put(&key, &value)).unwrap();
+        expected.push((key, value));
+    }
+    db.flush().unwrap();
+    db.compact_range(None, None).wait().unwrap();
+    for (key, value) in &expected {
+        assert_eq!(db.get(key).unwrap().as_deref(), Some(&value[..]));
+    }
+
+    let mut engine = BackupEngine::open(bkp_dir.path()).unwrap();
+    let id = engine.create_backup(&db).unwrap();
+    engine.restore(id, tgt_dir.path(), None).unwrap();
+    drop(db);
+
+    let copied = fs::read_dir(tgt_dir.path().join("blobs"))
+        .map(|it| it.flatten().count())
+        .unwrap_or(0);
+    assert!(copied > 0, "the restore copied no blob file");
+    // Opened with separation off: resolution is keyed on the entry's type, so
+    // a restored database reads its pointers whatever its own options say.
+    let restored = Db::open(tgt_dir.path(), Options::default()).unwrap();
+    for (key, value) in &expected {
+        assert_eq!(
+            restored.get(key).unwrap().as_deref(),
+            Some(&value[..]),
+            "{key:?} did not read back"
+        );
+    }
+}
+
 #[test]
 fn incremental_backup_dedupes() {
     let src_dir = TempDir::new().unwrap();

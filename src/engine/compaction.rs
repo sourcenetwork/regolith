@@ -1841,13 +1841,6 @@ fn stream_compaction_outputs(
         .chain(overlap_files.iter())
         .map(Arc::clone)
         .collect();
-    // A body is copied, so an output may hold pointers exactly when a table it
-    // read did.
-    let may_hold_pointers = all_files.iter().any(|file| {
-        file.reader
-            .may_hold_pointers
-            .load(crate::portability::Ordering::Acquire)
-    });
     let mut streams = Vec::with_capacity(all_files.len());
     let mut heap = BinaryHeap::new();
 
@@ -1871,13 +1864,16 @@ fn stream_compaction_outputs(
         sst_dir,
         opts,
         target_level,
-        may_hold_pointers,
         carried_range_tombstones,
     );
+    // The inputs pin their blob files through this version, the same way the
+    // retirement claims do, so a filter's resolve outlives the pass.
+    let pinned = opts.compaction_filter.as_ref().map(|_| versions.current());
     let stripes = Stripes::new(
         live,
         opts.compaction_filter.as_deref(),
         opts.merge_operator.as_deref(),
+        pinned.as_deref(),
         target_level,
     );
     let mut last_internal_key: Option<Vec<u8>> = None;
@@ -1903,7 +1899,7 @@ fn stream_compaction_outputs(
             .as_deref()
             .is_some_and(|current| current != user_key)
         {
-            let mut reduced = stripes.reduce_group(std::mem::take(&mut group));
+            let mut reduced = stripes.reduce_group(std::mem::take(&mut group))?;
             retirement.retire_deletion(&mut reduced);
             writer.add_group(&reduced)?;
         }
@@ -1918,7 +1914,7 @@ fn stream_compaction_outputs(
     }
 
     if current_user_key.is_some() {
-        let mut reduced = stripes.reduce_group(group);
+        let mut reduced = stripes.reduce_group(group)?;
         retirement.retire_deletion(&mut reduced);
         writer.add_group(&reduced)?;
     }
@@ -1949,9 +1945,6 @@ struct StreamingCompactionWriter<'a> {
     sst_dir: &'a Path,
     opts: &'a CompactionOptions,
     target_level: usize,
-    /// Whether the tables this pass writes may hold pointers: every body they
-    /// write came out of one that did.
-    may_hold_pointers: bool,
     /// The range tombstones the pass writes out.
     range_tombstones: &'a Arc<RangeTombstoneSet>,
     point_ranges: Vec<(Vec<u8>, Vec<u8>)>,
@@ -1967,7 +1960,6 @@ impl<'a> StreamingCompactionWriter<'a> {
         sst_dir: &'a Path,
         opts: &'a CompactionOptions,
         target_level: usize,
-        may_hold_pointers: bool,
         range_tombstones: &'a Arc<RangeTombstoneSet>,
     ) -> Self {
         Self {
@@ -1975,7 +1967,6 @@ impl<'a> StreamingCompactionWriter<'a> {
             sst_dir,
             opts,
             target_level,
-            may_hold_pointers,
             range_tombstones,
             point_ranges: Vec::new(),
             current: None,
@@ -2127,7 +2118,6 @@ impl<'a> StreamingCompactionWriter<'a> {
                 num_entries,
                 global_seq: None,
                 deletions: Some(summary.deletions),
-                may_hold_pointers: self.may_hold_pointers,
             },
             reader,
             summary.newest_seq,
@@ -2225,7 +2215,6 @@ impl<'a> StreamingCompactionWriter<'a> {
                 num_entries: summary.num_entries,
                 global_seq: None,
                 deletions: Some(summary.deletions),
-                may_hold_pointers: self.may_hold_pointers,
             },
             reader,
             summary.newest_seq,

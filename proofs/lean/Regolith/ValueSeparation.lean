@@ -1,12 +1,13 @@
 /-!
-# ValueSeparation: the pointer round trip and the blob-file live set
+# ValueSeparation: the value type, the pointer round trip and the live set
 
 This file backs the TLA+ model `proofs/tla/ValueSeparation.tla`, its invariants
-`PointerHasBytes`, `SnapshotFilesKept` and `ReplayKeepsFiles` (configurations
-`MC_ValueSeparation_Green` and the four `MC_ValueSeparation_Red_*`), and the
-Rust handling in `src/engine/blob/` and `src/engine/manifest.rs`. The model
-checks two blob files and one snapshot; this file proves two laws for any
-number of fields, files, versions and snapshots.
+`PointerIsTagged`, `InlineNeverTagged`, `PointerHasBytes`, `SnapshotFilesKept`
+and `ReplayKeepsFiles` (configurations `MC_ValueSeparation_Green` and the
+`MC_ValueSeparation_Red_*`), and the Rust handling in `src/engine/internal_key.rs`,
+`src/engine/blob/` and `src/engine/manifest.rs`. The model checks two blob files
+and one snapshot; this file proves the same laws for any number of fields,
+files, versions and snapshots.
 
 ## The story, with a tiny example
 
@@ -29,30 +30,251 @@ wrong: a reader pins a version naming blob file 7, the collector forgets file
 `get` names a file its version no longer has. The live set is the rule that
 prevents that.
 
+Third, a separated value's entry must say that it is a pointer, and an entry
+whose body is the value itself must not. Every table entry carries a value type
+byte (`src/engine/internal_key.rs`): `VALUE_TYPE_DELETION` 0, `VALUE_TYPE_VALUE`
+1, `VALUE_TYPE_MERGE` 2, and, after this change, `VALUE_TYPE_BLOB_INDEX` 3 for a
+pointer. Before it, a build told a pointer from a caller's value by the body's
+length: 29 bytes meant a pointer. Example of what goes wrong: a caller stores a
+29-byte value, a length test decides it is a pointer, and the reader looks those
+bytes up in a blob file that has no such record. The type byte is the mark that
+replaces the measurement, so the byte 3 must be its own and must be written only
+where a pointer is.
+
 ## What is proved, in plain words
 
-1. `pointer_round_trips`: a pointer written and read back is the same pointer.
-2. `file_round_trip`, `offset_round_trip` and `len_round_trip`: and each of
+1. `valueType_round_trips`: each of the four value types writes a byte, and
+   that byte reads back as the same type.
+2. `blobIndex_byte_distinct`: the pointer's byte 3 is none of the other three,
+   so a reader that sees 3 knows the entry is a pointer.
+3. `unknown_byte_rejected`: a byte above 3 decodes to no type at all, rather
+   than to a default that would be read as something it is not.
+4. `separated_entry_is_blob_index`: a value at or above the threshold is
+   written under the pointer's type, a value below it keeps the value type,
+   and a merge operand keeps the merge type however long it is. This is
+   `Separation::separates` and the flush's two arms
+   (`src/engine/blob/separation.rs`, `src/engine/flush.rs`), stated for every
+   length and every threshold.
+5. `pointer_round_trips`: a pointer written and read back is the same pointer.
+6. `file_round_trip`, `offset_round_trip` and `len_round_trip`: and each of
    its three numbers is the one that went in, tested one at a time.
-3. `encode_injective`: two pointers that write the same body are the same
+7. `encode_injective`: two pointers that write the same body are the same
    pointer, so a pointer cannot be confused with another by its encoding.
-4. `encode_length`: a pointer never writes a body of any other width.
-5. `mem_addFile` and `mem_removeFile`: the live set names `f` after an add
+8. `encode_length`: a pointer never writes a body of any other width.
+9. `mem_addFile` and `mem_removeFile`: the live set names `f` after an add
    exactly when it named `f` before or `f` is the file added, and after a
    remove exactly when it named `f` before and `f` is not the file removed.
    These are the two edits `Version::add_blob_file` and
    `Version::remove_blob_file` make (`src/engine/manifest.rs`).
-6. `mem_union`: a file is in the live set of a list of versions exactly when
-   some version in the list names it.
-7. `liveSet_covers_named`: so if every version a reader can hold names `f`,
-   the live set names `f`, however many versions there are. That is the rule
-   the collector must respect before it removes a file.
-8. `add_then_remove_other`: an add followed by a remove of a different file
-   keeps the added one, so publishing and collecting cannot cancel out.
+10. `mem_union`: a file is in the live set of a list of versions exactly when
+    some version in the list names it.
+11. `liveSet_covers_named`: so if every version a reader can hold names `f`,
+    the live set names `f`, however many versions there are. That is the rule
+    the collector must respect before it removes a file.
+12. `add_then_remove_other`: an add followed by a remove of a different file
+    keeps the added one, so publishing and collecting cannot cancel out.
 -/
 
 -- Everything below lives in this namespace, so its names do not clash.
 namespace Regolith.ValueSeparation
+
+/-! ## The value type: the mark that says an entry is a pointer
+
+An entry's last byte is its value type. This section is the tag itself, apart
+from any file: four types, the byte each writes, and the rule that decides
+which byte a flush writes under an entry.
+-/
+
+/-- The four kinds of entry a table holds. In the code this is the value type
+byte of an internal key, `VALUE_TYPE_DELETION` = 0, `VALUE_TYPE_VALUE` = 1,
+`VALUE_TYPE_MERGE` = 2 and `VALUE_TYPE_BLOB_INDEX` = 3
+(`src/engine/internal_key.rs`). -/
+inductive ValueType where
+  /-- A tombstone: the key is gone. -/
+  | deletion
+  /-- A caller's value, kept in the entry itself. -/
+  | value
+  /-- A merge operand, combined with an older value at read time. -/
+  | merge
+  /-- A pointer to a value kept in a blob file. -/
+  | blobIndex
+  -- Two types can be compared, so the byte rules can be computed by `decide`.
+  deriving DecidableEq, Repr
+
+/-- The byte an entry of this type carries, which is the last byte of the
+internal key the writer builds (`src/engine/internal_key.rs`). -/
+def ValueType.toByte : ValueType → Nat
+  -- A tombstone.
+  | .deletion => 0
+  -- A caller's value.
+  | .value => 1
+  -- A merge operand.
+  | .merge => 2
+  -- A pointer into a blob file.
+  | .blobIndex => 3
+
+/-- The type a byte names, or `none` for a byte no type uses. Reading is total
+so a damaged entry is refused rather than read as some other type. -/
+def ValueType.ofByte : Nat → Option ValueType
+  -- Byte 0 is a tombstone.
+  | 0 => some .deletion
+  -- Byte 1 is a caller's value.
+  | 1 => some .value
+  -- Byte 2 is a merge operand.
+  | 2 => some .merge
+  -- Byte 3 is a pointer into a blob file.
+  | 3 => some .blobIndex
+  -- Any other byte names no type at all.
+  | _ => none
+
+/-- **Every type's byte reads back as that type.** So the mark a writer puts on
+an entry is the mark a reader takes off it, for all four types. -/
+theorem valueType_round_trips (t : ValueType) :
+    -- The byte type `t` writes reads back as `t`.
+    ValueType.ofByte (ValueType.toByte t) = some t := by
+  -- Four types, four cases, each of which the definitions settle.
+  cases t <;> rfl
+
+/-- **The pointer's byte is none of the other three.** So a reader that sees a
+3 on an entry knows it holds a pointer, and one that sees 0, 1 or 2 knows it
+does not: this is the fact a length test was trying to guess. -/
+theorem blobIndex_byte_distinct :
+    -- Byte 3 is neither the tombstone's
+    ValueType.toByte .blobIndex ∉
+      -- nor the value's nor the operand's byte.
+      [ValueType.toByte .deletion, ValueType.toByte .value, ValueType.toByte .merge] := by
+  -- The four bytes are 0, 1, 2 and 3, so comparing them settles it.
+  decide
+
+/-- **A byte no type uses names no type.** So a damaged or newer entry is
+refused by the decode rather than read as a value, which is what makes
+`ofByte` a guard and not a default. -/
+theorem unknown_byte_rejected (b : Nat)
+    -- The byte is above the last one a type uses.
+    (h : 3 < b) :
+    -- So it names no type at all.
+    ValueType.ofByte b = none := by
+  -- The five byte values in order: the four types, then everything above.
+  match b with
+  -- Below 3 contradicts the bound.
+  | 0 => omega
+  -- Below 3 contradicts the bound.
+  | 1 => omega
+  -- Below 3 contradicts the bound.
+  | 2 => omega
+  -- Below 3 contradicts the bound.
+  | 3 => omega
+  -- Anything past the four types falls to the catch-all, which names none.
+  | n + 4 => rfl
+
+/-- Whether a body is separated into a blob file: a caller's value at or above
+the threshold is, and nothing else ever is, whatever its length. This is
+`Separation::separates` (`src/engine/blob/separation.rs`), whose only input
+besides the length is the entry's value type. -/
+def separates (t : ValueType) (len threshold : Nat) : Bool :=
+  -- Take the entry's type, since only one of the four can be separated.
+  match t with
+  -- A caller's value is separated once its body reaches the threshold.
+  | .value => decide (threshold ≤ len)
+  -- A tombstone, an operand or a pointer never is, whatever its length.
+  | _ => false
+
+/-- The type a flush writes on an entry: the pointer's when the body was
+separated into a blob file, and the type the memtable gave it otherwise. This
+is the flush's two arms (`src/engine/flush.rs`). -/
+def flushedType (t : ValueType) (len threshold : Nat) : ValueType :=
+  -- A separated body is written under the pointer's type, the rest as they were.
+  if separates t len threshold then .blobIndex else t
+
+/-- **A separated entry carries the pointer's type, and an operand never does.**
+A value at or above the threshold is written under `blobIndex`, a value below
+it keeps `value`, and a merge operand keeps `merge` at every length. That last
+part is why a 29-byte operand is no longer a special case. -/
+theorem separated_entry_is_blob_index (len threshold : Nat) :
+    -- A value at or above the threshold is the pointer's type,
+    (threshold ≤ len → flushedType .value len threshold = .blobIndex)
+    -- a value below it keeps the value type,
+    ∧ (len < threshold → flushedType .value len threshold = .value)
+    -- and an operand keeps the merge type, whatever its length.
+    ∧ (flushedType .merge len threshold = .merge) := by
+  -- The two separations the flush can make, one for each arm.
+  have hv : separates .value len threshold = decide (threshold ≤ len) := rfl
+  -- Only a value is ever separated, so an operand's answer is always no.
+  have hm : separates .merge len threshold = false := rfl
+  -- Three claims, taken one at a time.
+  refine ⟨?_, ?_, ?_⟩
+  -- At or above the threshold: the separation holds, so the write is tagged.
+  · intro h
+    -- The `if` takes its first branch, whose type is the pointer's.
+    simp [flushedType, hv, decide_eq_true h]
+  -- Below the threshold: the separation does not hold, so the type is kept.
+  · intro h
+    -- The bound is not met, so the test is false.
+    have hnot : ¬ (threshold ≤ len) := by omega
+    -- The `if` takes its second branch, which is the value type itself.
+    simp [flushedType, hv, decide_eq_false hnot]
+  -- An operand: never separated, so the type is the one it came with.
+  · simp [flushedType, hm]
+
+/-- Whether a read must open a blob file for an entry: only a body written under
+`blobIndex` is one, and no length ever decides it. This is `resolve::body`
+(`src/engine/blob/resolve.rs`), whose first line compares the type and stops. -/
+def resolves (t : ValueType) : Bool :=
+  -- Take the entry's type, since the read side asks nothing else.
+  match t with
+  -- Only the pointer's type names bytes in a blob file.
+  | .blobIndex => true
+  -- A tombstone, a caller's value and an operand are their own bytes.
+  | _ => false
+
+/-- **A read resolves exactly the entries carrying the pointer's type.**
+The read side keys on the tag alone: an inline body of any length, including
+one exactly as long as a pointer, reads as itself, and a tagged one is never
+handed back as its 29 pointer bytes. This is the guard the moved flag used to
+take, now on the type, so no table-level fact can get it wrong. -/
+theorem resolve_iff_blobIndex (t : ValueType) :
+    -- The read resolves an entry exactly when its type is the pointer's.
+    resolves t = true ↔ t = .blobIndex := by
+  -- Four types, so the claim is settled one case at a time.
+  match t with
+  -- A tombstone is its own bytes, and the type is not the pointer's either.
+  | .deletion => simp [resolves]
+  -- A caller's value is its own bytes, whatever its length.
+  | .value => simp [resolves]
+  -- An operand is its own bytes: never resolved here, folded elsewhere.
+  | .merge => simp [resolves]
+  -- The pointer's type is the one the read opens a file for.
+  | .blobIndex => simp [resolves]
+
+/-- The type an entry is copied under: compaction writes the key it read, so the
+type byte comes along unchanged. This is the copy arm of
+`StreamingCompactionWriter` (`src/engine/compaction.rs`), which never re-tags. -/
+def copiedType (t : ValueType) : ValueType :=
+  -- A copy keeps the type it was read with.
+  t
+
+/-- **A compaction changes which entries resolve, not how any of them reads.**
+A copied entry keeps its type, so the set of entries a read opens a blob file for
+is the same before and after a pass: a table that held a pointer still holds it
+and one that held an inline body still does. That is what makes a mixed
+compaction safe, where a table-level flag could only be wrong for one side. -/
+theorem compaction_copy_preserves_type (t : ValueType) :
+    -- The copy carries the same type, so a resolving entry still resolves,
+    copiedType t = t
+    -- and the read's answer is the same for the copy as for what it copied.
+    ∧ (resolves (copiedType t) = resolves t) := by
+  -- The copy is the entry's own type, so the first claim is reflexivity.
+  have hcopy : copiedType t = t := rfl
+  -- Two claims: the copy's type, then the read's answer on it.
+  refine ⟨hcopy, ?_⟩
+  -- Rewriting by the copy's type makes both sides the same test.
+  rw [hcopy]
+
+/-! ## The pointer round trip and the blob-file live set
+
+The section above is the tag. This one follows a tagged pointer into its file
+and then follows the files themselves.
+-/
 
 /-- One blob file: its number, the offset of a value's bytes in it, and the
 value's length. The fields are the three numbers a pointer carries; the format

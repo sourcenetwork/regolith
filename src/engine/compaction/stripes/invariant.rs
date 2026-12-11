@@ -101,7 +101,9 @@ proptest! {
             })
             .collect();
 
-        let reduced = Stripes::new(&live, None, Some(merge.as_ref()), 1).reduce_group(group.clone());
+        let reduced = Stripes::new(&live, None, Some(merge.as_ref()), None, 1)
+            .reduce_group(group.clone())
+            .unwrap();
 
         for &reader in live.iter().chain(&[u64::MAX]) {
             prop_assert_eq!(

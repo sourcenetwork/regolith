@@ -173,7 +173,6 @@ fn every_record_but_reservations_and_retirements_needs_a_sync() {
         num_entries: 1,
         global_seq: None,
         deletions: None,
-        may_hold_pointers: false,
     };
     let needs = [
         ManifestRecord::AddFile { level: 0, meta },

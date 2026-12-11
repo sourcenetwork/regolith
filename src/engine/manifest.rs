@@ -327,10 +327,6 @@ enum ManifestRecord {
         file_id: u64,
         deletions: Deletions,
     },
-    TableProperties {
-        file_id: u64,
-        may_hold_pointers: bool,
-    },
     AddBlobFile {
         file_number: u64,
         size: u64,
@@ -384,16 +380,6 @@ const TAG_ADD_BLOB_FILE: u8 = 10;
 /// [`ManifestRecord::RemoveBlobFile`]: a blob file's number. A build that
 /// predates the record cannot meet one, since it writes no blob files.
 const TAG_REMOVE_BLOB_FILE: u8 = 11;
-/// [`ManifestRecord::TableProperties`]: a table's file id, then 1 when it may
-/// hold blob pointers and 0 when it may not.
-///
-/// Written only for a table that says it may, so a manifest of tables written
-/// with separation off is byte for byte what an earlier build wrote, and a
-/// table the log names without this record reads as one that may not. A build
-/// that predates the record refuses the manifest rather than hand a pointer
-/// back as a value.
-const TAG_TABLE_PROPERTIES: u8 = 12;
-
 impl VersionEdit {
     /// The records this edit is logged as, appended to `records`.
     fn to_records(&self, records: &mut Vec<ManifestRecord>) {
@@ -434,24 +420,15 @@ impl VersionEdit {
 }
 
 /// The records of one table at `level`: its `AddFile`, then its counts when it
-/// has them, then its properties. The one place a table becomes records, so an
-/// edit and a whole manifest image write a table the same way.
+/// has them. The one place a table becomes records, so an edit and a whole
+/// manifest image write a table the same way.
 fn push_table(records: &mut Vec<ManifestRecord>, level: usize, meta: SsTableMeta) {
     let counts = meta.deletions.map(|deletions| ManifestRecord::TableCounts {
         file_id: meta.file_id,
         deletions,
     });
-    // Only a table that may hold pointers says so; its absence reads back as
-    // "may not", which leaves the manifest's bytes as an earlier build wrote.
-    let properties = meta
-        .may_hold_pointers
-        .then_some(ManifestRecord::TableProperties {
-            file_id: meta.file_id,
-            may_hold_pointers: true,
-        });
     records.push(ManifestRecord::AddFile { level, meta });
     records.extend(counts);
-    records.extend(properties);
 }
 
 impl ManifestRecord {
@@ -508,14 +485,6 @@ impl ManifestRecord {
                 buf.push(TAG_REMOVE_FILE);
                 buf.extend_from_slice(&(*level as u32).to_le_bytes());
                 buf.extend_from_slice(&file_id.to_le_bytes());
-            }
-            ManifestRecord::TableProperties {
-                file_id,
-                may_hold_pointers,
-            } => {
-                buf.push(TAG_TABLE_PROPERTIES);
-                buf.extend_from_slice(&file_id.to_le_bytes());
-                buf.push(u8::from(*may_hold_pointers));
             }
             ManifestRecord::TableCounts { file_id, deletions } => {
                 buf.push(TAG_TABLE_COUNTS);
@@ -599,7 +568,6 @@ impl ManifestRecord {
                         num_entries,
                         global_seq,
                         deletions: None,
-                        may_hold_pointers: false,
                     },
                 }))
             }
@@ -617,13 +585,6 @@ impl ManifestRecord {
                     newest_seq: read_u64(data, pos)?,
                 };
                 Ok(Some(ManifestRecord::TableCounts { file_id, deletions }))
-            }
-            TAG_TABLE_PROPERTIES => {
-                let file_id = read_u64(data, pos)?;
-                Ok(Some(ManifestRecord::TableProperties {
-                    file_id,
-                    may_hold_pointers: read_flag(data, pos)?,
-                }))
             }
             TAG_LAST_SEQ => {
                 let seq = read_u64(data, pos)?;
@@ -691,24 +652,6 @@ fn read_bytes(data: &[u8], pos: &mut usize) -> io::Result<Vec<u8>> {
     Ok(bytes)
 }
 
-/// One flag byte: 0 is false, 1 is true, anything else is damage rather than a
-/// guess at whether a read should resolve a pointer.
-fn read_flag(data: &[u8], pos: &mut usize) -> io::Result<bool> {
-    if *pos >= data.len() {
-        return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "short read"));
-    }
-    let flag = data[*pos];
-    *pos += 1;
-    match flag {
-        0 => Ok(false),
-        1 => Ok(true),
-        _ => Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("manifest record flag {flag} is neither 0 nor 1"),
-        )),
-    }
-}
-
 fn validate_level_index(level: usize) -> io::Result<()> {
     if level < MAX_LEVELS {
         return Ok(());
@@ -733,10 +676,15 @@ fn raised_last_seq(current: u64, stamp: u64) -> u64 {
 /// A whole MANIFEST describing one version: the stamp, then one frame
 /// holding the file-id counter, the last sequence, the oldest live WAL, the
 /// record that the range deletes were checked when `range_deletes_checked`,
-/// and an `AddFile` per table, level by level in the order given.
+/// an `AddBlobFile` per blob file the tables may name (before the tables,
+/// because a table's pointer must name a file its own batch publishes), and
+/// an `AddFile` per table, level by level in the order given.
 ///
 /// The one encoder of a canonical manifest: the rewrite that bounds the log
-/// and a backup restore both write it, so the two cannot drift apart.
+/// and a backup restore both write it, so the two cannot drift apart. Both
+/// have to hand it the blob files their tables reach: a manifest written
+/// without them names no file the pointers inside those tables land in, and
+/// the open refuses to read a value whose file it does not name.
 ///
 /// With a `keyring` the image is sealed, under a fresh salt and the
 /// keyring's current key, exactly as the open's rewrite seals one; a
@@ -747,6 +695,7 @@ pub(crate) fn encode_manifest_image(
     last_seq: u64,
     min_wal_id: u64,
     range_deletes_checked: bool,
+    blob_files: impl IntoIterator<Item = (u64, u64)>,
     files: impl IntoIterator<Item = (usize, SsTableMeta)>,
     keyring: Option<&Arc<Keyring>>,
 ) -> io::Result<Vec<u8>> {
@@ -756,6 +705,7 @@ pub(crate) fn encode_manifest_image(
         last_seq,
         min_wal_id,
         range_deletes_checked,
+        blob_files,
         files,
         sealing.as_ref(),
     )?
@@ -770,6 +720,7 @@ fn encode_image(
     last_seq: u64,
     min_wal_id: u64,
     range_deletes_checked: bool,
+    blob_files: impl IntoIterator<Item = (u64, u64)>,
     files: impl IntoIterator<Item = (usize, SsTableMeta)>,
     sealing: Option<&ManifestSeal>,
 ) -> io::Result<(Vec<u8>, Option<KeyId>)> {
@@ -780,6 +731,11 @@ fn encode_image(
     ];
     if range_deletes_checked {
         records.push(ManifestRecord::RangeDeletesChecked);
+    }
+    // Before the tables: a replay that stops between the two must not hold a
+    // table whose pointer names a file the version has not published.
+    for (file_number, size) in blob_files {
+        records.push(ManifestRecord::AddBlobFile { file_number, size });
     }
     for (level, meta) in files {
         validate_level_index(level)?;
@@ -1379,6 +1335,12 @@ impl VersionSet {
             version.last_seq,
             version.min_wal_id,
             self.range_deletes_checked,
+            // This version's blob files: a rewrite that dropped them would
+            // name no file the pointers in its own tables land in.
+            version
+                .blob_files
+                .iter()
+                .map(|file| (file.file_number(), file.len())),
             version
                 .levels
                 .iter()
@@ -1604,11 +1566,6 @@ impl VersionSet {
         // survivors at the end, in one lookup each.
         let mut counts: std::collections::HashMap<u64, Deletions> =
             std::collections::HashMap::new();
-        // The tables the log names as ones that may hold pointers; any other
-        // reads as a table written before the record existed, or with
-        // separation off.
-        let mut may_hold_pointers: std::collections::HashSet<u64> =
-            std::collections::HashSet::new();
         let mut last_seq: u64 = 0;
         let mut next_file_id: u64 = 1;
         let mut min_wal_id: u64 = 0;
@@ -1658,20 +1615,9 @@ impl VersionSet {
                     ManifestRecord::RemoveFile { level, file_id } => {
                         surviving[level].retain(|m| m.file_id != file_id);
                         counts.remove(&file_id);
-                        may_hold_pointers.remove(&file_id);
                     }
                     ManifestRecord::TableCounts { file_id, deletions } => {
                         counts.insert(file_id, deletions);
-                    }
-                    ManifestRecord::TableProperties {
-                        file_id,
-                        may_hold_pointers: holds,
-                    } => {
-                        if holds {
-                            may_hold_pointers.insert(file_id);
-                        } else {
-                            may_hold_pointers.remove(&file_id);
-                        }
                     }
                     ManifestRecord::SetLastSeq(seq) => {
                         last_seq = raised_last_seq(last_seq, seq);
@@ -1697,7 +1643,6 @@ impl VersionSet {
                         }
                         counts.clear();
                         live_blob_files.clear();
-                        may_hold_pointers.clear();
                         last_seq = 0;
                         next_file_id = reset_next_file_id;
                         min_wal_id = reset_min_wal_id;
@@ -1730,8 +1675,6 @@ impl VersionSet {
                 meta.deletions = counts
                     .remove(&meta.file_id)
                     .filter(|deletions| deletions.fits(meta.num_entries));
-                // A record naming a table no longer listed was dropped with it.
-                meta.may_hold_pointers = may_hold_pointers.remove(&meta.file_id);
                 version.uncounted += usize::from(meta.deletions.is_none());
                 let path = sst_dir.join(sst_filename(meta.file_id));
                 let reader = Arc::new(
@@ -1911,7 +1854,6 @@ mod tests {
                 num_entries: summary.num_entries,
                 global_seq: None,
                 deletions: None,
-                may_hold_pointers: false,
             },
             reader,
             summary.newest_seq,
@@ -1966,7 +1908,6 @@ mod tests {
             num_entries: 2,
             global_seq: None,
             deletions: None,
-            may_hold_pointers: false,
         }
     }
 
@@ -2096,7 +2037,6 @@ mod tests {
                     num_entries: 128,
                     global_seq: None,
                     deletions: None,
-                    may_hold_pointers: false,
                 },
             },
             ManifestRecord::AddFile {
@@ -2109,7 +2049,6 @@ mod tests {
                     num_entries: 3,
                     global_seq: Some(77),
                     deletions: None,
-                    may_hold_pointers: false,
                 },
             },
             ManifestRecord::RemoveFile {

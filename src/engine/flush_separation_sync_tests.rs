@@ -16,8 +16,7 @@ use crate::env::{
 };
 use crate::{Db, Options};
 
-/// Small enough that the value below is separated, and above
-/// [`crate::options::MIN_VALUE_SEPARATION_THRESHOLD`].
+/// Small enough that the value below is separated.
 const THRESHOLD: usize = 64;
 
 /// One recorded operation, in the order the flush made it.

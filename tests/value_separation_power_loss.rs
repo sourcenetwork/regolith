@@ -76,7 +76,8 @@ fn a_power_cut_at_each_step_of_a_second_flush_into_a_new_blob_file_keeps_every_a
 }
 
 /// The blobs directory was fsynced when the file was created, before the batch that names it: a
-/// cut that also drops every directory entry nobody synced must not lose a published blob file.
+/// cut that also drops every unsynced blob FILE entry must not lose a published blob file. (The
+/// simulator drops files only, never a directory, so that is the whole of what it checks here.)
 #[test]
 fn a_synced_batch_keeps_its_blob_file_even_when_unsynced_directory_entries_are_dropped() {
     let journal = vsep::clean_journal();
