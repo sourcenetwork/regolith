@@ -709,12 +709,12 @@ impl Options {
     ///
     /// **Off in every profile.** Separation pays off when values are
     /// large and the store rewrites them many times over; it costs an
-    /// extra file to keep, an extra read per large value, and (once the
-    /// sweeper is wired) a rewrite of a file's live bytes once they are
-    /// mostly dead. A workload of small values pays all of that and gains
-    /// nothing. It is `false` in [`Options::default`], [`Options::embedded`],
-    /// [`Options::wasm`] and [`Options::memory`], and each of them stays
-    /// that way until a workload measures it on. Turn it on and measure:
+    /// extra file to keep, an extra read per large value, and the space
+    /// dead bytes hold until the file is rewritten. A workload of small
+    /// values pays all of that and gains nothing. It is `false` in
+    /// [`Options::default`], [`Options::embedded`], [`Options::wasm`] and
+    /// [`Options::memory`], and each of them stays that way until a
+    /// workload measures it on. Turn it on and measure:
     ///
     /// - **On, for [`Options::default`],** when the values are at least a
     ///   few KiB, are mostly overwritten or deleted as whole units, and
@@ -740,28 +740,10 @@ impl Options {
     /// bytes as a value.
     ///
     /// Default: `false`.
-    ///
-    /// Crate-private for this write-only stage: a flush turns a separated
-    /// value into a pointer, but no read API resolves a pointer back to its
-    /// bytes yet, so `get` would hand a caller the 29-byte pointer and
-    /// `get_size` would report 29. Internal flush tests still enable it;
-    /// it becomes public with the commit that wires the read half.
-    // Only the flush tests call this yet, and they are `cfg(test)`, so a
-    // non-test build sees no caller. Delete the allow with the commit that
-    // makes it public.
-    #[allow(dead_code)]
     #[must_use]
-    pub(crate) fn value_separation(mut self, value_separation: bool) -> Self {
+    pub fn value_separation(mut self, value_separation: bool) -> Self {
         self.value_separation = value_separation;
         self
-    }
-
-    /// Only so tests can write separated values before reads land.
-    #[cfg(feature = "unread-value-separation")]
-    #[doc(hidden)]
-    #[must_use]
-    pub fn value_separation_for_write_tests(self, value_separation: bool) -> Self {
-        self.value_separation(value_separation)
     }
 
     /// Values of at least this many bytes are separated into a blob file

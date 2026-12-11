@@ -89,18 +89,10 @@ shared_getters! {
 }
 
 impl Options {
-    /// Whether separated values are written to blob files, as the builder's
-    /// separation switch set it.
-    ///
-    /// Crate-private with that switch: nothing outside the crate can turn
-    /// separation on until the read half resolves a pointer back to its
-    /// bytes, so this would answer `false` to every external caller.
-    // Only the `cfg(test)` table below calls this yet, so a non-test build
-    // sees no caller. Delete the allow with the commit that makes the
-    // switch public, which is the one that makes this answer non-trivially.
-    #[allow(dead_code)]
+    /// Whether values of at least [`Options::value_separation_threshold`]
+    /// bytes are kept in blob files, as [`Options::value_separation`] set it.
     #[must_use]
-    pub(crate) fn get_value_separation(&self) -> bool {
+    pub fn get_value_separation(&self) -> bool {
         self.value_separation
     }
 }

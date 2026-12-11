@@ -488,3 +488,135 @@ fn a_length_read_refuses_a_pointer_whose_record_is_not_there() {
     assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
     assert!(err.to_string().contains("bytes left"), "{err}");
 }
+
+/// The value shapes a history mixes: one class is a pointer's exact width.
+fn mixed_value(i: usize) -> Vec<u8> {
+    let len = match i % 4 {
+        0 => 300,
+        1 => 20,
+        2 => BLOB_POINTER_LEN,
+        _ => 1500,
+    };
+    let mut v = vec![0u8; len];
+    for (at, b) in v.iter_mut().enumerate() {
+        *b = (i as u8).wrapping_mul(31).wrapping_add(at as u8);
+    }
+    // Never the pointer format byte, so no value can pass for a pointer.
+    v[0] = 0xFF;
+    v
+}
+
+fn mixed_key(i: usize) -> Vec<u8> {
+    format!("key_{i:06}").into_bytes()
+}
+
+/// Write ops `from..to` of the mixed history.
+fn apply_mixed(db: &Db, from: usize, to: usize) {
+    for i in from..to {
+        if i % 9 == 8 {
+            db.delete(&mixed_key(i - 3)).unwrap();
+        } else {
+            db.put(&mixed_key(i), &mixed_value(i)).unwrap();
+        }
+    }
+}
+
+fn tight() -> Options {
+    Options::default().write_buffer_size(8 * 1024)
+}
+
+fn tight_separating() -> Options {
+    separating().write_buffer_size(8 * 1024)
+}
+
+#[test]
+fn a_29_byte_inline_value_still_reads_as_itself_after_a_reopen_with_separation_on() {
+    let dir = tempfile::tempdir().unwrap();
+    // Values written with separation off, in many small flushes: some are
+    // exactly 29 bytes, so the tables say they hold no pointers.
+    {
+        let db = Db::open(dir.path(), tight()).unwrap();
+        apply_mixed(&db, 0, 120);
+        db.flush().unwrap();
+        db.close().unwrap();
+    }
+    // Reopened with separation on: more writes, many flushes, so the level is
+    // compacted with the tables the first run left.
+    {
+        let db = Db::open(dir.path(), tight_separating()).unwrap();
+        apply_mixed(&db, 120, 240);
+        db.flush().unwrap();
+        db.close().unwrap();
+    }
+
+    let db = Db::open(dir.path(), tight_separating()).unwrap();
+    let mut forward = Vec::new();
+    let mut it = db.iter();
+    it.seek_to_first();
+    while it.valid() {
+        forward.push((it.key().unwrap().to_vec(), it.value().unwrap().to_vec()));
+        it.next();
+    }
+    let status = it.status();
+    let mut backward = Vec::new();
+    let mut rit = db.iter();
+    rit.seek_to_last();
+    while rit.valid() {
+        backward.push((rit.key().unwrap().to_vec(), rit.value().unwrap().to_vec()));
+        rit.prev();
+    }
+    let rstatus = rit.status();
+    backward.reverse();
+    assert_eq!(
+        backward.len(),
+        forward.len(),
+        "reverse scan yielded {} entries, forward yielded {} (statuses: {:?} / {:?})",
+        backward.len(),
+        forward.len(),
+        status.as_ref().err().map(ToString::to_string),
+        rstatus.as_ref().err().map(ToString::to_string),
+    );
+    assert_eq!(backward, forward, "the two directions disagree");
+    status.unwrap();
+    rstatus.unwrap();
+    for (k, v) in &forward {
+        assert_eq!(db.get(k).unwrap().as_deref(), Some(v.as_slice()));
+        assert_eq!(db.get_size(k).unwrap(), Some(v.len()));
+    }
+}
+
+#[test]
+fn a_compaction_of_a_pointer_table_and_an_inline_one_keeps_the_29_byte_value() {
+    let dir = tempfile::tempdir().unwrap();
+    // Separation off: a 29-byte value lives inline in a table that says it
+    // holds no pointers.
+    {
+        let db = Db::open(dir.path(), not_separating()).unwrap();
+        db.put(b"a-inline", &[b'X'; BLOB_POINTER_LEN]).unwrap();
+        db.flush().unwrap();
+        db.close().unwrap();
+    }
+    // Reopened with separation on: the flush's table says it may hold pointers.
+    let db = Db::open(dir.path(), separating()).unwrap();
+    db.put(b"b-large", &vec![b'L'; 4096]).unwrap();
+    db.flush().unwrap();
+    db.compact_range(None, None).wait().unwrap();
+
+    // A merged output holds the pointer next to the inline 29-byte value, so
+    // the inline one must stay readable.
+    for (k, want) in [
+        (b"a-inline".as_slice(), vec![b'X'; BLOB_POINTER_LEN]),
+        (b"b-large".as_slice(), vec![b'L'; 4096]),
+    ] {
+        assert_eq!(
+            db.get(k).unwrap().as_deref(),
+            Some(want.as_slice()),
+            "get {:?}",
+            String::from_utf8_lossy(k)
+        );
+    }
+    let scanned = db.scan(None, None).unwrap();
+    assert_eq!(scanned.len(), 2, "the scan lost an entry: {scanned:?}");
+    assert_eq!(scanned[0].0, b"a-inline".to_vec());
+    assert_eq!(scanned[1].1, vec![b'L'; 4096]);
+}

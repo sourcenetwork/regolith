@@ -102,7 +102,8 @@ test-fault:
 
 test-crash:
     cargo nextest run --test crash_recovery --retries 0
-    cargo nextest run --features unread-value-separation --test value_separation_crash --retries 0
+    cargo nextest run --test value_separation_crash --retries 0
+    cargo nextest run --test value_separation_read_crash --retries 0
 
 # Power loss: a child killed at a byte-exact point, then every byte it never
 # synced discarded. One test at a time with its output shown, so the
@@ -110,7 +111,8 @@ test-crash:
 
 test-power:
     cargo nextest run --test power_loss --retries 0 --no-capture -- --skip crash_child
-    cargo nextest run --features unread-value-separation --test value_separation_power_loss --retries 0 --no-capture -- --skip crash_child
+    cargo nextest run --test value_separation_power_loss --retries 0 --no-capture -- --skip crash_child
+    cargo nextest run --test value_separation_read_power_loss --retries 0 --no-capture -- --skip crash_child
 
 # Corruption sweeps, the sampled ones and the exhaustive ones: truncation at
 # every byte offset and every single-bit flip of a WAL, an SSTable and a

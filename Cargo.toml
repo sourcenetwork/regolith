@@ -27,8 +27,6 @@ categories = ["database-implementations"]
 
 [features]
 fuzzing = []
-# Only so tests can write separated values before reads land.
-unread-value-separation = []
 # `regolith::testing`: property checks a caller runs in its own test suite
 # against its own trait implementations. Not built for wasm, which has no
 # `proptest`.
@@ -39,15 +37,6 @@ testing = ["dep:proptest"]
 # on `critical-section` and select a platform implementation; a
 # library cannot choose one on the integrator's behalf.
 critical-section = ["portable-atomic/critical-section"]
-
-# Their child writes separated values through the hidden test-only builder method.
-[[test]]
-name = "value_separation_crash"
-required-features = ["unread-value-separation"]
-
-[[test]]
-name = "value_separation_power_loss"
-required-features = ["unread-value-separation"]
 
 # `--cfg loom` swaps the memtable's atomics and locks for loom's mocks
 # (see `src/engine/sync.rs`). Declaring it keeps `unexpected_cfgs` quiet
