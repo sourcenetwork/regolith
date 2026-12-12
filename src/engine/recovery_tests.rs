@@ -320,3 +320,95 @@ fn a_writable_open_lists_the_log_directory_twice() {
     );
     assert_eq!(db.get(b"key").unwrap().as_deref(), Some(&b"value"[..]));
 }
+
+#[test]
+fn a_second_reopen_folds_a_hot_key_as_the_live_memtable_did() {
+    // The first open rewrites the recovered memtable into a fresh log, which
+    // the second open replays. Rewriting a key's versions newest first folds
+    // at its newest operand before the ones under it landed, so the rewritten
+    // log must hold each key's versions oldest first, and each replay must
+    // fold the key.
+    use crate::MergeOperator;
+    use std::sync::Arc;
+
+    /// Concatenates its operands, oldest first: a fold in the wrong order or
+    /// over a short run shows in the value.
+    struct List;
+
+    impl List {
+        fn of(byte: u8) -> Vec<u8> {
+            vec![1, byte]
+        }
+    }
+
+    impl MergeOperator for List {
+        fn name(&self) -> &'static str {
+            "list"
+        }
+
+        fn full_merge(
+            &self,
+            _key: &[u8],
+            base: Option<&[u8]>,
+            operands: &[&[u8]],
+        ) -> Option<Vec<u8>> {
+            let mut out = base.map(<[u8]>::to_vec).unwrap_or_default();
+            for operand in operands {
+                out.extend_from_slice(operand);
+            }
+            Some(out)
+        }
+
+        fn partial_merge(&self, _key: &[u8], left: &[u8], right: &[u8]) -> Option<Vec<u8>> {
+            Some([left, right].concat())
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let options = || {
+        crate::Options::default()
+            .merge_operator(Some(Arc::new(List)))
+            .memtable_merge_fold(std::num::NonZeroUsize::new(2))
+            .max_background_compactions(0)
+    };
+    let key = crate::column_family::prefix_key(crate::column_family::DEFAULT_CF_ID, b"k");
+    let expected = {
+        let db = crate::Db::open(dir.path(), options()).unwrap();
+        db.put(b"k", &List::of(0)).unwrap();
+        for byte in 1..=8u8 {
+            db.merge(b"k", &List::of(byte)).unwrap();
+        }
+        let value = db.get(b"k").unwrap();
+        assert!(
+            db.engine().memtable_has_fold(&key),
+            "the key must have folded before the restart"
+        );
+        value
+    };
+
+    // Two reopens: the first replays the log this open wrote, and the second
+    // replays the log the first open rewrote from its recovered memtable.
+    for reopen in 1..=2 {
+        let db = crate::Db::open(dir.path(), options()).unwrap();
+        assert_eq!(
+            db.get(b"k").unwrap(),
+            expected,
+            "reopen {reopen} changed the value"
+        );
+        assert!(
+            db.engine().memtable_has_fold(&key),
+            "reopen {reopen} lost the fold, so its memtable replayed a key newest first"
+        );
+        // The whole run must be folded, not only the newest two operands.
+        assert_eq!(
+            db.engine()
+                .view
+                .load()
+                .active
+                .fold_at_or_below(&key, u64::MAX)
+                .map(|fold| fold.seq),
+            Some(9),
+            "reopen {reopen} must fold the key's whole run"
+        );
+    }
+}

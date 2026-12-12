@@ -375,3 +375,118 @@ fn iterator_step_over_rewritten_memtable_keys_is_within_budget() {
 fn iterator_step_over_rewritten_table_keys_is_within_budget() {
     rewritten_step_budget(true, "iterator step, SSTable, 12 versions");
 }
+
+/// A merge operator that sums one `u64` a merge and ignores any base, so a
+/// fold over a run is a `u64` whatever the key's value is.
+struct Sum;
+
+impl regolith::MergeOperator for Sum {
+    fn name(&self) -> &'static str {
+        "sum"
+    }
+
+    fn full_merge(&self, _key: &[u8], base: Option<&[u8]>, operands: &[&[u8]]) -> Option<Vec<u8>> {
+        let _ = base;
+        let mut total = 0u64;
+        for operand in operands {
+            total = total.wrapping_add(u64::from_be_bytes((*operand).try_into().unwrap()));
+        }
+        Some(total.to_be_bytes().to_vec())
+    }
+
+    fn partial_merge(&self, _key: &[u8], left: &[u8], right: &[u8]) -> Option<Vec<u8>> {
+        let left = u64::from_be_bytes(left.try_into().unwrap());
+        let right = u64::from_be_bytes(right.try_into().unwrap());
+        Some(left.wrapping_add(right).to_be_bytes().to_vec())
+    }
+}
+
+/// `OPS` keys, `HOT` of them carrying `FOLD_OPERANDS` merged operands each:
+/// more than a fold covers, so the first read folds the run and every later
+/// one steps over it. All of it stays in the memtable.
+const FOLD_OPERANDS: usize = 16;
+
+fn fill_folded() -> Fixture {
+    let dir = TempDir::new().expect("tempdir");
+    let opts = Options::default()
+        .merge_operator(Some(std::sync::Arc::new(Sum)))
+        .memtable_merge_fold(std::num::NonZeroUsize::new(FOLD_OPERANDS))
+        .block_cache_size(256 * 1024 * 1024);
+    let db = Db::open(dir.path(), opts).expect("open");
+    let value = vec![b'v'; VALUE_LEN];
+    for i in 0..OPS {
+        db.put(key_at(i).as_bytes(), &value).expect("put");
+        // The hottest keys get a run a fold covers and then some.
+        if i % 64 == 0 {
+            for _ in 0..(FOLD_OPERANDS + 4) {
+                db.merge(key_at(i).as_bytes(), &1u64.to_be_bytes())
+                    .expect("merge");
+            }
+        }
+    }
+    Fixture { db, _dir: dir }
+}
+
+#[test]
+fn get_of_a_folded_key_is_within_budget() {
+    let f = fill_folded();
+    let hot: Vec<String> = (0..OPS).step_by(64).map(key_at).collect();
+    // The first read walks the run and records its fold; the ones after it
+    // step over the operands.
+    for k in &hot {
+        assert!(f.db.get(k.as_bytes()).expect("get").is_some());
+    }
+    let (_, prebuilt) = measure(|| {
+        for k in &hot {
+            assert!(f.db.get(k.as_bytes()).expect("get").is_some());
+        }
+    });
+    report(
+        "get, memtable, folded hot key",
+        prebuilt,
+        hot.len() as u64,
+        3.0,
+    );
+
+    let cold: Vec<String> = (1..OPS).step_by(64).map(key_at).collect();
+    let (_, cold_hit) = measure(|| {
+        for k in &cold {
+            assert!(f.db.get(k.as_bytes()).expect("get").is_some());
+        }
+    });
+    report(
+        "get, memtable, cold key beside folds",
+        cold_hit,
+        cold.len() as u64,
+        3.0,
+    );
+}
+
+#[test]
+fn iterator_step_over_a_folded_memtable_is_within_budget() {
+    let f = fill_folded();
+    // Warm the fold: the first full pass walks every run and records it.
+    let scan = || {
+        let mut it = f.db.iter();
+        it.seek_to_first();
+        let mut steps = 0u64;
+        while it.valid() {
+            assert!(!it.key().expect("key").is_empty());
+            assert!(!it.value().expect("value").is_empty());
+            steps += 1;
+            it.next();
+        }
+        it.status().expect("status");
+        steps
+    };
+    let keys = scan();
+    assert_eq!(keys, OPS as u64);
+    let (steps, counts) = measure(scan);
+    assert_eq!(steps, OPS as u64);
+    report(
+        "iterator step, memtable, folded hot keys",
+        counts,
+        steps,
+        1.0,
+    );
+}

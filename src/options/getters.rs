@@ -73,6 +73,7 @@ copy_getters! {
     get_max_value_size => max_value_size: usize,
     get_transaction_keys_inline => transaction_keys_inline: usize,
     get_max_open_files => max_open_files: usize,
+    get_memtable_merge_fold => memtable_merge_fold: Option<NonZeroUsize>,
 }
 
 shared_getters! {
@@ -227,6 +228,8 @@ mod tests {
                 => |o| o.get_prefix_extractor().is_some_and(|p| p.name() == "FixedLengthPrefix(2)"),
             merge_operator: |o| o.merge_operator(Some(Arc::new(Declines)))
                 => |o| o.get_merge_operator().is_some_and(|m| m.name() == "declines"),
+            memtable_merge_fold: |o| o.memtable_merge_fold(NonZeroUsize::new(2))
+                => |o| o.get_memtable_merge_fold() == NonZeroUsize::new(2),
             atomic_flush: |o| o.atomic_flush(true) => |o| o.get_atomic_flush(),
             listeners: |o| o.listeners(vec![Arc::new(Quiet)])
                 => |o| o.get_listeners().len() == 1,
