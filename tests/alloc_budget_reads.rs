@@ -318,7 +318,10 @@ fn iterator_step_over_memtable_is_within_budget() {
 }
 
 /// Versions per key in the rewritten-key cases: more than the iterator's
-/// eight sequential steps, so a forward step takes the skip path.
+/// eight sequential steps, so a forward step over the memtable takes the
+/// skip path. A flushed key's versions live only in a table, where the
+/// iterator steps them one at a time as before; that case checks the step
+/// still allocates nothing.
 const VERSIONS: usize = 12;
 
 /// `OPS / VERSIONS` keys, each written `VERSIONS` times, left in the
