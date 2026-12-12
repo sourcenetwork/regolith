@@ -316,3 +316,62 @@ fn iterator_step_over_memtable_is_within_budget() {
     assert_eq!(steps, OPS as u64);
     report("iterator step, memtable", counts, steps, 1.0);
 }
+
+/// Versions per key in the rewritten-key cases: more than the iterator's
+/// eight sequential steps, so a forward step over the memtable takes the
+/// skip path. A flushed key's versions live only in a table, where the
+/// iterator steps them one at a time as before; that case checks the step
+/// still allocates nothing.
+const VERSIONS: usize = 12;
+
+/// `OPS / VERSIONS` keys, each written `VERSIONS` times, left in the
+/// memtable or flushed (not compacted, so the table keeps every version).
+fn fill_rewritten(flush: bool) -> (Fixture, usize) {
+    let dir = TempDir::new().expect("tempdir");
+    let opts = Options::default()
+        .block_cache_size(256 * 1024 * 1024)
+        .max_background_compactions(0);
+    let db = Db::open(dir.path(), opts).expect("open");
+    let value = vec![b'v'; VALUE_LEN];
+    let keys = OPS / VERSIONS;
+    for _ in 0..VERSIONS {
+        for i in 0..keys {
+            db.put(key_at(i).as_bytes(), &value).expect("put");
+        }
+    }
+    if flush {
+        db.flush().expect("flush");
+    }
+    (Fixture { db, _dir: dir }, keys)
+}
+
+fn rewritten_step_budget(flush: bool, case: &str) {
+    let (f, keys) = fill_rewritten(flush);
+    let scan = || {
+        let mut it = f.db.iter();
+        it.seek_to_first();
+        let mut steps = 0u64;
+        while it.valid() {
+            assert!(!it.key().expect("key").is_empty());
+            assert_eq!(it.value().expect("value").len(), VALUE_LEN);
+            steps += 1;
+            it.next();
+        }
+        it.status().expect("status");
+        steps
+    };
+    assert_eq!(scan(), keys as u64);
+    let (steps, counts) = measure(scan);
+    assert_eq!(steps, keys as u64);
+    report(case, counts, steps, 1.0);
+}
+
+#[test]
+fn iterator_step_over_rewritten_memtable_keys_is_within_budget() {
+    rewritten_step_budget(false, "iterator step, memtable, 12 versions");
+}
+
+#[test]
+fn iterator_step_over_rewritten_table_keys_is_within_budget() {
+    rewritten_step_budget(true, "iterator step, SSTable, 12 versions");
+}
