@@ -97,7 +97,7 @@ def main():
     parser.add_argument("--work", default=os.path.join(tempfile.gettempdir(), "regolith-docs-check"))
     parser.add_argument("--no-run", action="store_true", help="build and lint only")
     args = parser.parse_args()
-    work = Path(args.work)
+    work = Path(args.work).resolve()
     found = examples()
     targets = {}
     for ex in found:
