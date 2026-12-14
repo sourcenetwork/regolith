@@ -1,0 +1,366 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>Transactions: Regolith Docs</title>
+<meta name="description" content="Optimistic and pessimistic transactions, isolation levels, conflicts and retries.">
+<meta property="og:title" content="Transactions: Regolith Docs">
+<meta property="og:description" content="Optimistic and pessimistic transactions, isolation levels, conflicts and retries.">
+<meta property="og:type" content="article">
+<meta property="og:url" content="https://sourcenetwork.github.io/regolith/docs/transactions.html">
+<meta property="og:image" content="https://github.com/sourcenetwork/regolith/raw/main/art/regolith_banner_2048x512.png">
+<link rel="canonical" href="https://sourcenetwork.github.io/regolith/docs/transactions.html">
+<meta name="theme-color" content="#050705">
+<meta name="color-scheme" content="dark">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%23050705'/%3E%3Crect x='6' y='8' width='20' height='3.4' rx='1.7' fill='%2339e265'/%3E%3Crect x='6' y='14.3' width='14' height='3.4' rx='1.7' fill='%2306b250'/%3E%3Crect x='6' y='20.6' width='9' height='3.4' rx='1.7' fill='%230a5629'/%3E%3C/svg%3E">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Funnel+Display:wght@400;500&family=Inter:wght@300;400;500&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="docs.css">
+<script src="docs.js" defer></script>
+</head>
+<body>
+<a class="skip" href="#content">Skip to content</a>
+<header class="bar">
+  <button class="menu-btn" type="button" aria-label="Chapters" aria-controls="side" aria-expanded="false"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M4 6h16M4 12h16M4 18h16"/></svg></button>
+  <a class="wordmark" href="../">
+    <svg width="20" height="20" viewBox="0 0 32 32" aria-hidden="true"><rect x="2" y="6" width="28" height="4" rx="2" fill="currentColor"/><rect x="2" y="14" width="19" height="4" rx="2" fill="currentColor" opacity="0.62"/><rect x="2" y="22" width="12" height="4" rx="2" fill="currentColor" opacity="0.34"/></svg>
+    Regolith<span class="wordmark__tag">docs</span>
+  </a>
+  <nav class="bar__links" aria-label="Main">
+    <a href="../#features">Features</a>
+    <a href="../#usage">Usage</a>
+    <a href="../perf.html">Performance</a>
+    <a href="./" aria-current="page">Docs</a>
+    <a href="https://docs.rs/regolith">API</a>
+  </nav>
+  <div class="bar__end">
+    <button class="search-btn" type="button" data-search aria-label="Search the docs"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg><span class="search-btn__label">Search</span><kbd><span data-mod>Ctrl</span> K</kbd></button>
+    <a class="bar__cta" href="https://github.com/sourcenetwork/regolith">GitHub</a>
+  </div>
+</header>
+<div class="docs">
+  <nav class="side" id="side" aria-label="Chapters"></nav>
+  <main class="main" id="content">
+    <article class="article">
+      <p class="eyebrow"></p>
+      <h1>Transactions</h1>
+      <p class="lede">Group reads and writes into one atomic unit, pick how much of it the commit checks, and settle the races it loses.</p>
+      <aside class="why">
+        <p class="why__title">Why it matters for agents</p>
+        <p>When many agents work on shared state, they read, decide and write at the same time, and most of their races have one winner that the loser can recover from without starting over. Tools built for one request at a time hide that behind a lock or a generic "retry" error, so a worker either waits or blindly redoes its whole step. Regolith lets each unit of work pick the isolation it needs, tells the loser exactly which key it lost and to what kind of write, and runs the retry loop for it, with or without a runtime.</p>
+      </aside>
+
+      <h2 id="flavours">Two flavours</h2>
+      <p>A transaction buffers its writes, reads from a snapshot taken when it began, and applies everything at once when it commits. There are two databases you can begin one from:</p>
+      <ul>
+        <li><a href="https://docs.rs/regolith/latest/regolith/struct.OptimisticTransactionDb.html"><code>OptimisticTransactionDb</code></a> takes no locks. Every writer goes ahead in parallel, and the commit checks whatever the transaction depended on. If the commit lost a race, it fails with a conflict and the caller runs it again.</li>
+        <li><a href="https://docs.rs/regolith/latest/regolith/struct.TransactionDb.html"><code>TransactionDb</code></a> is pessimistic: <code>put</code>, <code>delete</code>, <code>merge</code> and <code>get_for_update</code> lock the key and hold the lock until the transaction ends, so contention waits instead of retrying.</li>
+      </ul>
+      <p>Both wrap a <a href="https://docs.rs/regolith/latest/regolith/struct.Db.html"><code>Db</code></a>, and <code>db()</code> borrows it for anything the wrapper doesn't cover (snapshots, flush, plain writes). You begin a <a href="https://docs.rs/regolith/latest/regolith/struct.Transaction.html"><code>Transaction</code></a> from either one by passing a <a href="https://docs.rs/regolith/latest/regolith/struct.TxnOptions.html"><code>TxnOptions</code></a>.</p>
+
+      <figure class="code"><figcaption>src/main.rs</figcaption><pre><code class="language-rust">use regolith::{OptimisticTransactionDb, Options, TxnOptions};
+
+fn main() -&gt; Result&lt;(), Box&lt;dyn std::error::Error&gt;&gt; {
+    let db = OptimisticTransactionDb::open("accounts", Options::default())?;
+    db.db().put(b"balance", b"100")?;
+
+    // A transaction reads its snapshot, with its own writes on top.
+    let txn = db.begin(&amp;TxnOptions::new());
+    assert_eq!(txn.get(b"balance")?.as_deref(), Some(&amp;b"100"[..]));
+    txn.put(b"balance", b"90")?;
+    assert_eq!(txn.get(b"balance")?.as_deref(), Some(&amp;b"90"[..]));
+
+    // Nobody else sees the write before the commit, and everybody after.
+    assert_eq!(db.db().get(b"balance")?.as_deref(), Some(&amp;b"100"[..]));
+    let receipt = txn.commit()?;
+    println!("visible at sequence {}", receipt.seq());
+
+    // Dropping a transaction rolls it back.
+    let abandoned = db.begin(&amp;TxnOptions::new());
+    abandoned.put(b"balance", b"0")?;
+    drop(abandoned);
+    assert_eq!(db.db().get(b"balance")?.as_deref(), Some(&amp;b"90"[..]));
+    Ok(())
+}</code></pre></figure>
+
+      <ul>
+        <li><strong>Own writes first.</strong> A read sees the snapshot from begin, except for keys the transaction has written: those read back its buffered writes, in the order it made them.</li>
+        <li><strong>Shared without a lock.</strong> <code>get</code>, <code>put</code>, <code>delete</code>, <code>merge</code> and the scans take <code>&amp;self</code>, and a <code>Transaction</code> borrows nothing from its database. Wrap it in an <code>Arc</code> and several threads can read and write through it. Only <code>commit</code>, <code>rollback</code>, the savepoint calls, <code>prepare</code> and the callback registrations need the transaction to themselves.</li>
+        <li><strong>Drop is rollback.</strong> Dropping a transaction discards its buffered writes and releases its locks, and <code>on_abort</code> callbacks see <code>AbortReason::Dropped</code>.</li>
+        <li><strong>Every commit gets a receipt.</strong> <code>commit</code> returns a <a href="https://docs.rs/regolith/latest/regolith/struct.CommitReceipt.html"><code>CommitReceipt</code></a> whose <code>seq()</code> is the sequence at which the writes became visible (or the snapshot's sequence, if the transaction wrote nothing).</li>
+        <li><strong>No range delete.</strong> Calling <code>Transaction::delete_range</code> over a non-empty range returns <code>TransactionError::UnsupportedRangeDelete</code>, so delete the keys you know about one by one.</li>
+      </ul>
+
+      <h3 id="savepoints">Savepoints and callbacks</h3>
+      <p><code>set_savepoint</code> marks a point. <code>rollback_to_savepoint</code> discards every write made after it, while <code>release_savepoint</code> forgets the mark and keeps the writes. Both return <code>TransactionError::NoSavepoint</code> when no savepoint is set. Reads aren't rolled back, and locks taken after the savepoint stay held.</p>
+      <p>A transaction can carry callbacks. <code>before_commit</code> runs inside the commit and may write through the transaction (those writes are validated with the rest). <code>on_commit</code> runs once, with the receipt, when the commit is visible, and <code>on_abort</code> runs once with an <a href="https://docs.rs/regolith/latest/regolith/enum.AbortReason.html"><code>AbortReason</code></a> when it isn't. <code>prepare</code> runs the pending <code>before_commit</code> callbacks early. Database-wide hooks go in <a href="https://docs.rs/regolith/latest/regolith/trait.TransactionHooks.html"><code>TransactionHooks</code></a>, installed with <code>Options::transaction_hooks</code>. None of these callbacks may block or call back into the database.</p>
+
+      <h2 id="isolation">Isolation levels</h2>
+      <p>Every level reads from the snapshot taken at begin, so no level sees a dirty read. The one exception is a pessimistic <code>get_for_update</code>, which reads as of the moment it took the lock. What the level decides is what the commit validates, meaning which keys must still hold what the transaction saw. A stricter level refuses more and commits fewer.</p>
+      <div class="table"><table>
+        <thead><tr><th>Level</th><th>What the commit validates</th><th>Write skew</th></tr></thead>
+        <tbody>
+          <tr><td><code>ReadCommitted</code></td><td>Nothing beyond what the transaction wrote.</td><td>possible</td></tr>
+          <tr><td><code>SnapshotIsolation</code> (default)</td><td>Its writes, and keys read through <code>get_for_update</code>.</td><td>possible</td></tr>
+          <tr><td><code>RepeatableRead</code></td><td>Every key a point read returned. A scan is recorded per stretch of keys it walked, not per key.</td><td>through a scan</td></tr>
+          <tr><td><code>Serializable</code></td><td>The whole read set, including every key a transactional scan yields.</td><td>prevented</td></tr>
+          <tr><td><code>DefraLevel</code></td><td><code>RepeatableRead</code>, with the relaxations below for optimistic transactions.</td><td>through a scan</td></tr>
+        </tbody>
+      </table></div>
+      <p>Pick the level per unit of work, not per database: a read-mostly query and a read-modify-write want different answers.</p>
+      <figure class="code"><pre><code class="language-rust"># fn main() -&gt; Result&lt;(), Box&lt;dyn std::error::Error&gt;&gt; {
+use regolith::{IsolationLevel, OptimisticTransactionDb, Options, TxnOptions};
+
+// The default for transactions that set no level.
+let db = OptimisticTransactionDb::open("rows", Options::default())?
+    .with_isolation(IsolationLevel::RepeatableRead);
+
+// One transaction that needs more.
+let txn = db.begin(&amp;TxnOptions::new().isolation(IsolationLevel::Serializable));
+# txn.commit()?;
+# Ok(())
+# }</code></pre></figure>
+      <ul>
+        <li><strong>Written keys.</strong> The optimistic flavour validates every key it writes, at every level. The pessimistic flavour never validates a written key at commit, because the key's lock already orders it.</li>
+        <li><strong>Scan, then write.</strong> At every level, if a transactional scan walked a key and the transaction then writes it, that key is validated as a read, so a scan-then-write never loses an update.</li>
+        <li><strong>Phantoms.</strong> Validation covers a set of keys, not a predicate. If another transaction inserts a key into a range you scanned, it's caught only when this transaction also writes or point-reads that key. When a decision rests on what a range holds, scan it with <code>ScanCheck::Range</code> (<a href="#scans">below</a>), which validates the range at any level.</li>
+        <li><strong>Scans at Serializable.</strong> Each yielded key is one entry in the read set until the transaction ends, and the commit checks every one of them while the writers behind it in the pipeline wait. A transaction that writes nothing does those checks on its own thread and holds up no writer.</li>
+      </ul>
+
+      <h3 id="defralevel">DefraLevel</h3>
+      <p><code>IsolationLevel::DefraLevel</code> is <code>RepeatableRead</code> plus relaxations that apply only to optimistic transactions; a pessimistic transaction at this level validates exactly as it would at <code>RepeatableRead</code>. The commit's checks depend on the kind of key:</p>
+      <ul>
+        <li><strong>Ordinary keys.</strong> Every point read is validated by value, so the read holds as long as the key still holds the bytes it returned. A put or delete conflicts with any commit to the key since begin, unless the key already holds what the write would leave behind.</li>
+        <li><strong>Blind merges commute.</strong> A key the transaction only merges into (no read, no scan over it, no put or delete) conflicts only with a newer put, delete or covering range delete, never with another merge. Concurrent blind merges all commit, with their operands applied in commit order, and you don't need a classifier for this.</li>
+        <li><strong>Commutative prefixes.</strong> With a <a href="https://docs.rs/regolith/latest/regolith/trait.KeyClassifier.html"><code>KeyClassifier</code></a> installed, a scan stretch that stays inside one <code>KeyClass::CommutativePrefix</code> isn't recorded, and a put or merge made inside it is validated as a blind write.</li>
+        <li><strong>Content-addressed keys.</strong> A put or merge of a <code>KeyClass::ContentAddressed</code> key isn't validated, so two transactions that create the same key both commit. A put whose bytes differ from a newer commit of the same key fails with <code>Error::ContentMismatch</code>, and a read that found the key is only validated for presence.</li>
+        <li><strong>Log keys.</strong> A read of a <code>KeyClass::Log</code> key is never validated, and a put, delete or merge of one fails with <code>Error::LogKeyWrite</code>, because only <code>Transaction::append</code> writes the keys of a commit-ordered log.</li>
+        <li><strong>Projected reads.</strong> <code>Transaction::get_parts</code> names the parts of a value that a decision used, and only a newer write that changes one of those parts conflicts.</li>
+        <li><strong>Write-free transactions.</strong> A transaction that writes nothing validates none of its plain reads, since it read one snapshot; the only reads it checks are its <code>get_for_update</code> reads.</li>
+      </ul>
+      <p>A classifier is a pure function from a key to a <a href="https://docs.rs/regolith/latest/regolith/enum.KeyClass.html"><code>KeyClass</code></a>, installed with <code>OptimisticTransactionDb::with_policy</code>, and transactions at other levels ignore it.</p>
+      <figure class="code"><pre><code class="language-rust"># fn main() -&gt; Result&lt;(), Box&lt;dyn std::error::Error&gt;&gt; {
+use std::sync::Arc;
+use regolith::{IsolationLevel, KeyClass, KeyClassifier, OptimisticTransactionDb, Options};
+
+struct ByPrefix;
+
+impl KeyClassifier for ByPrefix {
+    fn classify(&amp;self, key: &amp;[u8]) -&gt; KeyClass {
+        if key.starts_with(b"blob/") {
+            KeyClass::ContentAddressed
+        } else {
+            KeyClass::Ordinary
+        }
+    }
+}
+
+let db = OptimisticTransactionDb::open("classes", Options::default())?
+    .with_isolation(IsolationLevel::DefraLevel)
+    .with_policy(Arc::new(ByPrefix));
+# db.db().put(b"blob/a", b"bytes")?;
+# Ok(())
+# }</code></pre></figure>
+      <div class="note note--warn"><p class="note__title">The classes rest on your word</p><p>Only declare a prefix commutative when nothing the transaction writes outside it depends on which keys of the prefix a scan returned, and when its writes inside the prefix are unique keys or identical rewrites. Only declare a key content-addressed when the key determines its bytes. Regolith can't check these promises for you. Also, a write-free reader sees a state on a serial order only if every writer running beside it validates its reads; writers at <code>SnapshotIsolation</code> or <code>ReadCommitted</code> break that.</p></div>
+
+      <h2 id="txn-options">TxnOptions</h2>
+      <p><code>TxnOptions</code> is plain, copyable data that you pass to <code>begin</code>. Anything it leaves unset falls back to the database's setting.</p>
+      <div class="table"><table>
+        <thead><tr><th>Setting</th><th>Default</th><th>What it does</th></tr></thead>
+        <tbody>
+          <tr><td><code>isolation(level)</code></td><td>the database's level</td><td>Runs this transaction at <code>level</code>.</td></tr>
+          <tr><td><code>early_validation(on)</code></td><td><code>false</code></td><td>Checks each write as it's made and fails it at once with a conflict when the commit could only lose. It costs one probe per write and applies to optimistic transactions only.</td></tr>
+          <tr><td><code>read_mode(mode)</code></td><td><code>ReadMode::Blocking</code></td><td>With <code>ReadMode::CacheOnly(queue)</code>, no read touches the device: a miss returns <code>TransactionError::WouldBlock</code>. A blocking <code>commit</code> still reads the device to validate; <code>commit_nowait</code> validates from the cache and reads a miss at the next poll of the queue.</td></tr>
+          <tr><td><code>io_queue(id)</code></td><td>none</td><td>The queue that delivers this transaction's <code>commit_nowait</code> ticket and its lock waits.</td></tr>
+        </tbody>
+      </table></div>
+      <p>The last two are covered in <a href="non-blocking.html">Calls that never block</a>.</p>
+
+      <h2 id="scans">Scans inside a transaction</h2>
+      <p><code>scan_stream(start, end)</code> iterates <code>[start, end)</code> with the transaction's writes merged over its snapshot. <code>cursor(start, end, direction, check)</code> walks the same range a page at a time with <code>next_page(&amp;txn, max_bytes)</code>, forward or in reverse. The cursor's <a href="https://docs.rs/regolith/latest/regolith/enum.ScanCheck.html"><code>ScanCheck</code></a> decides what the commit validates about the walk:</p>
+      <ul>
+        <li><code>ScanCheck::Stretch</code>: the plain scan. If the transaction later writes a key inside a walked stretch, that key is validated as a read, but the keys yielded and the range itself aren't.</li>
+        <li><code>ScanCheck::Parts(parts)</code>: a stretch whose decisions used only these parts of the values. Outside an optimistic <code>DefraLevel</code> transaction, it behaves like <code>Stretch</code>.</li>
+        <li><code>ScanCheck::Range</code>: inside the part of the range the caller consumed, any put, delete, merge or range delete newer than the snapshot conflicts, phantoms included, at every level.</li>
+      </ul>
+      <figure class="code"><pre><code class="language-rust"># use regolith::{OptimisticTransactionDb, Options};
+#
+# fn main() -&gt; Result&lt;(), Box&lt;dyn std::error::Error&gt;&gt; {
+# let db = OptimisticTransactionDb::open("seats", Options::default())?;
+# db.db().put(b"seat/1", b"ada")?;
+use regolith::{Access, ScanCheck, ScanDirection, TransactionError, TxnOptions};
+
+let txn = db.begin(&amp;TxnOptions::new());
+let mut cursor = txn.cursor(Some(&amp;b"seat/"[..]), Some(&amp;b"seat0"[..]), ScanDirection::Forward, ScanCheck::Range);
+let mut taken = 0;
+loop {
+    let page = cursor.next_page(&amp;txn, 64 * 1024)?;
+    taken += page.entries.len();
+    if page.done {
+        break;
+    }
+}
+txn.put(b"seats-taken", taken.to_string().as_bytes())?;
+
+// A seat written into the range since the snapshot makes this commit lose.
+match txn.commit() {
+    Err(TransactionError::Conflict(lost)) =&gt; assert_eq!(lost.mine(), Access::ScannedRange),
+    other =&gt; { other?; }
+}
+# Ok(())
+# }</code></pre></figure>
+      <p>If anything was committed since the snapshot, a <code>Range</code> check costs roughly a second walk of the range at commit time. That walk runs on the committing thread, before the commit enters the pipeline.</p>
+
+      <h2 id="conflicts">Conflicts</h2>
+      <p>When a commit loses a race, it returns <code>TransactionError::Conflict</code> carrying a <a href="https://docs.rs/regolith/latest/regolith/struct.Conflict.html"><code>Conflict</code></a>. That value is only built when a commit actually conflicts, so a winning commit pays nothing for it.</p>
+      <div class="table"><table>
+        <thead><tr><th>Method</th><th>Returns</th></tr></thead>
+        <tbody>
+          <tr><td><code>key()</code></td><td>The key, as the caller wrote it.</td></tr>
+          <tr><td><code>mine()</code></td><td>An <a href="https://docs.rs/regolith/latest/regolith/enum.Access.html"><code>Access</code></a>: what this transaction did with the key.</td></tr>
+          <tr><td><code>theirs()</code></td><td>A <a href="https://docs.rs/regolith/latest/regolith/enum.WriteKind.html"><code>WriteKind</code></a>: the newer committed write that won.</td></tr>
+          <tr><td><code>observed_seq()</code></td><td>The sequence this transaction validated the key against.</td></tr>
+          <tr><td><code>latest_seq()</code></td><td>The sequence of the winning write.</td></tr>
+        </tbody>
+      </table></div>
+      <p><code>Access</code> is one of <code>Read</code>, <code>ReadParts</code>, <code>ReadPresence</code>, <code>ReadForUpdate</code>, <code>ScannedThenWrote</code>, <code>ScannedRange</code>, <code>Put</code>, <code>Delete</code> or <code>Merge</code>. <code>WriteKind</code> is one of <code>Put</code>, <code>Delete</code>, <code>RangeDelete</code> or <code>Merge</code>.</p>
+      <figure class="code"><pre><code class="language-rust"># use regolith::{OptimisticTransactionDb, Options, TransactionError, TxnOptions};
+#
+# fn main() -&gt; Result&lt;(), Box&lt;dyn std::error::Error&gt;&gt; {
+# let db = OptimisticTransactionDb::open("users", Options::default())?;
+let late = db.begin(&amp;TxnOptions::new());
+late.put(b"user/zoe", b"2")?;
+db.db().put(b"user/zoe", b"3")?;
+
+let Err(TransactionError::Conflict(lost)) = late.commit() else {
+    panic!("another write of the key committed first");
+};
+assert_eq!(lost.key(), b"user/zoe");
+assert!(lost.observed_seq() &lt; lost.latest_seq());
+assert!(!lost.to_string().contains("zoe")); // the message never prints the key
+# Ok(())
+# }</code></pre></figure>
+      <ul>
+        <li><strong>Messages never include key bytes.</strong> <code>Display</code> and <code>Debug</code> show the key's length and a short hash, which is enough to tell two conflicts on one key from two on different keys.</li>
+        <li><strong>Counted once.</strong> <code>EventListener::on_conflict</code> hears about each conflict once, after the commit has released its locks.</li>
+        <li><strong>Not an engine error.</strong> A conflict is an outcome you act on, while engine failures arrive separately as <code>TransactionError::Engine</code> (see <a href="errors.html">Errors</a>).</li>
+      </ul>
+
+      <h2 id="retries">Retries: transact and transact_async</h2>
+      <p><code>transact</code> runs a closure in a transaction and commits it. If the commit loses a race, <code>transact</code> runs the closure again in a fresh transaction and hands it the <code>Conflict</code> it lost to, up to the number of attempts the <a href="https://docs.rs/regolith/latest/regolith/struct.RetryPolicy.html"><code>RetryPolicy</code></a> allows. Both databases have it.</p>
+      <figure class="code"><pre><code class="language-rust"># use regolith::{OptimisticTransactionDb, Options};
+#
+# fn main() -&gt; Result&lt;(), Box&lt;dyn std::error::Error&gt;&gt; {
+# let db = OptimisticTransactionDb::open("docs", Options::default())?;
+# db.db().put(b"doc", b"body")?;
+use regolith::{RetryPolicy, TransactionError, WriteKind};
+
+let (_, receipt) = db.transact(&amp;RetryPolicy::default(), |txn, lost| {
+    // `lost` is the conflict the previous attempt lost to, `None` on the first run.
+    if lost.is_some_and(|conflict| conflict.theirs() == WriteKind::Delete) {
+        return Ok(()); // the writer that won already deleted it
+    }
+    txn.get_for_update(b"doc")?;
+    txn.delete(b"doc")?;
+    Ok::&lt;_, TransactionError&gt;(())
+})?;
+println!("visible at sequence {}", receipt.seq());
+# Ok(())
+# }</code></pre></figure>
+      <ul>
+        <li><strong>Re-runs start at once.</strong> A race with one winner settles on the re-run, because the re-run sees the winner, so there's no reason to sleep. If you want a wait before each re-run, <code>RetryPolicy::backoff(first, max)</code> starts at <code>first</code> and doubles, never going above <code>max</code>, with no random spread.</li>
+        <li><strong>Attempts.</strong> <code>RetryPolicy::new(n)</code> allows <code>n</code> runs, the first included (zero counts as one), and <code>RetryPolicy::default()</code> allows 8.</li>
+        <li><strong>Outcomes.</strong> Failures come back as a <a href="https://docs.rs/regolith/latest/regolith/enum.TransactError.html"><code>TransactError</code></a>: <code>Closure(e)</code> when the closure returned an error (which isn't retried), <code>Exhausted(conflict)</code> when every attempt lost, and <code>Engine(e)</code> for anything else.</li>
+        <li><strong>Stalls don't trigger a re-run.</strong> A commit held up by a write stall waits it out and commits, and the closure doesn't run again.</li>
+        <li><strong>The closure may run more than once,</strong> so do any work with effects outside the transaction before the call, or make that work idempotent.</li>
+      </ul>
+      <p>If your caller must never block, use <code>transact_async</code>, which keeps the same contract. Each attempt reads through a <code>CacheOnly</code> handle on the queue you name. You write a read that may miss as <code>ready(|| ...).await</code>, so a miss suspends the attempt instead of ending it, and the commit goes through <code>commit_nowait</code>. The future needs no runtime: poll it on the queue's thread, and poll the queue while it waits. <code>IoQueue::block_on</code> does both for you.</p>
+      <figure class="code"><pre><code class="language-rust"># use regolith::{OptimisticTransactionDb, Options};
+#
+# fn main() -&gt; Result&lt;(), Box&lt;dyn std::error::Error&gt;&gt; {
+# let db = OptimisticTransactionDb::open("counter", Options::default())?;
+use regolith::{RetryPolicy, TransactionError, ready};
+
+let mut queue = db.db().io_queue();
+let attempt = db.transact_async(queue.id(), &amp;RetryPolicy::default(), async |txn, _lost| {
+    let n = ready(|| txn.get_for_update(b"n"))
+        .await?
+        .map_or(0, |n| u64::from_be_bytes(n.try_into().expect("eight bytes")));
+    txn.put(b"n", &amp;(n + 1).to_be_bytes())?;
+    Ok::&lt;_, TransactionError&gt;(n + 1)
+});
+let (n, _receipt) = queue.block_on(attempt)?;
+# assert_eq!(n, 1);
+# Ok(())
+# }</code></pre></figure>
+
+      <h2 id="locks">Locks and timeouts</h2>
+      <p>In a <code>TransactionDb</code>, <code>put</code>, <code>delete</code>, <code>merge</code> and <code>get_for_update</code> take the key's lock and keep it until the transaction commits or rolls back. The locks live in a lock-free table, where taking a free lock costs one compare-and-swap and no call takes a mutex or waits on a condition variable.</p>
+      <ul>
+        <li><strong>Timeout.</strong> If another transaction holds the lock, the call waits up to the lock timeout (one second, unless you set it with <code>TransactionDb::with_lock_timeout</code>) and then fails with <code>TransactionError::Busy</code>. That's also what breaks a deadlock: roll back and retry, perhaps in a different order.</li>
+        <li><strong>No wait at all.</strong> <code>try_get_for_update</code> never waits. If the lock is held, it takes nothing and returns <code>TransactionError::WouldBlock</code> with <code>WouldBlock::Locked</code>, whose <a href="https://docs.rs/regolith/latest/regolith/struct.LockWait.html"><code>LockWait</code></a> becomes ready when the lock may be free; that's when you run the call again. Inside an async attempt, <code>ready(|| txn.try_get_for_update(key))</code> does both steps.</li>
+        <li><strong>No starvation.</strong> A free lock goes to whoever asks first, even while others wait; a waiter passed over <a href="https://docs.rs/regolith/latest/regolith/sync/constant.MAX_BYPASS.html"><code>regolith::sync::MAX_BYPASS</code></a> times is handed the lock, and a waiter keeps its place in line across calls.</li>
+        <li><strong>Held through savepoints.</strong> A rollback to a savepoint keeps the locks taken after it.</li>
+        <li><strong>Optimistic means no locks.</strong> On an <code>OptimisticTransactionDb</code>, <code>try_get_for_update</code> is just <code>get_for_update</code>, and the read joins the validation set.</li>
+      </ul>
+      <figure class="code"><pre><code class="language-rust"># fn main() -&gt; Result&lt;(), Box&lt;dyn std::error::Error&gt;&gt; {
+use std::time::Duration;
+use regolith::{Options, TransactionDb, TransactionError, TxnOptions};
+
+let db = TransactionDb::open("locks", Options::default())?
+    .with_lock_timeout(Duration::from_millis(200));
+
+let txn = db.begin(&amp;TxnOptions::new());
+match txn.get_for_update(b"job/7") {
+    Ok(_) =&gt; { /* this transaction holds the lock until it ends */ }
+    Err(TransactionError::Busy(_)) =&gt; { /* contended or deadlocked: roll back and retry */ }
+    Err(other) =&gt; return Err(other.into()),
+}
+# Ok(())
+# }</code></pre></figure>
+
+      <h2 id="commit-nowait">Commits that don't wait</h2>
+      <p><code>Transaction::commit_nowait</code> decides and writes the commit, then hands back a <a href="https://docs.rs/regolith/latest/regolith/struct.CommitTicket.html"><code>CommitTicket</code></a> at once instead of waiting for the log's sync. Every outcome, including a conflict, arrives through the ticket.</p>
+      <figure class="code"><pre><code class="language-rust"># use regolith::{OptimisticTransactionDb, Options, TxnOptions};
+#
+# fn main() -&gt; Result&lt;(), Box&lt;dyn std::error::Error&gt;&gt; {
+# let db = OptimisticTransactionDb::open("rows", Options::default())?;
+let mut queue = db.db().io_queue(); // one per thread
+let txn = db.begin(&amp;TxnOptions::new().io_queue(queue.id()));
+txn.put(b"row", b"1")?;
+let ticket = txn.commit_nowait();
+let receipt = queue.block_on(ticket)?; // or `ticket.await` while other tasks run
+# let _ = receipt;
+# assert_eq!(db.db().get(b"row")?, Some(b"1".to_vec()));
+# Ok(())
+# }</code></pre></figure>
+      <ul>
+        <li><strong>Where it completes.</strong> The ticket completes when the queue named by <code>TxnOptions::io_queue</code> is polled (or, failing that, the queue its <code>CacheOnly</code> read mode names). With no queue at all, the commit syncs inline and the ticket is ready by the time you get it.</li>
+        <li><strong>Locks.</strong> A pessimistic transaction's locks are released when the commit lands, not when its ticket is delivered, so nobody has to wait for this owner to poll.</li>
+        <li><strong>Dropping the ticket cancels nothing,</strong> since the commit was decided before the ticket existed.</li>
+      </ul>
+      <p><a href="non-blocking.html">Calls that never block</a> covers the queue, the ticket and how to drive them.</p>
+    </article>
+    <nav class="pager" aria-label="Chapters"></nav>
+  </main>
+  <aside class="toc" aria-label="On this page"></aside>
+</div>
+<footer class="foot">
+  <div class="foot__meta">
+    <a class="wordmark" href="../"><svg width="18" height="18" viewBox="0 0 32 32" aria-hidden="true"><rect x="2" y="6" width="28" height="4" rx="2" fill="currentColor"/><rect x="2" y="14" width="19" height="4" rx="2" fill="currentColor" opacity="0.62"/><rect x="2" y="22" width="12" height="4" rx="2" fill="currentColor" opacity="0.34"/></svg>Regolith</a>
+    <div class="foot__links">
+      <a href="../">home</a>
+      <a href="./">docs</a>
+      <a href="https://docs.rs/regolith">api</a>
+      <a href="../perf.html">perf</a>
+      <a href="https://github.com/sourcenetwork/regolith">source</a>
+      <a href="https://crates.io/crates/regolith">crates.io</a>
+      <a href="https://source.network">source.network</a>
+    </div>
+    <span class="foot__note">Apache-2.0 or MIT &middot; pre-1.0</span>
+  </div>
+</footer>
+</body>
+</html>

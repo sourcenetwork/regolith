@@ -1,0 +1,177 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>Errors: Regolith Docs</title>
+<meta name="description" content="Every error you may meet, what it means and what to do.">
+<meta property="og:title" content="Errors: Regolith Docs">
+<meta property="og:description" content="Every error you may meet, what it means and what to do.">
+<meta property="og:type" content="article">
+<meta property="og:url" content="https://sourcenetwork.github.io/regolith/docs/errors.html">
+<meta property="og:image" content="https://github.com/sourcenetwork/regolith/raw/main/art/regolith_banner_2048x512.png">
+<link rel="canonical" href="https://sourcenetwork.github.io/regolith/docs/errors.html">
+<meta name="theme-color" content="#050705">
+<meta name="color-scheme" content="dark">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%23050705'/%3E%3Crect x='6' y='8' width='20' height='3.4' rx='1.7' fill='%2339e265'/%3E%3Crect x='6' y='14.3' width='14' height='3.4' rx='1.7' fill='%2306b250'/%3E%3Crect x='6' y='20.6' width='9' height='3.4' rx='1.7' fill='%230a5629'/%3E%3C/svg%3E">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Funnel+Display:wght@400;500&family=Inter:wght@300;400;500&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="docs.css">
+<script src="docs.js" defer></script>
+</head>
+<body>
+<a class="skip" href="#content">Skip to content</a>
+<header class="bar">
+  <button class="menu-btn" type="button" aria-label="Chapters" aria-controls="side" aria-expanded="false"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M4 6h16M4 12h16M4 18h16"/></svg></button>
+  <a class="wordmark" href="../">
+    <svg width="20" height="20" viewBox="0 0 32 32" aria-hidden="true"><rect x="2" y="6" width="28" height="4" rx="2" fill="currentColor"/><rect x="2" y="14" width="19" height="4" rx="2" fill="currentColor" opacity="0.62"/><rect x="2" y="22" width="12" height="4" rx="2" fill="currentColor" opacity="0.34"/></svg>
+    Regolith<span class="wordmark__tag">docs</span>
+  </a>
+  <nav class="bar__links" aria-label="Main">
+    <a href="../#features">Features</a>
+    <a href="../#usage">Usage</a>
+    <a href="../perf.html">Performance</a>
+    <a href="./" aria-current="page">Docs</a>
+    <a href="https://docs.rs/regolith">API</a>
+  </nav>
+  <div class="bar__end">
+    <button class="search-btn" type="button" data-search aria-label="Search the docs"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg><span class="search-btn__label">Search</span><kbd><span data-mod>Ctrl</span> K</kbd></button>
+    <a class="bar__cta" href="https://github.com/sourcenetwork/regolith">GitHub</a>
+  </div>
+</header>
+<div class="docs">
+  <nav class="side" id="side" aria-label="Chapters"></nav>
+  <main class="main" id="content">
+    <article class="article">
+      <p class="eyebrow"></p>
+      <h1>Errors</h1>
+      <p class="lede">Every error Regolith returns, what it means, and what to do about it.</p>
+      <aside class="why">
+        <p class="why__title">Why it matters for agents</p>
+        <p>An agent running unattended has to decide for itself whether to retry, wait, back off or stop, and the error is all it has to go on. Human-era storage writes its error strings for someone reading a log, which leaves an agent guessing and often leaks the data behind the failure. Regolith returns typed variants that tell "run it again" apart from "wait for this", "fix your call" and "the disk is in trouble". And no message or <code>Debug</code> output ever prints the bytes of a key or value.</p>
+      </aside>
+
+      <h2 id="types">Two error types</h2>
+      <p>Plain database calls return <a href="https://docs.rs/regolith/latest/regolith/type.Result.html"><code>regolith::Result&lt;T&gt;</code></a>, whose error is <a href="https://docs.rs/regolith/latest/regolith/enum.Error.html"><code>Error</code></a>, while transaction calls return <a href="https://docs.rs/regolith/latest/regolith/type.TxResult.html"><code>TxResult&lt;T&gt;</code></a>, whose error is <a href="https://docs.rs/regolith/latest/regolith/enum.TransactionError.html"><code>TransactionError</code></a>. Losing a race to another commit is something your code handles and moves on from, so it lives apart from engine failures.</p>
+      <figure class="code"><figcaption>src/main.rs</figcaption><pre><code class="language-rust">use regolith::{Db, Error, Options, WouldBlock};
+
+fn main() -&gt; regolith::Result&lt;()&gt; {
+    let db = Db::open("rows", Options::default())?;
+    match db.put(b"key", b"value") {
+        Ok(()) =&gt; {}
+        Err(Error::WouldBlock(WouldBlock::Stall(wait))) =&gt; {
+            println!("stalled: {}", wait.reason()); // wait, then write again
+        }
+        Err(Error::BackgroundFailed { job, hazard, source }) =&gt; {
+            eprintln!("{job} is failing ({hazard}): {source}");
+        }
+        Err(other) =&gt; return Err(other),
+    }
+    Ok(())
+}</code></pre></figure>
+      <ul>
+        <li><strong>Non-exhaustive.</strong> <code>Error</code>, <code>TransactionError</code> and <code>WouldBlock</code> may gain variants later, so keep a catch-all arm in your match.</li>
+        <li><strong>Keys stay out of messages.</strong> When a variant names a key, it carries the key as data, and its message shows only the key's length and a short hash.</li>
+        <li><strong>From <code>std::io::Error</code>.</strong> Converting an I/O error into <code>Error</code> goes by its kind: <code>InvalidInput</code> becomes <code>InvalidArgument</code>, <code>InvalidData</code> and <code>UnexpectedEof</code> become <code>Corruption</code>, and every other kind becomes <code>Io</code>. If the I/O error is carrying one of Regolith's typed variants, you get that variant back unchanged.</li>
+      </ul>
+
+      <h2 id="your-call">Problems with the call</h2>
+      <p>These mean the request or the handle is wrong, so running the same call again will fail the same way.</p>
+      <div class="table"><table>
+        <thead><tr><th>Variant</th><th>Means</th><th>Do</th></tr></thead>
+        <tbody>
+          <tr><td><code>InvalidArgument(String)</code></td><td>An option, key, value, range or other argument is invalid. Also a <code>CacheOnly</code> handle or a transaction naming a queue not open on this database.</td><td>Fix the argument; the message says which.</td></tr>
+          <tr><td><code>InvalidColumnFamily(String)</code></td><td>A column-family handle or id is stale, dropped, or belongs to another database handle.</td><td>Get a fresh handle from this database.</td></tr>
+          <tr><td><code>ReadOnly</code></td><td>A write through a read-only handle.</td><td>Open the database writable if you need to write.</td></tr>
+          <tr><td><code>Closed</code></td><td>The handle was closed.</td><td>Stop using it; reopen if needed.</td></tr>
+          <tr><td><code>NoMergeOperator</code></td><td>A merge was written to a database with no merge operator.</td><td>Set <code>Options::merge_operator</code> before opening, or write with a put.</td></tr>
+          <tr><td><code>MergeFailed(Vec&lt;u8&gt;)</code></td><td>The merge operator returned <code>None</code> for this key: corrupt operands or failed merge logic.</td><td>Inspect the key's operands and your operator.</td></tr>
+          <tr><td><code>DataBlockLimitExceeded { max_data_block_bytes }</code></td><td>A sized read (<code>Db::get_size_with_limit</code>) met a data block larger than the limit you gave. The field is your limit, not the block's size.</td><td>Raise the limit, or read the value another way.</td></tr>
+        </tbody>
+      </table></div>
+
+      <h2 id="waits">Waits and stalls</h2>
+      <p>The request itself is fine here; what these report is that it can't go through yet. <a href="non-blocking.html">Calls that never block</a> explains how each wait works.</p>
+      <div class="table"><table>
+        <thead><tr><th>Variant</th><th>Means</th><th>Do</th></tr></thead>
+        <tbody>
+          <tr><td><code>WouldBlock(WouldBlock)</code></td><td>The call returned instead of waiting: a <code>CacheOnly</code> read missed the cache (<code>Io</code>), or a write met a write stall (<code>Stall</code>). Nothing was left half done.</td><td>Poll the queue the wait names, or await the wait, then run the call again. A blocking caller can wrap writes in <code>through_stalls</code>.</td></tr>
+          <tr><td><code>Busy(&amp;'static str)</code></td><td>A write stall refused the write and no wait would end it: <code>WriteOptions::no_slowdown</code> is set, or inline compaction ran its bound of steps without relieving a stop. The string names the stall.</td><td>Back off, or write without <code>no_slowdown</code>.</td></tr>
+          <tr><td><code>BackgroundFailed { job, hazard, source }</code></td><td>A write waits on a flush or compaction whose latest attempt failed. <code>job</code> is <code>"flush"</code> or <code>"compaction"</code>, <code>hazard</code> classes the failure (such as <code>"disk full"</code>), <code>source</code> carries the OS error.</td><td>Fix the cause (free disk space, raise the descriptor limit). The engine keeps retrying, and a later write succeeds once the job does.</td></tr>
+        </tbody>
+      </table></div>
+
+      <h2 id="disk">Damage and the disk</h2>
+      <div class="table"><table>
+        <thead><tr><th>Variant</th><th>Means</th><th>Do</th></tr></thead>
+        <tbody>
+          <tr><td><code>Corruption(io::Error)</code></td><td>On-disk database, log, table, manifest or backup data is malformed or truncated.</td><td>Do not keep writing blindly. Restore from a backup or checkpoint (<a href="backups.html">Backups and checkpoints</a>).</td></tr>
+          <tr><td><code>Io(io::Error)</code></td><td>The filesystem or operating system failed.</td><td>Check the kind and OS error code; fix the environment and retry.</td></tr>
+          <tr><td><code>WalLatched { source }</code></td><td>An earlier write-ahead-log failure could not be undone. The database takes no write until it is reopened; reads go on. <code>source</code> is the first failure.</td><td>Reopen the database. The refused write applied nothing; <code>Db::write_latch</code> asks whether the database is latched without writing.</td></tr>
+        </tbody>
+      </table></div>
+      <div class="note"><p class="note__title">The write that latched gets its own error</p><p>When a write's own log failure latches the database, that write gets the original failure, never <code>WalLatched</code>. Its record may still be in the log, and there's no telling whether a reopen will replay it until the reopen happens. From then on, each write gets <code>WalLatched</code> and applies nothing. <a href="durability.html">Durability and recovery</a> walks through the whole sequence.</p></div>
+
+      <h2 id="encryption">Encryption</h2>
+      <div class="table"><table>
+        <thead><tr><th>Variant</th><th>Means</th><th>Do</th></tr></thead>
+        <tbody>
+          <tr><td><code>KeyProviderRequired</code></td><td>The database is encrypted at rest and was opened without a key provider.</td><td>Set <code>Options::key_provider</code> to the provider it was written with.</td></tr>
+          <tr><td><code>UnknownKey { id }</code></td><td>A file names a key id the provider doesn't supply, or the provider's own current key is one it can't supply. Nothing sealed under that key can be read, and nothing new can be sealed.</td><td>Have the provider supply that <code>KeyId</code>.</td></tr>
+        </tbody>
+      </table></div>
+      <p><a href="encryption.html">Encryption at rest</a> covers key providers and rotating keys.</p>
+
+      <h2 id="transactions">Transactions</h2>
+      <p><code>TransactionError</code> wraps every engine error as <code>Engine(Error)</code>. The one exception is a wait, which gets a variant of its own.</p>
+      <div class="table"><table>
+        <thead><tr><th>Variant</th><th>Means</th><th>Do</th></tr></thead>
+        <tbody>
+          <tr><td><code>Conflict(Conflict)</code></td><td>A key the transaction depended on was written by someone else after it observed it. The <code>Conflict</code> names the key, what this transaction did with it and the write that won.</td><td>Roll back and run again, or let <code>transact</code> do it.</td></tr>
+          <tr><td><code>WouldBlock(WouldBlock)</code></td><td>A <code>CacheOnly</code> read missed the cache, or <code>try_get_for_update</code> found the key locked (<code>Locked</code>). Not a reason to roll back.</td><td>Wait, then run the call again; <code>ready(|| ...)</code> does it in an async attempt.</td></tr>
+          <tr><td><code>Busy(Vec&lt;u8&gt;)</code></td><td>A pessimistic transaction could not take a key lock within its timeout: heavy contention or a deadlock.</td><td>Roll back and retry, perhaps in another order.</td></tr>
+          <tr><td><code>NoSavepoint</code></td><td>A rollback to, or release of, a savepoint when none is set.</td><td>Set one first.</td></tr>
+          <tr><td><code>UnsupportedRangeDelete</code></td><td>A transactional <code>delete_range</code> over a non-empty range.</td><td>Delete known keys one by one.</td></tr>
+          <tr><td><code>Engine(Error)</code></td><td>The engine failed, with the same typed <code>Error</code> a plain call reports.</td><td>As for that <code>Error</code>.</td></tr>
+        </tbody>
+      </table></div>
+      <p>Three <code>Error</code> variants can reach a transaction inside <code>Engine</code>. Two of them, <code>ContentMismatch</code> and <code>LogKeyWrite</code>, only ever come from transactions. The third, <code>CallbackPanicked</code>, can also fail a plain write or a flush.</p>
+      <div class="table"><table>
+        <thead><tr><th>Variant</th><th>Means</th><th>Do</th></tr></thead>
+        <tbody>
+          <tr><td><code>ContentMismatch</code></td><td>A transaction put a content-addressed key with bytes that differ from what a newer commit left there. The commit applied nothing.</td><td>Name the key by the bytes it holds.</td></tr>
+          <tr><td><code>LogKeyWrite</code></td><td>A put, delete or merge of a key the classifier declares part of a commit-ordered log.</td><td>Write it with <code>Transaction::append</code>.</td></tr>
+          <tr><td><code>CallbackPanicked { callback, latched }</code></td><td>Code you supplied (a <code>KeyClassifier</code>, a <code>before_commit</code> callback, an <code>EventListener</code> during a memtable switch, a <code>RateLimiter</code> during a flush) panicked, and the commit or flush applied nothing. With <code>latched</code> true the database is read-only until reopened; with it false only this transaction failed and can only be rolled back.</td><td>Fix the panicking code; reopen when latched.</td></tr>
+        </tbody>
+      </table></div>
+      <p><code>transact</code> and <code>transact_async</code> return a <a href="https://docs.rs/regolith/latest/regolith/enum.TransactError.html"><code>TransactError&lt;E&gt;</code></a>, with <code>E</code> being your closure's own error type. A failure inside the closure comes back as <code>Closure(E)</code> and isn't retried, <code>Exhausted(Conflict)</code> means every attempt lost a race, and <code>Engine(TransactionError)</code> covers anything a re-run can't fix. See <a href="transactions.html">Transactions</a>.</p>
+
+      <h2 id="other">Other error types</h2>
+      <ul>
+        <li><strong><a href="https://docs.rs/regolith/latest/regolith/struct.UnreadableBackup.html"><code>UnreadableBackup</code></a></strong> is the entry a backup listing holds for a backup whose metadata couldn't be read. <code>id</code> names the backup. <code>reason</code> is <code>Error::Corruption</code> if the file is damaged or in a version this build can't read, and <code>Error::Io</code> if the read itself failed. See <a href="backups.html">Backups and checkpoints</a>.</li>
+        <li><strong><code>env::opfs::OpfsError</code></strong> exists only on <code>wasm32-unknown-unknown</code>. It says why the browser's private file system couldn't be mounted: <code>Unavailable</code> (no storage in this realm; it needs a secure context), <code>SyncHandlesUnavailable</code> (sync handles exist only inside a Web Worker), <code>ResidencyExceeded { resident, limit }</code> (mirror mode's memory bound is smaller than the stored database), or <code>Js</code> (a browser call failed). It converts into <code>Error::Io</code>. See <a href="platforms.html">Platforms</a>.</li>
+        <li><strong><a href="https://docs.rs/regolith/latest/regolith/enum.BackgroundErrorReason.html"><code>BackgroundErrorReason</code></a></strong> reaches you through a listener rather than a return value. <code>EventListener::on_background_error</code> receives it alongside the <code>Error</code>, and it names what failed: a <code>Flush</code>, a <code>Compaction</code>, a <code>Manifest</code> write, or a <code>WriteAheadLog</code> append or sync. See <a href="production.html">Production</a>.</li>
+      </ul>
+    </article>
+    <nav class="pager" aria-label="Chapters"></nav>
+  </main>
+  <aside class="toc" aria-label="On this page"></aside>
+</div>
+<footer class="foot">
+  <div class="foot__meta">
+    <a class="wordmark" href="../"><svg width="18" height="18" viewBox="0 0 32 32" aria-hidden="true"><rect x="2" y="6" width="28" height="4" rx="2" fill="currentColor"/><rect x="2" y="14" width="19" height="4" rx="2" fill="currentColor" opacity="0.62"/><rect x="2" y="22" width="12" height="4" rx="2" fill="currentColor" opacity="0.34"/></svg>Regolith</a>
+    <div class="foot__links">
+      <a href="../">home</a>
+      <a href="./">docs</a>
+      <a href="https://docs.rs/regolith">api</a>
+      <a href="../perf.html">perf</a>
+      <a href="https://github.com/sourcenetwork/regolith">source</a>
+      <a href="https://crates.io/crates/regolith">crates.io</a>
+      <a href="https://source.network">source.network</a>
+    </div>
+    <span class="foot__note">Apache-2.0 or MIT &middot; pre-1.0</span>
+  </div>
+</footer>
+</body>
+</html>

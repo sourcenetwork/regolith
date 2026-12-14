@@ -1,0 +1,301 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>Iterators and streams: Regolith Docs</title>
+<meta name="description" content="Range scans, prefix scans, tailing iterators and bounded-memory write streams.">
+<meta property="og:title" content="Iterators and streams: Regolith Docs">
+<meta property="og:description" content="Range scans, prefix scans, tailing iterators and bounded-memory write streams.">
+<meta property="og:type" content="article">
+<meta property="og:url" content="https://sourcenetwork.github.io/regolith/docs/iterators.html">
+<meta property="og:image" content="https://github.com/sourcenetwork/regolith/raw/main/art/regolith_banner_2048x512.png">
+<link rel="canonical" href="https://sourcenetwork.github.io/regolith/docs/iterators.html">
+<meta name="theme-color" content="#050705">
+<meta name="color-scheme" content="dark">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%23050705'/%3E%3Crect x='6' y='8' width='20' height='3.4' rx='1.7' fill='%2339e265'/%3E%3Crect x='6' y='14.3' width='14' height='3.4' rx='1.7' fill='%2306b250'/%3E%3Crect x='6' y='20.6' width='9' height='3.4' rx='1.7' fill='%230a5629'/%3E%3C/svg%3E">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Funnel+Display:wght@400;500&family=Inter:wght@300;400;500&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="docs.css">
+<script src="docs.js" defer></script>
+</head>
+<body>
+<a class="skip" href="#content">Skip to content</a>
+<header class="bar">
+  <button class="menu-btn" type="button" aria-label="Chapters" aria-controls="side" aria-expanded="false"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M4 6h16M4 12h16M4 18h16"/></svg></button>
+  <a class="wordmark" href="../">
+    <svg width="20" height="20" viewBox="0 0 32 32" aria-hidden="true"><rect x="2" y="6" width="28" height="4" rx="2" fill="currentColor"/><rect x="2" y="14" width="19" height="4" rx="2" fill="currentColor" opacity="0.62"/><rect x="2" y="22" width="12" height="4" rx="2" fill="currentColor" opacity="0.34"/></svg>
+    Regolith<span class="wordmark__tag">docs</span>
+  </a>
+  <nav class="bar__links" aria-label="Main">
+    <a href="../#features">Features</a>
+    <a href="../#usage">Usage</a>
+    <a href="../perf.html">Performance</a>
+    <a href="./" aria-current="page">Docs</a>
+    <a href="https://docs.rs/regolith">API</a>
+  </nav>
+  <div class="bar__end">
+    <button class="search-btn" type="button" data-search aria-label="Search the docs"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg><span class="search-btn__label">Search</span><kbd><span data-mod>Ctrl</span> K</kbd></button>
+    <a class="bar__cta" href="https://github.com/sourcenetwork/regolith">GitHub</a>
+  </div>
+</header>
+<div class="docs">
+  <nav class="side" id="side" aria-label="Chapters"></nav>
+  <main class="main" id="content">
+    <article class="article">
+      <p class="eyebrow"></p>
+      <h1>Iterators and streams</h1>
+      <p class="lede">Range scans, prefix scans, tailing iterators and bounded-memory write streams.</p>
+      <aside class="why">
+        <p class="why__title">Why it matters for agents</p>
+        <p>Agents read history in ranges (every step of a run, every note under a prefix), follow logs that other workers append to, and write output whose size nobody knows in advance. Tools built for people tend to return a whole result set at once and count on someone noticing when memory runs out. In Regolith, a scan holds one entry at a time against a fixed snapshot, a tailing iterator picks up new keys without being reopened, and a streaming writer caps its own memory.</p>
+      </aside>
+
+      <h2 id="cursors">Cursors</h2>
+      <p><code>Db::iter</code> returns a <a href="https://docs.rs/regolith/latest/regolith/struct.CfIter.html">CfIter</a>, a cursor that walks the default column family in ascending key order. It sees the database as it was when you made the cursor: later writes are invisible to it, deleted keys stay hidden, and background compaction can't invalidate it. Seek first: a fresh cursor doesn't sit on any key until you do.</p>
+
+      <figure class="code"><figcaption>src/main.rs</figcaption><pre><code class="language-rust">use regolith::{Db, Options};
+
+fn main() -&gt; regolith::Result&lt;()&gt; {
+    let db = Db::open("fruit", Options::memory())?;
+    db.put(b"apple", b"red")?;
+    db.put(b"banana", b"yellow")?;
+    db.put(b"cherry", b"red")?;
+
+    let mut it = db.iter();
+    it.seek(b"b"); // first key at or after "b"
+    while it.valid() {
+        let (key, value) = (it.key().unwrap(), it.value().unwrap());
+        println!("{} is {}", String::from_utf8_lossy(key), String::from_utf8_lossy(value));
+        it.next();
+    }
+    it.status()?; // the walk ended at the last key, not on an error
+    Ok(())
+}</code></pre></figure>
+
+      <div class="table"><table>
+        <thead><tr><th>Call</th><th>Positions the cursor at</th></tr></thead>
+        <tbody>
+          <tr><td><code>seek_to_first()</code></td><td>The first key</td></tr>
+          <tr><td><code>seek_to_last()</code></td><td>The last key, walking backward</td></tr>
+          <tr><td><code>seek(target)</code></td><td>The first key <code>&gt;= target</code></td></tr>
+          <tr><td><code>seek_bounded(target, upper)</code></td><td>The first key <code>&gt;= target</code>, and stops forward iteration before <code>upper</code></td></tr>
+          <tr><td><code>seek_for_prev(target)</code></td><td>The last key <code>&lt;= target</code>, walking backward</td></tr>
+          <tr><td><code>seek_prefix(prefix)</code></td><td>The first key starting with <code>prefix</code>, and stops when keys leave it</td></tr>
+        </tbody>
+      </table></div>
+
+      <ul>
+        <li><strong>Step with <code>next</code> and <code>prev</code>,</strong> which switch direction when they need to and do nothing on a cursor that isn't valid.</li>
+        <li><strong><code>key</code> and <code>value</code> borrow the cursor</strong> and change when it moves. If you need a value to outlive the step, <code>value_slice</code> returns a <a href="reads-writes.html">DbSlice</a> that stays valid after the cursor moves on.</li>
+        <li><strong>Check <code>status</code> once the loop ends,</strong> because <code>valid()</code> turns <code>false</code> at the end of the range and also on an error. Only <code>status</code> tells you which one happened.</li>
+        <li><strong>Bound a range with <code>seek_bounded</code>,</strong> not with a check in your loop. Internally, the cursor skips deleted entries and entries that aren't visible yet. Only a bound it knows about can stop that skipping at the end of the range.</li>
+      </ul>
+
+      <h2 id="as-iterator">As a Rust iterator</h2>
+      <p>A cursor also works as an ordinary Rust iterator. Each item is a <code>Result&lt;(Vec&lt;u8&gt;, DbSlice)&gt;</code>: the key is copied, but the value isn't.</p>
+
+      <figure class="code"><pre><code class="language-rust"># use regolith::{Db, Options};
+#
+# fn main() -&gt; regolith::Result&lt;()&gt; {
+# let db = Db::open("runs", Options::memory())?;
+# for step in 0..12 {
+#     db.put(format!("run:7:{step:02}").as_bytes(), b"step")?;
+# }
+# db.put(b"run:8:00", b"other")?;
+// Forward from the first key.
+for entry in db.iter() {
+    let (key, value) = entry?;
+    println!("{} = {} bytes", String::from_utf8_lossy(&amp;key), value.len());
+}
+
+// Seek first, then iterate: iteration starts at the seek.
+let mut it = db.iter();
+it.seek_bounded(b"run:7:", Some(b"run:7;"));
+let first_ten: Vec&lt;_&gt; = it.entries().take(10).collect::&lt;regolith::Result&lt;_&gt;&gt;()?;
+
+// Backward from the last key.
+let newest = db.iter().entries_rev().next().transpose()?;
+# assert_eq!(first_ten.len(), 10);
+# assert_eq!(newest.map(|(key, _)| key.to_vec()), Some(b"run:8:00".to_vec()));
+# Ok(())
+# }</code></pre></figure>
+
+      <ul>
+        <li><strong>Failures arrive as items.</strong> A walk that fails part way yields one <code>Err</code> and then <code>None</code>, so a failed scan never passes for a short one. That's why <code>collect::&lt;Result&lt;Vec&lt;_&gt;&gt;&gt;()</code> hands back rows only when it read the whole range.</li>
+        <li><strong>A seeked cursor stays where you put it.</strong> <code>entries()</code> and <code>entries_rev()</code> pick up from wherever the cursor is, or from the first or last key if you never positioned it.</li>
+        <li><strong><code>into_cursor</code></strong> gives the cursor back, positioned wherever iteration stopped.</li>
+        <li><strong>No async runtime needed.</strong> Regolith doesn't implement <code>Stream</code>. If your async code wants a stream, wrap the iterator there.</li>
+      </ul>
+
+      <h3 id="owned">Owned cursors</h3>
+      <p><code>CfIter</code> borrows the <code>Db</code> or <code>Snapshot</code> it came from. When a cursor has to live in a struct, a trait object or another thread, take an <a href="https://docs.rs/regolith/latest/regolith/struct.OwnedSnapshotIter.html">OwnedSnapshotIter</a> from a snapshot instead. <code>owned_iter()</code> takes its own pin and leaves the snapshot usable, while <code>into_owned_iter()</code> consumes the snapshot. Both give you the same seek and step calls over the default column family. And because cursors are <code>Send</code>, you can hand one to another thread.</p>
+
+      <h2 id="scans">Scans</h2>
+      <p>When a range has a start and an end, the scan methods do the seeking for you.</p>
+      <div class="table"><table>
+        <thead><tr><th>Method</th><th>Memory</th><th>Use it for</th></tr></thead>
+        <tbody>
+          <tr><td><code>scan_stream(start, end)</code></td><td>One entry at a time</td><td>The default. Stop early and pay only for what you read.</td></tr>
+          <tr><td><code>scan_page(start, end, limit)</code></td><td>At most <code>limit</code> entries</td><td>Page-sized reads, continued from <code>next_start</code>.</td></tr>
+          <tr><td><code>scan(start, end)</code></td><td>The whole range</td><td>Small ranges only. It reads everything up front.</td></tr>
+        </tbody>
+      </table></div>
+
+      <figure class="code"><pre><code class="language-rust"># use regolith::{Db, Options};
+#
+# fn main() -&gt; regolith::Result&lt;()&gt; {
+# let db = Db::open("users", Options::memory())?;
+# db.put(b"user:1", b"ada")?;
+# db.put(b"user:2", b"grace")?;
+# db.put(b"vendor:1", b"acme")?;
+# let mut seen = 0;
+// `;` is the byte after `:`, so this is every key under `user:`.
+for entry in db.scan_stream(Some(b"user:"), Some(b"user;"))? {
+    let (key, value) = entry?;
+    // `value` is a DbSlice: no value bytes copied
+#     seen += 1;
+#     let _ = (key, value);
+}
+# assert_eq!(seen, 2);
+# Ok(())
+# }</code></pre></figure>
+
+      <ul>
+        <li><strong>Ranges are half-open:</strong> <code>start &lt;= key &lt; end</code>. Pass <code>None</code> to run from the start, or to the end, of the column family.</li>
+        <li><strong><code>scan_stream</code> runs against a pinned snapshot,</strong> so the range can't shift while you drain it. Like a cursor's, its items are <code>Result</code>s.</li>
+        <li><strong>Each <code>Db::scan_page</code> call takes its own snapshot.</strong> If the pages must agree with each other, page through a <a href="snapshots.html">snapshot</a> with <code>Snapshot::scan_page</code> instead. Asking for a <code>limit</code> of zero gets you <code>Error::InvalidArgument</code>.</li>
+        <li><strong>Column families</strong> have their own forms: <code>iter_cf</code>, <code>scan_cf</code> and <code>scan_page_cf</code>.</li>
+      </ul>
+      <div class="note"><p class="note__title">Scans that never wait on the disk</p><p>A cursor or stream made from a snapshot in <code>ReadMode::CacheOnly</code> stops when it reaches a block the cache doesn't hold. A stream yields <code>Error::WouldBlock</code>, and a cursor reports it from <code>status</code>. Poll the I/O queue it names, then take the next item or call <code>resume</code>, and the walk picks up where it stopped without skipping or repeating anything. See <a href="non-blocking.html">Calls that never block</a>.</p></div>
+
+      <h2 id="prefix">Prefix scans</h2>
+      <p><code>seek_prefix(prefix)</code> puts a cursor on the first key that starts with <code>prefix</code> and ends forward iteration once keys stop matching. This works on any database, but if you configure a <a href="https://docs.rs/regolith/latest/regolith/trait.PrefixExtractor.html">PrefixExtractor</a>, each table also gets a bloom filter over key prefixes, and a prefix seek can skip tables that can't hold the prefix.</p>
+
+      <figure class="code"><pre><code class="language-rust"># fn main() -&gt; regolith::Result&lt;()&gt; {
+use std::sync::Arc;
+use regolith::{Db, FixedLengthPrefix, Options};
+
+// Keys look like "run:0007:step:12": the first 9 bytes name the run.
+let opts = Options::default().prefix_extractor(Some(Arc::new(FixedLengthPrefix(9))));
+let db = Db::open("runs", opts)?;
+
+let mut it = db.iter();
+it.seek_prefix(b"run:0007:");
+while it.valid() {
+    // only keys under run:0007:
+    it.next();
+}
+it.status()?;
+# Ok(())
+# }</code></pre></figure>
+
+      <ul>
+        <li><strong><code>FixedLengthPrefix(n)</code></strong> takes the first <code>n</code> bytes of each key; keys shorter than <code>n</code> have no prefix and stay out of the prefix filter.</li>
+        <li><strong>With <code>FixedLengthPrefix(n)</code>, the filter helps when the prefix you seek is at least <code>n</code> bytes long.</strong> A shorter prefix still scans correctly; it just can't skip tables.</li>
+        <li><strong>To write your own extractor,</strong> implement <code>extract</code> and <code>name</code>. By default its filter is used only when the prefix you seek is exactly what <code>extract</code> returns for it; override <code>extract_query</code> to allow more.</li>
+        <li><strong>Switching extractors is safe.</strong> Each table records the extractor's name, and a table built under another name is read without its prefix filter until compaction rewrites it. That's why two extractors that carve different prefixes must have different names.</li>
+        <li><strong>Point lookups are unaffected.</strong> <code>get</code> uses the per-key filter and never calls the extractor.</li>
+      </ul>
+
+      <h2 id="tailing">Tailing iterators</h2>
+      <p>A regular cursor only ever sees the database as it was when you made it. A <a href="https://docs.rs/regolith/latest/regolith/struct.TailingIter.html">TailingIter</a>, from <code>Db::iter_tailing</code> or <code>Db::iter_tailing_cf</code>, keeps going instead: when it reaches the end of what it can see, it rebuilds its view and carries on strictly past the last key it returned. That makes it a good fit for keys that grow, like a log of agent events keyed by an increasing id.</p>
+
+      <figure class="code"><pre><code class="language-rust"># use regolith::{Db, Options};
+#
+# fn main() -&gt; regolith::Result&lt;()&gt; {
+# let db = Db::open("events", Options::memory())?;
+# db.put(b"event/1", b"a")?;
+# let handle = |key: &amp;[u8]| assert!(key.starts_with(b"event/"));
+let mut tail = db.iter_tailing();
+tail.seek_to_first();
+loop {
+    while tail.valid() {
+        let key = tail.key().unwrap();
+        handle(key); // your code, for the event at `key`
+        tail.next(); // at the end, refreshes once to pick up new keys
+    }
+    tail.status()?;
+    // ... do other work, then look for keys written since ...
+    tail.refresh();
+    if !tail.valid() {
+        break; // nothing new yet
+    }
+}
+# Ok(())
+# }</code></pre></figure>
+
+      <ul>
+        <li><strong>Forward only.</strong> The calls are <code>seek</code>, <code>seek_to_first</code>, <code>next</code> and <code>refresh</code>; there's no <code>prev</code>, <code>seek_for_prev</code> or <code>seek_to_last</code>.</li>
+        <li><strong>You never see a key twice,</strong> because a refresh seeks strictly past the last key returned.</li>
+        <li><strong>Keys behind the cursor are skipped for good.</strong> A write to a key that sorts before the current position never shows up, so tail keys that only grow.</li>
+        <li><strong>Not a snapshot.</strong> A tailing iterator doesn't pin a point in time.</li>
+        <li><strong>Refreshing is cheap, but not free.</strong> In a polling loop, drain to the end before you refresh.</li>
+        <li><strong>Owned.</strong> A <code>TailingIter</code> owns its handle on the engine: you can move it to another thread, and it can outlive the <code>Db</code> value it came from.</li>
+      </ul>
+
+      <h2 id="streaming-writes">Streaming writes</h2>
+      <p>A <code>WriteBatch</code> holds every operation until it's applied, so it takes as much memory as its input. For input whose size you don't control, <code>Db::streaming_writer</code> returns a <a href="https://docs.rs/regolith/latest/regolith/struct.StreamingWriter.html">StreamingWriter</a> instead. It buffers writes until they reach a byte budget, applies them as one batch, and starts again. Peak memory is the budget plus one operation, however long the stream runs.</p>
+
+      <figure class="code"><pre><code class="language-rust"># use regolith::{Db, Options};
+#
+# fn main() -&gt; regolith::Result&lt;()&gt; {
+# let db = Db::open("bulk", Options::memory())?;
+# let tool_output: Vec&lt;(Vec&lt;u8&gt;, Vec&lt;u8&gt;)&gt; = (0..100u32)
+#     .map(|i| (format!("out/{i:04}").into_bytes(), vec![0u8; 64]))
+#     .collect();
+use regolith::StreamOptions;
+
+let mut writer = db.streaming_writer(StreamOptions {
+    max_buffered_bytes: 1 &lt;&lt; 20,
+    ..Default::default()
+});
+for (key, value) in tool_output {
+    writer.put_owned(&amp;key, value)?; // takes the buffer, does not copy it
+}
+let sequence: u64 = writer.finish()?; // flushes the rest
+# assert!(sequence &gt; 0);
+# assert!(db.get(b"out/0042")?.is_some());
+# Ok(())
+# }</code></pre></figure>
+
+      <div class="table"><table>
+        <thead><tr><th>StreamOptions field</th><th>Default</th><th>What it does</th></tr></thead>
+        <tbody>
+          <tr><td><code>max_buffered_bytes</code></td><td><code>1 &lt;&lt; 20</code> (1 MiB)</td><td>Flush once buffered keys and values reach this many bytes.</td></tr>
+          <tr><td><code>durability</code></td><td><code>None</code></td><td>Durability of each flush. <code>None</code> uses the database default; <code>Some(DurabilityMode::Immediate)</code> fsyncs every flush; <code>Some(DurabilityMode::Eventual)</code> adds no fsync of its own, so on an <code>Immediate</code> database each flush still syncs.</td></tr>
+        </tbody>
+      </table></div>
+
+      <ul>
+        <li><strong>Each flush is atomic; the stream is not.</strong> After a crash part way through, recovery reaches a valid prefix of the stream: whole flushes in order, never half a flush. If the work must land all or nothing, it needs a single <code>WriteBatch</code>, memory cost included.</li>
+        <li><strong><code>put</code>, <code>put_owned</code> and <code>delete</code></strong> each buffer one operation and flush once the budget is reached; <code>buffered_bytes</code> tells you how much is waiting.</li>
+        <li><strong><code>flush</code></strong> applies whatever is buffered right now. On an empty buffer it does nothing, so calling it on your own schedule costs little.</li>
+        <li><strong><code>finish</code></strong> flushes the rest and returns the sequence of the last flush, or zero if the stream wrote nothing.</li>
+        <li><strong>Dropping without <code>finish</code></strong> discards whatever is still buffered, though earlier flushes stay applied.</li>
+        <li><strong>A budget smaller than your largest value bounds nothing,</strong> because each write then flushes on its own.</li>
+      </ul>
+      <div class="note note--warn"><p class="note__title">A failed flush drops its operations</p><p>A flush hands its buffer to the write before the write runs. So if the write fails (a write stall's <code>Error::WouldBlock</code> included), you get the error back and that flush's operations are gone, while earlier flushes stay applied. Resend from the last point you know landed; <code>finish</code> or your own bookkeeping tells you where that is.</p></div>
+    </article>
+    <nav class="pager" aria-label="Chapters"></nav>
+  </main>
+  <aside class="toc" aria-label="On this page"></aside>
+</div>
+<footer class="foot">
+  <div class="foot__meta">
+    <a class="wordmark" href="../"><svg width="18" height="18" viewBox="0 0 32 32" aria-hidden="true"><rect x="2" y="6" width="28" height="4" rx="2" fill="currentColor"/><rect x="2" y="14" width="19" height="4" rx="2" fill="currentColor" opacity="0.62"/><rect x="2" y="22" width="12" height="4" rx="2" fill="currentColor" opacity="0.34"/></svg>Regolith</a>
+    <div class="foot__links">
+      <a href="../">home</a>
+      <a href="./">docs</a>
+      <a href="https://docs.rs/regolith">api</a>
+      <a href="../perf.html">perf</a>
+      <a href="https://github.com/sourcenetwork/regolith">source</a>
+      <a href="https://crates.io/crates/regolith">crates.io</a>
+      <a href="https://source.network">source.network</a>
+    </div>
+    <span class="foot__note">Apache-2.0 or MIT &middot; pre-1.0</span>
+  </div>
+</footer>
+</body>
+</html>

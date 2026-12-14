@@ -1,0 +1,329 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>Shaping data: Regolith Docs</title>
+<meta name="description" content="Column families, merge operators, compaction filters, TTL and allocation: the tools that give keys a shape beyond put and get.">
+<meta property="og:title" content="Shaping data: Regolith Docs">
+<meta property="og:description" content="Column families, merge operators, compaction filters, TTL and allocation: the tools that give keys a shape beyond put and get.">
+<meta property="og:type" content="article">
+<meta property="og:url" content="https://sourcenetwork.github.io/regolith/docs/data-model.html">
+<meta property="og:image" content="https://github.com/sourcenetwork/regolith/raw/main/art/regolith_banner_2048x512.png">
+<link rel="canonical" href="https://sourcenetwork.github.io/regolith/docs/data-model.html">
+<meta name="theme-color" content="#050705">
+<meta name="color-scheme" content="dark">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%23050705'/%3E%3Crect x='6' y='8' width='20' height='3.4' rx='1.7' fill='%2339e265'/%3E%3Crect x='6' y='14.3' width='14' height='3.4' rx='1.7' fill='%2306b250'/%3E%3Crect x='6' y='20.6' width='9' height='3.4' rx='1.7' fill='%230a5629'/%3E%3C/svg%3E">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Funnel+Display:wght@400;500&family=Inter:wght@300;400;500&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="docs.css">
+<script src="docs.js" defer></script>
+</head>
+<body>
+<a class="skip" href="#content">Skip to content</a>
+<header class="bar">
+  <button class="menu-btn" type="button" aria-label="Chapters" aria-controls="side" aria-expanded="false"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M4 6h16M4 12h16M4 18h16"/></svg></button>
+  <a class="wordmark" href="../">
+    <svg width="20" height="20" viewBox="0 0 32 32" aria-hidden="true"><rect x="2" y="6" width="28" height="4" rx="2" fill="currentColor"/><rect x="2" y="14" width="19" height="4" rx="2" fill="currentColor" opacity="0.62"/><rect x="2" y="22" width="12" height="4" rx="2" fill="currentColor" opacity="0.34"/></svg>
+    Regolith<span class="wordmark__tag">docs</span>
+  </a>
+  <nav class="bar__links" aria-label="Main">
+    <a href="../#features">Features</a>
+    <a href="../#usage">Usage</a>
+    <a href="../perf.html">Performance</a>
+    <a href="./" aria-current="page">Docs</a>
+    <a href="https://docs.rs/regolith">API</a>
+  </nav>
+  <div class="bar__end">
+    <button class="search-btn" type="button" data-search aria-label="Search the docs"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg><span class="search-btn__label">Search</span><kbd><span data-mod>Ctrl</span> K</kbd></button>
+    <a class="bar__cta" href="https://github.com/sourcenetwork/regolith">GitHub</a>
+  </div>
+</header>
+<div class="docs">
+  <nav class="side" id="side" aria-label="Chapters"></nav>
+  <main class="main" id="content">
+    <article class="article">
+      <p class="eyebrow"></p>
+      <h1>Shaping data</h1>
+      <p class="lede">Column families, merge operators, compaction filters, TTL and allocation: the tools that give keys a shape beyond put and get.</p>
+      <aside class="why">
+        <p class="why__title">Why it matters for agents</p>
+        <p>Agent workloads open a keyspace per run or per tenant, bump shared counters from many workers at once, append to logs, and leave scratch state that should vanish on its own. Tools built for a person at a keyboard answer each of those with a server-side schema change, a read-modify-write under a lock, or a cleanup job someone has to watch. Regolith handles all of it inside the engine. You create or drop a family at run time and a drop costs one range delete; a merge needs no read, an allocation never conflicts, and expiry and garbage collection happen during compaction.</p>
+      </aside>
+
+      <h2 id="column-families">Column families</h2>
+      <p>A column family is a separate keyspace inside one database. The same key can hold different values in two families, and a scan of one family never sees the other. Every database has a family named <code>"default"</code>, which is what the plain <code>put</code>, <code>get</code> and <code>delete</code> calls use.</p>
+      <p>Call <a href="https://docs.rs/regolith/latest/regolith/struct.Db.html#method.create_column_family"><code>Db::create_column_family</code></a> to get a <a href="https://docs.rs/regolith/latest/regolith/struct.ColumnFamilyHandle.html"><code>ColumnFamilyHandle</code></a>, which every <code>_cf</code> method takes.</p>
+
+      <figure class="code"><figcaption>src/main.rs</figcaption><pre><code class="language-rust">use regolith::{Db, Options, WriteBatch};
+
+fn main() -&gt; regolith::Result&lt;()&gt; {
+    let db = Db::open("agents", Options::default())?;
+    let runs = db.create_column_family("runs")?;
+    let scratch = db.create_column_family("scratch")?;
+
+    // One key, two families, two values.
+    db.put_cf(&amp;runs, b"run/42", b"planning")?;
+    db.put_cf(&amp;scratch, b"run/42", b"step 3 notes")?;
+    assert_eq!(db.get_cf(&amp;runs, b"run/42")?.as_deref(), Some(&amp;b"planning"[..]));
+
+    // A batch may touch several families and is still atomic.
+    let mut batch = WriteBatch::new();
+    batch.put_cf(&amp;runs, b"run/42", b"done");
+    batch.delete_range_cf(&amp;scratch, b"run/42", b"run/43");
+    db.write(batch)?;
+    Ok(())
+}</code></pre></figure>
+
+      <p>The family API mirrors the default one: <code>put_cf</code>, <code>get_cf</code>, <code>get_slice_cf</code>, <code>multi_get_cf</code>, <code>delete_cf</code>, <code>delete_range_cf</code>, <code>merge_cf</code>, <code>scan_cf</code>, <code>scan_page_cf</code>, <code>iter_cf</code> and <code>iter_tailing_cf</code>, with <code>put_cf</code>, <code>delete_cf</code>, <code>delete_range_cf</code> and <code>merge_cf</code> on <code>WriteBatch</code> and the <code>_cf</code> reads on <a href="snapshots.html">snapshots</a>. A family scan gives keys back exactly as you wrote them.</p>
+
+      <h3 id="handles">Handles and lookup</h3>
+      <ul>
+        <li><strong>Creating is idempotent.</strong> Asking for a name that already exists returns the existing handle, and concurrent creates of one name all get the same handle. Any name works except an empty one.</li>
+        <li><strong>Created means durable.</strong> The call writes the new family to the database's own metadata before it returns, so the family survives a crash and a reopen.</li>
+        <li><strong>Finding a family later.</strong> <code>Db::column_family(name)</code> returns <code>Option&lt;ColumnFamilyHandle&gt;</code>, <code>Db::default_cf()</code> returns the default, and <code>Db::list_column_families()</code> lists the name of every live family, the default included.</li>
+        <li><strong>Handles are cheap.</strong> A handle carries nothing but a name and a numeric id, so clone it freely; <code>handle.name()</code> reads the name back.</li>
+      </ul>
+
+      <h3 id="drop">Dropping a family</h3>
+      <p><code>Db::drop_column_family(handle)</code> removes every key of the family with a single range delete, so the cost doesn't grow with the number of keys in the family. You get the space back the next time compaction runs over the range.</p>
+      <ul>
+        <li><strong>You can't drop the default family.</strong> If you try, the call returns <code>Error::InvalidArgument</code>.</li>
+        <li><strong>Racing writes are safe.</strong> Nothing lands after the drop: a write that races it either commits first, in which case the drop deletes it, or gets refused with <a href="https://docs.rs/regolith/latest/regolith/enum.Error.html"><code>Error::InvalidColumnFamily</code></a>.</li>
+        <li><strong>Old handles stay refused.</strong> Every later read, write or drop through a handle to a dropped family returns <code>Error::InvalidColumnFamily</code>. Ids are never reused, so creating the name again gives you a new, empty family.</li>
+      </ul>
+
+      <h3 id="cf-shared">What families share</h3>
+      <p>All families live in the same engine and share one memtable, one write-ahead log, one manifest and one block cache. That's why a batch across families is atomic and recovers from a crash as a unit. It also means you can't set a write buffer size or compaction style per family. <code>Options::atomic_flush</code> is accepted, but cross-family atomicity is always on, whatever you set it to.</p>
+
+      <h2 id="merge">Merge operators</h2>
+      <p>A merge writes an operand instead of a value. Readers and compaction both fold the operands onto the base value, using a <a href="https://docs.rs/regolith/latest/regolith/trait.MergeOperator.html"><code>MergeOperator</code></a> you install. That way a counter, a set or an append-only list never has to read before it writes.</p>
+
+      <figure class="code"><figcaption>src/main.rs</figcaption><pre><code class="language-rust">use std::sync::Arc;
+
+use regolith::{Db, Error, MergeOperator, Options};
+
+struct SumCounter;
+
+fn number(bytes: &amp;[u8]) -&gt; Option&lt;u64&gt; {
+    Some(u64::from_be_bytes(bytes.try_into().ok()?))
+}
+
+impl MergeOperator for SumCounter {
+    fn name(&amp;self) -&gt; &amp;'static str {
+        "sum-counter"
+    }
+
+    // An absent key counts from zero. Bytes that are no number are declined.
+    fn full_merge(&amp;self, _key: &amp;[u8], base: Option&lt;&amp;[u8]&gt;, operands: &amp;[&amp;[u8]]) -&gt; Option&lt;Vec&lt;u8&gt;&gt; {
+        let mut total = base.map_or(Some(0), number)?;
+        for operand in operands {
+            total = total.wrapping_add(number(operand)?);
+        }
+        Some(total.to_be_bytes().to_vec())
+    }
+
+    // Wrapping addition is exactly associative, so two amounts fold into one.
+    fn partial_merge(&amp;self, _key: &amp;[u8], left: &amp;[u8], right: &amp;[u8]) -&gt; Option&lt;Vec&lt;u8&gt;&gt; {
+        Some(number(left)?.wrapping_add(number(right)?).to_be_bytes().to_vec())
+    }
+}
+
+fn main() -&gt; regolith::Result&lt;()&gt; {
+    let options = Options::default().merge_operator(Some(Arc::new(SumCounter)));
+    let db = Db::open("counters", options)?;
+
+    db.merge(b"visits", &amp;2u64.to_be_bytes())?;
+    db.merge(b"visits", &amp;3u64.to_be_bytes())?;
+    assert_eq!(db.get(b"visits")?, Some(5u64.to_be_bytes().to_vec()));
+
+    // A value the operator declines fails the read that needs it.
+    db.put(b"visits", b"not a number")?;
+    db.merge(b"visits", &amp;1u64.to_be_bytes())?;
+    assert!(matches!(db.get(b"visits"), Err(Error::MergeFailed { .. })));
+    Ok(())
+}</code></pre></figure>
+
+      <h3 id="merge-methods">The methods</h3>
+      <div class="table"><table>
+        <thead><tr><th>Method</th><th>Required</th><th>What it does</th></tr></thead>
+        <tbody>
+          <tr><td><code>full_merge</code></td><td>yes</td><td>Folds a base value (or <code>None</code>) and the operands, oldest first, into the value a read returns.</td></tr>
+          <tr><td><code>partial_merge</code></td><td>no</td><td>Folds two adjacent operands into one, with no base. The default returns <code>None</code>, which leaves the operands as written.</td></tr>
+          <tr><td><code>touches</code></td><td>no</td><td>Says whether an operand changes named parts of a value, for a transaction that read by parts. The default is <code>true</code>.</td></tr>
+          <tr><td><code>name</code></td><td>yes</td><td>A stable identifier for tracing.</td></tr>
+        </tbody>
+      </table></div>
+
+      <h3 id="merge-rules">Rules</h3>
+      <ul>
+        <li><strong>Deterministic and pure.</strong> Given the same input, an operator must return the same output. It must not read from the database either, and it shouldn't block.</li>
+        <li><strong><code>None</code> means failure.</strong> A read reports it as <code>Error::MergeFailed</code>, while compaction keeps the raw operands rather than lose data.</li>
+        <li><strong><code>partial_merge</code> must be associative.</strong> Compaction folds a run of operands pairwise, oldest to newest, so every grouping has to give the same result as <code>full_merge</code> over the unfolded run. If your fold isn't exact (floating-point addition, for one), leave <code>partial_merge</code> at its default.</li>
+        <li><strong>One operator per database.</strong> The operator sees the key as you wrote it, without the column family, so the key alone has to tell it what shape the value has. If your values come in several shapes, dispatch on a key prefix of your own.</li>
+        <li><strong>No operator, no merge.</strong> If you haven't set <code>Options::merge_operator</code>, every merge is refused with <code>Error::NoMergeOperator</code> and nothing is written; a batch holding a merge is refused whole.</li>
+        <li><strong>Test it.</strong> Turn on the <code>testing</code> feature, and <code>regolith::testing::check_merge_operator</code> and <code>check_touches</code> run property checks of both laws against your operator.</li>
+      </ul>
+      <p><a href="transactions.html">Transactions</a> explains how <code>touches</code> lets two transactions both commit when they work on different parts of one value.</p>
+
+      <h2 id="compaction-filter">Compaction filters</h2>
+      <p>A <a href="https://docs.rs/regolith/latest/regolith/trait.CompactionFilter.html"><code>CompactionFilter</code></a> sees each entry when compaction rewrites it and returns a <a href="https://docs.rs/regolith/latest/regolith/enum.CompactionDecision.html"><code>CompactionDecision</code></a>: <code>Keep</code>, <code>Remove</code>, or <code>Change(new_value)</code>, which lets you garbage-collect without writing a scan of your own.</p>
+
+      <figure class="code"><figcaption>src/main.rs</figcaption><pre><code class="language-rust">use std::sync::Arc;
+
+use regolith::{CompactionDecision, CompactionFilter, Db, Options};
+
+struct DropDrafts;
+
+impl CompactionFilter for DropDrafts {
+    fn name(&amp;self) -&gt; &amp;'static str {
+        "drop-drafts"
+    }
+
+    fn filter(&amp;self, _level: usize, _key: &amp;[u8], value: &amp;[u8]) -&gt; CompactionDecision {
+        if value.starts_with(b"draft:") {
+            CompactionDecision::Remove
+        } else {
+            CompactionDecision::Keep
+        }
+    }
+}
+
+fn main() -&gt; regolith::Result&lt;()&gt; {
+    let options = Options::default().compaction_filter(Some(Arc::new(DropDrafts)));
+    let db = Db::open("rows", options)?;
+    db.put(b"row/1", b"draft:one")?;
+    db.put(b"row/2", b"final:two")?;
+
+    // Until compaction rewrites the entry, a read still finds the draft.
+    assert!(db.get(b"row/1")?.is_some());
+
+    db.compact_range(None, None).wait()?;
+    assert_eq!(db.get(b"row/1")?, None);
+    Ok(())
+}</code></pre></figure>
+
+      <ul>
+        <li><strong>It runs at compaction, not at write.</strong> The filter hasn't seen an entry until some compaction rewrites it, and it may see the same entry once per pass that rewrites it. So a decision has to hold no matter how many times it's made: count on being asked eventually, never on being asked exactly once.</li>
+        <li><strong>Deterministic, no database reads.</strong> The decision must depend only on <code>(level, key, value)</code>. Reading from the database is off limits for a filter too, and it shouldn't block.</li>
+        <li><strong>Your entries, and only yours.</strong> Each key arrives as you wrote it, without the column family. Neither the database's own entries nor the range delete that drops a family ever reach the filter.</li>
+        <li><strong><code>Remove</code> doesn't bring old versions back.</strong> A removed entry is replaced with a deletion at the same sequence number, so the older versions below it stay hidden.</li>
+        <li><strong>Snapshots aren't a shield.</strong> If a filter removes or changes a value that an open snapshot can see, what the snapshot reads changes from then on.</li>
+        <li><strong>Range deletes.</strong> Your range deletes go to <code>filter_range_delete</code>, which keeps them by default, and <code>Change</code> counts as <code>Keep</code> there. Removing a range delete brings back every value it covered that compaction hasn't dropped yet.</li>
+      </ul>
+
+      <h2 id="ttl">Expiring values with TTL</h2>
+      <p><a href="https://docs.rs/regolith/latest/regolith/struct.DbWithTtl.html"><code>DbWithTtl</code></a> wraps a <code>Db</code> and gives every value a lifetime in seconds. Once more than <code>ttl_seconds</code> have passed since a value was written, it reads as absent, and compaction removes it from disk.</p>
+
+      <figure class="code"><figcaption>src/main.rs</figcaption><pre><code class="language-rust">use regolith::{DbWithTtl, Options};
+
+fn main() -&gt; regolith::Result&lt;()&gt; {
+    // Scratch state lives for one hour.
+    let db = DbWithTtl::open("scratch", Options::default(), 3600)?;
+    db.put(b"task/7/plan", b"draft plan")?;
+    assert_eq!(db.get(b"task/7/plan")?, Some(b"draft plan".to_vec()));
+    Ok(())
+}</code></pre></figure>
+
+      <p>Each stored value carries a 13-byte suffix: the bytes <code>RTTL</code>, a format version and the write time as a big-endian <code>u64</code> of Unix seconds. <code>get</code>, <code>get_slice</code> and <code>scan</code> strip the suffix and skip anything that has expired, and <code>open</code> installs a <a href="https://docs.rs/regolith/latest/regolith/struct.TtlCompactionFilter.html"><code>TtlCompactionFilter</code></a> that drops expired values as compaction comes across them.</p>
+      <ul>
+        <li><strong>The wrapper covers</strong> <code>put</code>, <code>get</code>, <code>get_slice</code>, <code>delete</code>, <code>delete_range</code>, <code>scan</code>, <code>write</code>, <code>compact_range</code> and <code>close</code>. A <code>write</code> stamps each put and each merge operand in it with the same time.</li>
+        <li><strong>Everything else goes through <code>inner()</code>.</strong> Values you read there still carry the suffix, which <a href="https://docs.rs/regolith/latest/regolith/fn.strip_timestamp.html"><code>strip_timestamp</code></a> removes.</li>
+        <li><strong>A TTL of 0 never expires,</strong> but the suffix is still written.</li>
+        <li><strong>You need a wall clock.</strong> Opening on an <code>Env</code> that has none returns <code>Error::InvalidArgument</code> rather than stamping every value with the epoch.</li>
+        <li><strong>Your filter keeps running.</strong> A <code>CompactionFilter</code> set in the options runs behind the TTL filter and sees values with the suffix already stripped. Expired values are removed without consulting it.</li>
+        <li><strong>Merges expire per write.</strong> A put and each merge operand expire by their own write time. A merged key keeps every write from the last <code>ttl_seconds</code> separate and folds them with <code>full_merge</code> on each read, so <code>partial_merge</code> is never called.</li>
+      </ul>
+
+      <h2 id="allocate">Counters without conflicts</h2>
+      <p><a href="https://docs.rs/regolith/latest/regolith/struct.Db.html#method.allocate"><code>Db::allocate(key, n)</code></a> reserves <code>n</code> consecutive values from a <code>u64</code> counter and returns them as a <code>Range&lt;u64&gt;</code>. This lets many workers draw unique ids with no read-modify-write and no conflict.</p>
+
+      <figure class="code"><figcaption>src/main.rs</figcaption><pre><code class="language-rust">use regolith::{Db, Options};
+
+fn main() -&gt; regolith::Result&lt;()&gt; {
+    let db = Db::open("ids", Options::default())?;
+
+    // Ranges follow one another: no value comes back twice.
+    assert_eq!(db.allocate(b"next-id", 3)?, 1..4);
+    assert_eq!(db.allocate(b"next-id", 2)?, 4..6);
+    // Asking for nothing reserves nothing.
+    assert_eq!(db.allocate(b"next-id", 0)?, 6..6);
+    // Each key is a counter of its own.
+    assert_eq!(db.allocate(b"other", 1)?, 1..2);
+    Ok(())
+}</code></pre></figure>
+
+      <ul>
+        <li><strong>Never a conflict.</strong> The reservation happens in the commit pipeline, outside any transaction, so concurrent callers all succeed and no transaction fails because of one.</li>
+        <li><strong>Unique across crashes.</strong> A commit that uses a value is never durable without its reservation, so after a crash, no value used by a surviving commit is handed out again. A value you only passed to the outside world, without any committed write using it, can come back after a crash.</li>
+        <li><strong>Gaps are allowed.</strong> If the code that reserved a value never commits a use of it (an aborted transaction, say), that value is skipped for good.</li>
+        <li><strong>Leave the counter key to <code>allocate</code>.</strong> It holds the last value reserved, as 8 big-endian bytes in the default family, and a key holding anything else is refused with <code>Error::InvalidArgument</code>. Don't write to it any other way, because Regolith can't tell.</li>
+        <li><strong>Allocating without waiting.</strong> <code>Db::allocate_nowait(queue, key, n)</code> returns <code>Error::WouldBlock</code> instead of waiting; see <a href="non-blocking.html">Calls that never block</a>.</li>
+      </ul>
+
+      <h2 id="logs">Commit-ordered logs</h2>
+      <p>A commit-ordered log is a run of entries numbered 1, 2, 3, and so on, in the order their transactions commit, with no holes. You add an entry with <a href="https://docs.rs/regolith/latest/regolith/struct.Transaction.html#method.append"><code>Transaction::append</code></a>, and Regolith picks its position while the commit is being ordered. A <a href="https://docs.rs/regolith/latest/regolith/trait.LogLayout.html"><code>LogLayout</code></a> that you implement tells Regolith where the log keeps its keys.</p>
+
+      <figure class="code"><figcaption>src/main.rs</figcaption><pre><code class="language-rust">use std::sync::Arc;
+
+use regolith::{LogLayout, OptimisticTransactionDb, Options, TxnOptions};
+
+struct Journal;
+
+impl LogLayout for Journal {
+    fn head_key(&amp;self) -&gt; &amp;[u8] {
+        b"journal-head"
+    }
+
+    fn entry_key(&amp;self, position: u64, out: &amp;mut Vec&lt;u8&gt;) {
+        out.extend_from_slice(b"journal/");
+        out.extend_from_slice(&amp;position.to_be_bytes());
+    }
+
+    fn max_entry_key_len(&amp;self) -&gt; usize {
+        b"journal/".len() + 8
+    }
+}
+
+fn main() -&gt; Result&lt;(), Box&lt;dyn std::error::Error&gt;&gt; {
+    let db = OptimisticTransactionDb::open("journal", Options::default())?;
+    let journal: Arc&lt;dyn LogLayout&gt; = Arc::new(Journal);
+
+    let txn = db.begin(&amp;TxnOptions::new());
+    txn.append(&amp;journal, b"tool call 1", None)?;
+    txn.append(&amp;journal, b"tool call 2", Some(b"call/2"))?;
+    txn.commit()?;
+    Ok(())
+}</code></pre></figure>
+
+      <ul>
+        <li><strong>Three kinds of key.</strong> The head key holds the newest position as 8 big-endian bytes, and each position has its own entry key. Each <code>append</code> can also name an optional once key, which records the position its entry got. All three are written by the commit that numbers the entry.</li>
+        <li><strong>Never a conflict.</strong> An append isn't validated and takes no lock, so two transactions that append to one log and touch nothing else in common both commit.</li>
+        <li><strong>At most once.</strong> Of all appends sharing a once key, only the first to commit writes an entry, so a retry with the same once key adds nothing.</li>
+        <li><strong>Read with a snapshot.</strong> In a snapshot, read the head key and then the entries up to it. Every one of them is there unless a commit truncated it with <code>Transaction::truncate_log</code>.</li>
+        <li><strong>Treat the layout as a contract.</strong> Its methods run inside the commit's ordered step, so they must be quick, pure and deterministic, with no I/O, no panic and no call into the database, and they must give the same answer for the life of the database. Nothing but appends and truncates may write the log's keys.</li>
+        <li><strong>Durability follows the database.</strong> Under <code>DurabilityMode::Eventual</code>, a crash can lose committed appends, and their positions then go to later entries. If a consumer outside the database records positions, use <code>Immediate</code> (see <a href="durability.html">Durability and recovery</a>).</li>
+      </ul>
+    </article>
+    <nav class="pager" aria-label="Chapters"></nav>
+  </main>
+  <aside class="toc" aria-label="On this page"></aside>
+</div>
+<footer class="foot">
+  <div class="foot__meta">
+    <a class="wordmark" href="../"><svg width="18" height="18" viewBox="0 0 32 32" aria-hidden="true"><rect x="2" y="6" width="28" height="4" rx="2" fill="currentColor"/><rect x="2" y="14" width="19" height="4" rx="2" fill="currentColor" opacity="0.62"/><rect x="2" y="22" width="12" height="4" rx="2" fill="currentColor" opacity="0.34"/></svg>Regolith</a>
+    <div class="foot__links">
+      <a href="../">home</a>
+      <a href="./">docs</a>
+      <a href="https://docs.rs/regolith">api</a>
+      <a href="../perf.html">perf</a>
+      <a href="https://github.com/sourcenetwork/regolith">source</a>
+      <a href="https://crates.io/crates/regolith">crates.io</a>
+      <a href="https://source.network">source.network</a>
+    </div>
+    <span class="foot__note">Apache-2.0 or MIT &middot; pre-1.0</span>
+  </div>
+</footer>
+</body>
+</html>

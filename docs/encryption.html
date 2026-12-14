@@ -1,0 +1,216 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>Encryption at rest: Regolith Docs</title>
+<meta name="description" content="Tables, logs and manifests sealed frame by frame, under keys from a provider you own.">
+<meta property="og:title" content="Encryption at rest: Regolith Docs">
+<meta property="og:description" content="Tables, logs and manifests sealed frame by frame, under keys from a provider you own.">
+<meta property="og:type" content="article">
+<meta property="og:url" content="https://sourcenetwork.github.io/regolith/docs/encryption.html">
+<meta property="og:image" content="https://github.com/sourcenetwork/regolith/raw/main/art/regolith_banner_2048x512.png">
+<link rel="canonical" href="https://sourcenetwork.github.io/regolith/docs/encryption.html">
+<meta name="theme-color" content="#050705">
+<meta name="color-scheme" content="dark">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%23050705'/%3E%3Crect x='6' y='8' width='20' height='3.4' rx='1.7' fill='%2339e265'/%3E%3Crect x='6' y='14.3' width='14' height='3.4' rx='1.7' fill='%2306b250'/%3E%3Crect x='6' y='20.6' width='9' height='3.4' rx='1.7' fill='%230a5629'/%3E%3C/svg%3E">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Funnel+Display:wght@400;500&family=Inter:wght@300;400;500&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="docs.css">
+<script src="docs.js" defer></script>
+</head>
+<body>
+<a class="skip" href="#content">Skip to content</a>
+<header class="bar">
+  <button class="menu-btn" type="button" aria-label="Chapters" aria-controls="side" aria-expanded="false"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M4 6h16M4 12h16M4 18h16"/></svg></button>
+  <a class="wordmark" href="../">
+    <svg width="20" height="20" viewBox="0 0 32 32" aria-hidden="true"><rect x="2" y="6" width="28" height="4" rx="2" fill="currentColor"/><rect x="2" y="14" width="19" height="4" rx="2" fill="currentColor" opacity="0.62"/><rect x="2" y="22" width="12" height="4" rx="2" fill="currentColor" opacity="0.34"/></svg>
+    Regolith<span class="wordmark__tag">docs</span>
+  </a>
+  <nav class="bar__links" aria-label="Main">
+    <a href="../#features">Features</a>
+    <a href="../#usage">Usage</a>
+    <a href="../perf.html">Performance</a>
+    <a href="./" aria-current="page">Docs</a>
+    <a href="https://docs.rs/regolith">API</a>
+  </nav>
+  <div class="bar__end">
+    <button class="search-btn" type="button" data-search aria-label="Search the docs"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg><span class="search-btn__label">Search</span><kbd><span data-mod>Ctrl</span> K</kbd></button>
+    <a class="bar__cta" href="https://github.com/sourcenetwork/regolith">GitHub</a>
+  </div>
+</header>
+<div class="docs">
+  <nav class="side" id="side" aria-label="Chapters"></nav>
+  <main class="main" id="content">
+    <article class="article">
+      <p class="eyebrow"></p>
+      <h1>Encryption at rest</h1>
+      <p class="lede">Tables, logs and manifests sealed frame by frame, under keys from a provider you own.</p>
+      <aside class="why">
+        <p class="why__title">Why it matters for agents</p>
+        <p>An agent holds user context, credentials and intermediate results, and it's as likely to run on a laptop, a phone, a browser tab or a shared host as on a managed server. Tools built for people tend to leave encryption to a disk layer an operator set up, or to a server the data has to travel to. Regolith seals every frame inside the engine, under keys your own code hands it, so the files stay protected wherever the agent happens to run.</p>
+      </aside>
+
+      <h2 id="turn-on">Turning it on</h2>
+      <p>Encryption starts when you pass a <a href="https://docs.rs/regolith/latest/regolith/trait.KeyProvider.html"><code>KeyProvider</code></a> to <code>Options::key_provider</code>. Leave it out and nothing gets encrypted, so you pay nothing for the feature.</p>
+
+      <figure class="code"><figcaption>src/main.rs</figcaption><pre><code class="language-rust">use std::sync::Arc;
+
+use regolith::{Db, KeyId, KeyMaterial, KeyProvider, Options};
+
+struct Keys(Vec&lt;(KeyId, [u8; 32])&gt;);
+
+impl KeyProvider for Keys {
+    // The newest key seals new files.
+    fn current(&amp;self) -&gt; KeyId {
+        self.0.last().map_or(KeyId(0), |(newest, _)| *newest)
+    }
+
+    fn key(&amp;self, id: KeyId) -&gt; Option&lt;KeyMaterial&gt; {
+        let (_, bytes) = self.0.iter().find(|(held, _)| *held == id)?;
+        Some(KeyMaterial::new(*bytes))
+    }
+}
+
+fn main() -&gt; regolith::Result&lt;()&gt; {
+    // A real provider loads its keys from a key store before the open.
+    let keys = Keys(vec![(KeyId(1), [7; 32])]);
+    let db = Db::open("sealed", Options::default().key_provider(Arc::new(keys)))?;
+    db.put(b"k", b"sealed under key 1")?;
+    Ok(())
+}</code></pre></figure>
+
+      <p>If you build tables with an <a href="https://docs.rs/regolith/latest/regolith/struct.SstFileWriter.html"><code>SstFileWriter</code></a> using these options, the same provider seals them too.</p>
+
+      <h2 id="provider">The key provider</h2>
+      <p>A provider answers two questions: which key seals new files, and which bytes belong to a given key id.</p>
+      <div class="table"><table>
+        <thead><tr><th>Item</th><th>What it is</th></tr></thead>
+        <tbody>
+          <tr><td><code>KeyProvider::current()</code></td><td>The <code>KeyId</code> that seals new files and manifest batches. Regolith asks for it every time it creates a file or writes a manifest batch.</td></tr>
+          <tr><td><code>KeyProvider::key(id)</code></td><td>The key that <code>id</code> names, or <code>None</code>. Regolith asks once per id and keeps what it derives until the database drops.</td></tr>
+          <tr><td><a href="https://docs.rs/regolith/latest/regolith/struct.KeyId.html"><code>KeyId(u32)</code></a></td><td>The name of a key. Files record the id, never the key.</td></tr>
+          <tr><td><a href="https://docs.rs/regolith/latest/regolith/struct.KeyMaterial.html"><code>KeyMaterial::new([u8; 32])</code></a></td><td>A 256-bit key, wiped from memory when it drops. <code>Debug</code> never prints the bytes.</td></tr>
+        </tbody>
+      </table></div>
+      <ul>
+        <li><strong>Answer from memory.</strong> Both methods are synchronous, and any thread that creates or opens a file may call them: a committing thread when the log rotates, the flush and compaction threads, or the thread opening the database. Don't let them block, panic or call back into the database.</li>
+        <li><strong>An id is forever.</strong> Keep each id pointing at the same bytes for as long as some file still names it. Put different bytes under an id that's in use and every frame sealed with the old bytes fails to decrypt, which looks exactly like corruption.</li>
+        <li><strong><code>current</code> must be one you provide.</strong> If it isn't, the open fails with <code>Error::UnknownKey</code>, and so does any later write that needs a new file.</li>
+        <li><strong>Wipe your own copy.</strong> <code>KeyMaterial</code> wipes the copy it holds, and Regolith wipes the key schedule it derives when the database drops. Any copy your provider keeps is yours to clear.</li>
+      </ul>
+
+      <h2 id="sealed">What is sealed</h2>
+      <p>Regolith seals every frame it writes with AES-256-GCM-SIV (RFC 8452), using a fresh random 96-bit nonce from the operating system for each one.</p>
+      <div class="table"><table>
+        <thead><tr><th>File</th><th>Sealed</th><th>Records the key id in</th></tr></thead>
+        <tbody>
+          <tr><td>Tables</td><td>Each data, index and filter block, and the footer</td><td>the footer</td></tr>
+          <tr><td>Write-ahead log</td><td>The stamp and each record</td><td>the stamp</td></tr>
+          <tr><td>Manifest</td><td>The stamp and each edit batch</td><td>each batch</td></tr>
+          <tr><td>Backups</td><td>Each backup's metadata</td><td>the metadata</td></tr>
+        </tbody>
+      </table></div>
+      <ul>
+        <li><strong>One block, one decrypt.</strong> A random read of a table still opens exactly one block, so it costs one decrypt.</li>
+        <li><strong>A bad tag counts as a bad checksum.</strong> In tables, the tag takes the place of the checksum. In the log, it takes the place of the payload check, but each header keeps its own keyless check so replay can still find records after damage. A record whose tag fails is judged by the same crash-or-damage rule as one whose check fails (see <a href="durability.html">Durability and recovery</a>). Manifest batches keep their checksum and check it first. That's how Regolith tells a torn batch, which it drops, from a whole batch under the wrong key, which it refuses.</li>
+        <li><strong>The log stamp is durable first.</strong> When Regolith creates a log, it seals the stamp under the log's key and makes it durable right away. A wrong key then fails on the stamp and the open is refused, rather than the log reading as a torn tail.</li>
+        <li><strong>Values are plain inside the engine.</strong> The memtable, the block cache and your merge operator all see the bytes you wrote, so merges, byte comparisons, appends and allocations work just as they do without encryption.</li>
+      </ul>
+
+      <h3 id="nonces">Why the nonces are random</h3>
+      <p>A nonce derived from a frame's position would repeat in several ordinary situations. The engine rewrites offsets, truncating a failed group and writing the next one in its place, and it can reuse file ids after a crash. On top of that, a checkpoint or a restored backup is a second database, writing the same ids under the same keys. With random nonces, the chance of a repeat among n frames under one key is at most n<sup>2</sup> / 2<sup>97</sup>, and a new key starts the count again. Even if two frames do draw the same nonce, GCM-SIV is misuse resistant: all they reveal is whether the two frames were identical.</p>
+
+      <h2 id="rotation">Rotating keys</h2>
+      <p>Every sealed file names its key, so rotating keys only means changing what <code>current</code> returns. New tables, new manifest batches and the next log (started at the next memtable switch) use the new key. Anything already written stays readable as long as your provider still has the key it names.</p>
+      <p>To retire an old key, run a manual compaction. On an encrypted database, <a href="https://docs.rs/regolith/latest/regolith/struct.Db.html#method.compact_range"><code>Db::compact_range</code></a> over any range does more than compact that range. It also rewrites every table that isn't sealed under the current key, the active log, and the manifest if any batch in it uses another key.</p>
+
+      <figure class="code"><figcaption>src/main.rs</figcaption><pre><code class="language-rust"># use std::sync::Arc;
+#
+# use regolith::{Db, KeyId, KeyMaterial, KeyProvider, Options};
+#
+# struct Keys(Vec&lt;(KeyId, [u8; 32])&gt;);
+#
+# impl KeyProvider for Keys {
+#     fn current(&amp;self) -&gt; KeyId {
+#         self.0.last().map_or(KeyId(0), |(newest, _)| *newest)
+#     }
+#
+#     fn key(&amp;self, id: KeyId) -&gt; Option&lt;KeyMaterial&gt; {
+#         let (_, bytes) = self.0.iter().find(|(held, _)| *held == id)?;
+#         Some(KeyMaterial::new(*bytes))
+#     }
+# }
+#
+# fn main() -&gt; regolith::Result&lt;()&gt; {
+#     {
+#         let old = Keys(vec![(KeyId(1), [7; 32])]);
+#         let db = Db::open("sealed", Options::default().key_provider(Arc::new(old)))?;
+#         db.put(b"k", b"sealed under key 1")?;
+#     }
+// Key 2 is now current; key 1 stays for what it sealed.
+let keys = Keys(vec![(KeyId(1), [7; 32]), (KeyId(2), [9; 32])]);
+let db = Db::open("sealed", Options::default().key_provider(Arc::new(keys)))?;
+assert_eq!(db.get(b"k")?.as_deref(), Some(&amp;b"sealed under key 1"[..]));
+
+// Rewrite everything under key 2. After this, the provider may drop key 1.
+db.compact_range(None, None).wait()?;
+# Ok(())
+# }</code></pre></figure>
+
+      <ul>
+        <li><strong>Encrypting an existing database.</strong> You can open a database written without encryption with a provider, and from then on every file it writes is sealed. The first read-write open rewrites the manifest, recovery rewrites the replayed log, and compaction re-seals tables as it rewrites them. Compaction may never get to cold data, though, so run <code>compact_range</code> once if you want nothing left in plaintext.</li>
+        <li><strong>Ingesting tables.</strong> If a table is sealed under any key the provider has, <code>Db::ingest_external_files</code> installs it as it is. A plaintext table gets sealed under the current key on its way in. To skip that rewrite, build your tables with <code>SstFileWriter</code> under the same provider.</li>
+      </ul>
+
+      <h2 id="refusals">When an open is refused</h2>
+      <p>Regolith never mistakes a missing key for an empty or damaged database: it refuses, with one of the errors below.</p>
+      <div class="table"><table>
+        <thead><tr><th>Situation</th><th>Error</th></tr></thead>
+        <tbody>
+          <tr><td>Opened without a provider</td><td><code>Error::KeyProviderRequired</code></td></tr>
+          <tr><td>A file names a key the provider doesn't have</td><td><code>Error::UnknownKey { id }</code></td></tr>
+          <tr><td>The provider's current key is one it doesn't have</td><td><code>Error::UnknownKey { id }</code></td></tr>
+        </tbody>
+      </table></div>
+      <p>The <a href="errors.html">Errors</a> chapter covers both, as does the API page for <a href="https://docs.rs/regolith/latest/regolith/enum.Error.html"><code>Error</code></a>.</p>
+
+      <h2 id="backups">Backups and checkpoints</h2>
+      <p><a href="https://docs.rs/regolith/latest/regolith/struct.BackupEngine.html"><code>BackupEngine</code></a> copies sealed tables byte for byte. It seals each backup's own metadata through the database's provider, under the current key. Each table's content id and size are left readable, since the file names and sizes in the backup directory show them anyway. That way you can list and delete backups without a key.</p>
+      <ul>
+        <li><strong>Restoring asks for a provider.</strong> <code>BackupEngine::restore(backup_id, target_dir, key_provider)</code> takes an <code>Option&lt;Arc&lt;dyn KeyProvider&gt;&gt;</code>, which is the provider you'll open the restored database with.</li>
+        <li><strong>It refuses before writing.</strong> If the backup is sealed and you pass no provider, if a key is missing, or if the metadata doesn't verify under the key it names, the restore refuses before it writes anything to the target.</li>
+        <li><strong>The restored manifest uses the current key.</strong> That holds whatever key the backup was taken under.</li>
+        <li><strong>Plain stays plain.</strong> If the database has no provider, its backups stay plaintext.</li>
+      </ul>
+      <p><a href="backups.html">Backups and checkpoints</a> has the full guide to taking backups, restoring them and making checkpoints.</p>
+
+      <h2 id="limits">What it doesn't hide</h2>
+      <ul>
+        <li><strong>Shapes are visible.</strong> Anyone who can read the disk can see how big each file is, how many frames it holds and how large they are, and which key id sealed it.</li>
+        <li><strong>Whole-file replacement is out of scope.</strong> Each frame is authenticated and bound to its file and position. But a database opened with a provider still reads files written before encryption was turned on, so this doesn't protect you from an attacker who can swap whole files for unsealed ones, or for older sealed ones.</li>
+        <li><strong>Keys are yours.</strong> Storing keys, deciding who may read them and holding on to every key a file still names is all up to your provider.</li>
+      </ul>
+    </article>
+    <nav class="pager" aria-label="Chapters"></nav>
+  </main>
+  <aside class="toc" aria-label="On this page"></aside>
+</div>
+<footer class="foot">
+  <div class="foot__meta">
+    <a class="wordmark" href="../"><svg width="18" height="18" viewBox="0 0 32 32" aria-hidden="true"><rect x="2" y="6" width="28" height="4" rx="2" fill="currentColor"/><rect x="2" y="14" width="19" height="4" rx="2" fill="currentColor" opacity="0.62"/><rect x="2" y="22" width="12" height="4" rx="2" fill="currentColor" opacity="0.34"/></svg>Regolith</a>
+    <div class="foot__links">
+      <a href="../">home</a>
+      <a href="./">docs</a>
+      <a href="https://docs.rs/regolith">api</a>
+      <a href="../perf.html">perf</a>
+      <a href="https://github.com/sourcenetwork/regolith">source</a>
+      <a href="https://crates.io/crates/regolith">crates.io</a>
+      <a href="https://source.network">source.network</a>
+    </div>
+    <span class="foot__note">Apache-2.0 or MIT &middot; pre-1.0</span>
+  </div>
+</footer>
+</body>
+</html>

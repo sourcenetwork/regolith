@@ -1,0 +1,251 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>Platforms: Regolith Docs</title>
+<meta name="description" content="Servers, browsers, WASI and small devices: one engine, the same files.">
+<meta property="og:title" content="Platforms: Regolith Docs">
+<meta property="og:description" content="Servers, browsers, WASI and small devices: one engine, the same files.">
+<meta property="og:type" content="article">
+<meta property="og:url" content="https://sourcenetwork.github.io/regolith/docs/platforms.html">
+<meta property="og:image" content="https://github.com/sourcenetwork/regolith/raw/main/art/regolith_banner_2048x512.png">
+<link rel="canonical" href="https://sourcenetwork.github.io/regolith/docs/platforms.html">
+<meta name="theme-color" content="#050705">
+<meta name="color-scheme" content="dark">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%23050705'/%3E%3Crect x='6' y='8' width='20' height='3.4' rx='1.7' fill='%2339e265'/%3E%3Crect x='6' y='14.3' width='14' height='3.4' rx='1.7' fill='%2306b250'/%3E%3Crect x='6' y='20.6' width='9' height='3.4' rx='1.7' fill='%230a5629'/%3E%3C/svg%3E">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Funnel+Display:wght@400;500&family=Inter:wght@300;400;500&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="docs.css">
+<script src="docs.js" defer></script>
+</head>
+<body>
+<a class="skip" href="#content">Skip to content</a>
+<header class="bar">
+  <button class="menu-btn" type="button" aria-label="Chapters" aria-controls="side" aria-expanded="false"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M4 6h16M4 12h16M4 18h16"/></svg></button>
+  <a class="wordmark" href="../">
+    <svg width="20" height="20" viewBox="0 0 32 32" aria-hidden="true"><rect x="2" y="6" width="28" height="4" rx="2" fill="currentColor"/><rect x="2" y="14" width="19" height="4" rx="2" fill="currentColor" opacity="0.62"/><rect x="2" y="22" width="12" height="4" rx="2" fill="currentColor" opacity="0.34"/></svg>
+    Regolith<span class="wordmark__tag">docs</span>
+  </a>
+  <nav class="bar__links" aria-label="Main">
+    <a href="../#features">Features</a>
+    <a href="../#usage">Usage</a>
+    <a href="../perf.html">Performance</a>
+    <a href="./" aria-current="page">Docs</a>
+    <a href="https://docs.rs/regolith">API</a>
+  </nav>
+  <div class="bar__end">
+    <button class="search-btn" type="button" data-search aria-label="Search the docs"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg><span class="search-btn__label">Search</span><kbd><span data-mod>Ctrl</span> K</kbd></button>
+    <a class="bar__cta" href="https://github.com/sourcenetwork/regolith">GitHub</a>
+  </div>
+</header>
+<div class="docs">
+  <nav class="side" id="side" aria-label="Chapters"></nav>
+  <main class="main" id="content">
+    <article class="article">
+      <p class="eyebrow"></p>
+      <h1>Platforms</h1>
+      <p class="lede">One engine runs on servers, under WASI, in a browser tab and on small Linux boards, and writes the same files on each.</p>
+      <aside class="why">
+        <p class="why__title">Why it matters for agents</p>
+        <p>Agents run where the work is: on a server, in a browser tab, in a sandboxed wasm host or on a device at the edge. Data tools built for people usually put a server in the middle. A tab or a device can't reach that server offline, and a sandbox may not allow the call in the first place. Regolith is a pure Rust library with no C toolchain. It reaches the host through a single trait, and where there are no other threads, it runs compaction on the calling thread.</p>
+      </aside>
+
+      <h2 id="targets">Targets</h2>
+      <div class="table"><table>
+        <thead><tr><th>Target</th><th>Start from</th><th>Environment</th><th>Compaction</th></tr></thead>
+        <tbody>
+          <tr><td>Linux, macOS (x86_64, aarch64)</td><td><code>Options::default()</code></td><td><code>StdEnv</code></td><td>Background worker</td></tr>
+          <tr><td><code>wasm32-wasip1</code></td><td><code>Options::wasm()</code></td><td><code>WasiEnv</code>, chosen for you</td><td>Calling thread</td></tr>
+          <tr><td><code>wasm32-unknown-unknown</code> (browser)</td><td><code>Options::wasm()</code></td><td><code>OpfsEnv</code>, mounted by you</td><td>Calling thread</td></tr>
+          <tr><td>Linux-class boards with <code>std</code></td><td><code>Options::embedded()</code></td><td><code>StdEnv</code></td><td>Calling thread (set a worker if a core is spare)</td></tr>
+          <tr><td>Anywhere, in memory only</td><td><code>Options::memory()</code></td><td><code>MemEnv</code></td><td>Calling thread</td></tr>
+        </tbody>
+      </table></div>
+      <p>The presets are plain <a href="https://docs.rs/regolith/latest/regolith/struct.Options.html"><code>Options</code></a> values with no target-only fields, so any of them builds and opens on any host. Each one sizes the write buffer, block cache, tables and stall thresholds for its target. Its docs.rs entry lists every value, and you can adjust any of them through the usual builder methods.</p>
+
+      <h2 id="env">The Env trait</h2>
+      <p>The engine never makes a filesystem or thread call of its own. Everything that touches the host goes through the <a href="https://docs.rs/regolith/latest/regolith/env/trait.Env.html"><code>Env</code></a> you set on <code>Options::env</code>. That covers directories, positional reads, writes, the write-ahead log, rename, hard links, directory sync, the directory lock, the two clocks, thread spawn and free disk space.</p>
+
+      <figure class="code"><figcaption>src/main.rs</figcaption><pre><code class="language-rust">use std::sync::Arc;
+
+use regolith::{Db, MemEnv, Options};
+
+fn main() -&gt; regolith::Result&lt;()&gt; {
+    let env = MemEnv::new();
+    let db = Db::open("scratch", Options::memory().env(Arc::new(env.clone())))?;
+    db.put(b"k", b"v")?;
+
+    // Clones share one filesystem, so the caller can look inside it.
+    println!("{} files, {} bytes", env.file_count(), env.total_bytes());
+    Ok(())
+}</code></pre></figure>
+
+      <ul>
+        <li><strong>Shared across threads.</strong> An <code>Env</code> must be <code>Send + Sync + Debug</code>, since the compaction worker holds the same <code>Arc</code> as a writer.</li>
+        <li><strong>Paths are opaque.</strong> Regolith only ever joins names onto the directory you gave it, so a backend with a flat namespace can treat each path as a key.</li>
+        <li><strong>Streaming directory walks.</strong> <code>read_dir</code> must hand back a bounded batch at a time, never the whole listing.</li>
+        <li><strong>Override <code>open_log</code>.</strong> The default write-ahead log puts every log write behind one lock. That's correct, but commits end up waiting on each other, and it breaks the promise that <code>IoQueue::poll</code> never waits on another thread. Every environment in the crate overrides it, and if yours can write at an offset, it should too.</li>
+        <li><strong>The cached read path never reaches it.</strong> A block-cache hit returns before any file is touched, so the <code>Env</code> never sees it.</li>
+      </ul>
+
+      <h2 id="backends">The backends</h2>
+
+      <h3 id="std-env">StdEnv</h3>
+      <p><a href="https://docs.rs/regolith/latest/regolith/struct.StdEnv.html"><code>StdEnv</code></a> is the default. It's built on <code>std::fs</code>, <code>std::thread</code> and <code>std::time</code>, with positional reads and log writes at an offset. <code>regolith::env::std_env()</code> returns the right environment for the target, so if you never name one, you get <code>WasiEnv</code> under WASI.</p>
+
+      <h3 id="wasi-env">WasiEnv</h3>
+      <p>Under <code>wasm32-wasip1</code> and <code>wasm32-wasip2</code>, <code>std::fs</code> works once the host preopens a directory for the module (<code>wasmtime run --dir=HOSTDIR::/data</code>). <code>WasiEnv</code> runs on real files by delegating to <code>StdEnv</code>, and it differs only where the platform does. There are no threads (<code>spawn</code> fails with a message that says so), no directory sync, no file lock and no page-cache hint. It's exported only when you compile for WASI.</p>
+
+      <h3 id="mem-env">MemEnv</h3>
+      <p><a href="https://docs.rs/regolith/latest/regolith/struct.MemEnv.html"><code>MemEnv</code></a> keeps the filesystem in lock-free maps in memory, and nothing outlives the process. Its clocks only move when you move them (<code>advance_micros</code>, <code>set_clocks</code>), which keeps time-dependent tests deterministic. Because it starts no threads, <code>Options::memory()</code> sets <code>max_background_compactions(0)</code>.</p>
+
+      <h3 id="opfs-env">OpfsEnv</h3>
+      <p><code>wasm32-unknown-unknown</code> has no filesystem at all, and every <code>std::fs</code> call reports <code>Unsupported</code>. On that target, and only there, Regolith compiles <code>regolith::env::opfs::OpfsEnv</code>, which stores the database in the browser's Origin Private File System. See <a href="#browser">In the browser</a>.</p>
+
+      <h2 id="capabilities">Host capabilities</h2>
+      <p>Not every host has hard links, directory sync, cross-process locks or threads. Each backend reports what it has through <a href="https://docs.rs/regolith/latest/regolith/env/struct.Capabilities.html"><code>Capabilities</code></a>, and <code>Db::capabilities()</code> passes that on to you, so the database never claims a guarantee it isn't giving.</p>
+
+      <figure class="code"><figcaption>src/main.rs</figcaption><pre><code class="language-rust"># use regolith::{Db, Options};
+#
+# fn main() -&gt; regolith::Result&lt;()&gt; {
+# let db = Db::open("scratch", Options::memory())?;
+let caps = db.capabilities();
+if !caps.durable_sync {
+    // A sync here does not make bytes durable: treat every write as volatile.
+}
+if !caps.sync_dir {
+    // File contents survive a crash, but a create, rename or unlink may not.
+}
+# Ok(())
+# }</code></pre></figure>
+
+      <div class="table"><table>
+        <thead><tr><th>Flag</th><th>StdEnv (Linux, macOS)</th><th>WasiEnv</th><th>MemEnv</th><th>OPFS, worker</th><th>OPFS, main thread</th></tr></thead>
+        <tbody>
+          <tr><td><code>hard_link</code></td><td>yes</td><td>yes</td><td>no</td><td>no</td><td>no</td></tr>
+          <tr><td><code>sync_dir</code></td><td>yes</td><td>no</td><td>no</td><td>yes</td><td>no</td></tr>
+          <tr><td><code>atomic_rename</code></td><td>yes</td><td>yes</td><td>yes</td><td>yes</td><td>yes</td></tr>
+          <tr><td><code>file_lock</code></td><td>yes</td><td>no</td><td>no</td><td>no</td><td>no</td></tr>
+          <tr><td><code>threads</code></td><td>yes</td><td>no</td><td>no</td><td>no</td><td>no</td></tr>
+          <tr><td><code>durable_sync</code></td><td>yes</td><td>yes</td><td>no</td><td>yes</td><td>no</td></tr>
+        </tbody>
+      </table></div>
+      <ul>
+        <li><strong>No hard links.</strong> <a href="backups.html">Checkpoints</a> copy the bytes instead of linking them.</li>
+        <li><strong>No file lock.</strong> Nothing keeps a second process out. Every environment still refuses a second <code>Db</code> on the same directory within one process, and on a single-process target that's the whole guarantee.</li>
+        <li><strong>No threads.</strong> If you ask for a compaction worker, <code>Options::validate</code> fails with <code>Error::InvalidArgument</code> naming <code>max_background_compactions</code>, and so does the open.</li>
+      </ul>
+
+      <h2 id="compaction">Worker threads or inline compaction</h2>
+      <p>Regolith starts no thread besides the compaction worker, plus one log writeback thread if you turn on <code>Options::log_writeback</code> alongside a worker. <code>Options::max_background_compactions</code> sets how many workers there are. The default is <code>1</code> where the target has threads (<code>DEFAULT_MAX_BACKGROUND_COMPACTIONS</code>) and <code>0</code> on every wasm target. With more than one, compactions that don't overlap run in parallel, though L0 compactions still run one at a time.</p>
+      <p>With <code>0</code>, no thread starts, and compaction runs on whichever thread asks for it. Which thread that is depends on <code>Options::inline_compaction</code>:</p>
+      <ul>
+        <li><strong>On</strong> (the default when there's no worker). When a stall threshold stops a write, the write leaves one flush or compaction step on its thread's <a href="non-blocking.html"><code>IoQueue</code></a>, and each poll runs one step until the stall clears. A thread with no queue runs the steps inline, within a bound, and its write goes ahead once they've cleared the stall.</li>
+        <li><strong>Off.</strong> You drive compaction yourself. A stopped write returns its wait, and the wait completes once you clear the stall with <code>Db::compact_step</code> or <code>Db::flush</code>.</li>
+      </ul>
+      <figure class="code"><figcaption>src/main.rs</figcaption><pre><code class="language-rust"># use regolith::{Db, Options};
+#
+# fn main() -&gt; regolith::Result&lt;()&gt; {
+# let db = Db::open("scratch", Options::default())?;
+# db.put(b"k", b"v")?;
+use regolith::CompactionOutcome;
+
+// Drain pending compaction between agent steps, on this thread.
+loop {
+    match db.compact_step()? {
+        CompactionOutcome::DidWork =&gt; continue,
+        CompactionOutcome::Contended =&gt; std::thread::yield_now(),
+        CompactionOutcome::Idle =&gt; break,
+    }
+}
+# Ok(())
+# }</code></pre></figure>
+      <p>Neither mode needs an async runtime. Jobs like <code>compact_range</code>, <code>checkpoint</code> and <code>ingest_external_files</code> run on the worker if there is one. Otherwise they run on the caller's queue, or inline when there's no queue.</p>
+
+      <h2 id="browser">In the browser</h2>
+      <p>First mount OPFS, then open the database at the path the mount gives you. <code>Options::wasm()</code> can't do the mount for you, because mounting is async.</p>
+      <figure class="code" data-target="wasm32-unknown-unknown"><figcaption>src/lib.rs (wasm32-unknown-unknown)</figcaption><pre><code class="language-rust"># async fn run() -&gt; regolith::Result&lt;()&gt; {
+use regolith::env::opfs::{OpfsEnv, OpfsOptions};
+use regolith::{Db, Options};
+
+let env = OpfsEnv::mount("agent-memory", OpfsOptions::default()).await?;
+let db = Db::open(env.db_path(), Options::wasm().env(env.as_env()))?;
+
+db.put(b"k", b"v")?;
+db.close()?;
+// Main-thread (mirror) mode only: close cannot await, so the host persists.
+env.persist().await?;
+# Ok(())
+# }
+#
+# fn main() {
+#     let _ = run;
+# }</code></pre></figure>
+      <p>Since the same module can run in a Worker or on the main thread, the mount checks where it's running and picks one of two modes (<code>env.mode()</code> tells you which):</p>
+      <div class="table"><table>
+        <thead><tr><th>Mode</th><th>Where</th><th>How it stores</th><th>Durable</th></tr></thead>
+        <tbody>
+          <tr><td><code>OpfsMode::Sah</code></td><td>Web Worker</td><td>A pool of synchronous access handles, served straight from storage</td><td>At each sync</td></tr>
+          <tr><td><code>OpfsMode::Mirror</code></td><td>Main thread</td><td>The whole database in linear memory, written back whole-file</td><td>Only once <code>persist()</code> resolves</td></tr>
+        </tbody>
+      </table></div>
+      <ul>
+        <li><strong><code>OpfsOptions</code>.</strong> In worker mode, the mount opens <code>initial_slots</code> handles (default 64), and <code>grow_pool</code> adds more. <code>max_resident_bytes</code> (default 32 MiB) caps the mirror, because wasm linear memory is never given back to the host. <code>force_mode</code> pins a mode, but forcing <code>Sah</code> anywhere other than a worker fails at mount with <code>OpfsError::SyncHandlesUnavailable</code>.</li>
+        <li><strong>Use <code>db_path()</code>.</strong> Regolith records the paths it's given, so a database written under one path won't show up under another.</li>
+        <li><strong>Watch the mirror.</strong> <code>pending_bytes()</code> tells you how much isn't persisted yet, and <code>resident_bytes()</code> how much is held in memory.</li>
+      </ul>
+
+      <h2 id="embedded">Small devices</h2>
+      <p><code>Options::embedded()</code> is meant for Linux-class boards with <code>std</code>. It sets a 256 KiB write buffer, small tables, low stall thresholds and compaction on the calling thread. It skips the block cache, since the board's page cache absorbs re-reads, and it gives a page-cache hint so compaction doesn't evict hot pages. If your board has a spare core, set <code>max_background_compactions(1)</code>.</p>
+      <p><code>Options::wasm()</code> differs from it on purpose. A wasm module has no page cache, so this preset keeps a 1 MiB block cache with one shard. Its arena also hands memory pages back to the next memtable: linear memory only ever grows, and this keeps the growth as small as it can be.</p>
+      <div class="table"><table>
+        <thead><tr><th>Tier</th><th>Example targets</th><th>State</th></tr></thead>
+        <tbody>
+          <tr><td>Server</td><td><code>x86_64-unknown-linux-gnu</code>, <code>aarch64-unknown-linux-gnu</code></td><td>Supported</td></tr>
+          <tr><td>wasm</td><td><code>wasm32-wasip1</code>, <code>wasm32-unknown-unknown</code></td><td>Supported, one thread</td></tr>
+          <tr><td>Embedded with <code>std</code></td><td><code>armv7-unknown-linux-gnueabihf</code>, <code>aarch64-unknown-linux-gnu</code>, esp-idf</td><td>Supported</td></tr>
+          <tr><td>Embedded <code>no_std</code></td><td><code>thumbv7em-none-eabi</code>, <code>thumbv6m-none-eabi</code>, <code>riscv32imac-unknown-none-elf</code></td><td>Not supported: does not build today</td></tr>
+        </tbody>
+      </table></div>
+      <ul>
+        <li><strong>Atomics everywhere.</strong> The engine's atomics are native where the target has them and fall back where it doesn't, so a server build pays nothing for the fallback.</li>
+        <li><strong>The <code>critical-section</code> feature.</strong> It forwards to the atomics fallback on cores without compare-and-swap, and your binary must also pick a <code>critical-section</code> implementation. It's one step toward <code>no_std</code>, not support for it.</li>
+        <li><strong>Measure on the target.</strong> The presets bound what Regolith reserves, not what your keys and values cost. You'll find measured figures on the <a href="../perf.html">performance page</a>.</li>
+      </ul>
+
+      <h2 id="same-files">The same files everywhere</h2>
+      <p>Tables, logs and the manifest are encoded with explicit byte orders rather than the machine's own, so the on-disk format doesn't depend on the target. A directory written by a native build opens under <code>wasm32-wasip1</code>, and one written under <code>wasm32-wasip1</code> opens natively.</p>
+      <figure class="code"><figcaption>shell</figcaption><pre><code class="language-sh">cargo run --release --example xplat_format -- --dir DIR --mode write
+wasmtime run --dir=DIR::/data target/wasm32-wasip1/release/examples/xplat_format.wasm \
+    -- --dir /data --mode verify</code></pre></figure>
+      <p><code>examples/xplat_format.rs</code> writes a fixed dataset (puts, deletes, a range delete, overwrites) with identical options on both sides, then checks every key on the other side. Any difference in format would show up as a missing key or a wrong value. <code>tools/regolith-wasm-probe</code> runs a full lifecycle (write, read, scan, compact, close, reopen, read back) on a single-threaded host and exits non-zero on any mismatch.</p>
+      <p>Each change goes through these checks in CI:</p>
+      <ul>
+        <li><strong>WASI.</strong> CI builds the probe for <code>wasm32-wasip1</code>, runs it under wasmtime with the embedded profile and publishes its linear-memory high-water mark.</li>
+        <li><strong>Browser.</strong> An OPFS round trip runs in a headless browser through <code>wasm-bindgen-test</code>.</li>
+        <li><strong>Embedded.</strong> CI checks the library, the tools and the examples for <code>aarch64-unknown-linux-gnu</code> and <code>armv7-unknown-linux-gnueabihf</code>. It also measures and publishes the memory high-water mark and the worst-case stack depth of each path.</li>
+      </ul>
+    </article>
+    <nav class="pager" aria-label="Chapters"></nav>
+  </main>
+  <aside class="toc" aria-label="On this page"></aside>
+</div>
+<footer class="foot">
+  <div class="foot__meta">
+    <a class="wordmark" href="../"><svg width="18" height="18" viewBox="0 0 32 32" aria-hidden="true"><rect x="2" y="6" width="28" height="4" rx="2" fill="currentColor"/><rect x="2" y="14" width="19" height="4" rx="2" fill="currentColor" opacity="0.62"/><rect x="2" y="22" width="12" height="4" rx="2" fill="currentColor" opacity="0.34"/></svg>Regolith</a>
+    <div class="foot__links">
+      <a href="../">home</a>
+      <a href="./">docs</a>
+      <a href="https://docs.rs/regolith">api</a>
+      <a href="../perf.html">perf</a>
+      <a href="https://github.com/sourcenetwork/regolith">source</a>
+      <a href="https://crates.io/crates/regolith">crates.io</a>
+      <a href="https://source.network">source.network</a>
+    </div>
+    <span class="foot__note">Apache-2.0 or MIT &middot; pre-1.0</span>
+  </div>
+</footer>
+</body>
+</html>

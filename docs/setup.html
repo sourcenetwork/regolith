@@ -1,0 +1,244 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>Setup: Regolith Docs</title>
+<meta name="description" content="Add the crate, open a database, write and read your first keys.">
+<meta property="og:title" content="Setup: Regolith Docs">
+<meta property="og:description" content="Add the crate, open a database, write and read your first keys.">
+<meta property="og:type" content="article">
+<meta property="og:url" content="https://sourcenetwork.github.io/regolith/docs/setup.html">
+<meta property="og:image" content="https://github.com/sourcenetwork/regolith/raw/main/art/regolith_banner_2048x512.png">
+<link rel="canonical" href="https://sourcenetwork.github.io/regolith/docs/setup.html">
+<meta name="theme-color" content="#050705">
+<meta name="color-scheme" content="dark">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%23050705'/%3E%3Crect x='6' y='8' width='20' height='3.4' rx='1.7' fill='%2339e265'/%3E%3Crect x='6' y='14.3' width='14' height='3.4' rx='1.7' fill='%2306b250'/%3E%3Crect x='6' y='20.6' width='9' height='3.4' rx='1.7' fill='%230a5629'/%3E%3C/svg%3E">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Funnel+Display:wght@400;500&family=Inter:wght@300;400;500&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="docs.css">
+<script src="docs.js" defer></script>
+</head>
+<body>
+<a class="skip" href="#content">Skip to content</a>
+<header class="bar">
+  <button class="menu-btn" type="button" aria-label="Chapters" aria-controls="side" aria-expanded="false"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M4 6h16M4 12h16M4 18h16"/></svg></button>
+  <a class="wordmark" href="../">
+    <svg width="20" height="20" viewBox="0 0 32 32" aria-hidden="true"><rect x="2" y="6" width="28" height="4" rx="2" fill="currentColor"/><rect x="2" y="14" width="19" height="4" rx="2" fill="currentColor" opacity="0.62"/><rect x="2" y="22" width="12" height="4" rx="2" fill="currentColor" opacity="0.34"/></svg>
+    Regolith<span class="wordmark__tag">docs</span>
+  </a>
+  <nav class="bar__links" aria-label="Main">
+    <a href="../#features">Features</a>
+    <a href="../#usage">Usage</a>
+    <a href="../perf.html">Performance</a>
+    <a href="./" aria-current="page">Docs</a>
+    <a href="https://docs.rs/regolith">API</a>
+  </nav>
+  <div class="bar__end">
+    <button class="search-btn" type="button" data-search aria-label="Search the docs"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg><span class="search-btn__label">Search</span><kbd><span data-mod>Ctrl</span> K</kbd></button>
+    <a class="bar__cta" href="https://github.com/sourcenetwork/regolith">GitHub</a>
+  </div>
+</header>
+<div class="docs">
+  <nav class="side" id="side" aria-label="Chapters"></nav>
+  <main class="main" id="content">
+    <article class="article">
+      <p class="eyebrow"></p>
+      <h1>Setup</h1>
+      <p class="lede">Add the crate, open a database, write and read your first keys.</p>
+      <aside class="why">
+        <p class="why__title">Why it matters for agents</p>
+        <p>An agent that needs a store shouldn't have to provision a service, open a port or install a C toolchain first. Regolith is a single Rust dependency that opens a directory, or memory, inside the agent's own process. The same few calls work on a server, in a test, in a browser and on a device.</p>
+      </aside>
+
+      <h2 id="add">Add the crate</h2>
+      <p>Regolith is published on crates.io as <code>regolith</code>, and the current release is 0.2.6.</p>
+      <figure class="code"><figcaption>Cargo.toml</figcaption><pre><code class="language-toml">[dependencies]
+regolith = "0.2"</code></pre></figure>
+      <ul>
+        <li><strong>Rust 1.99 or newer.</strong> The crate uses edition 2024, and its <code>rust-version</code> is 1.99.</li>
+        <li><strong>Pure Rust.</strong> You don't need a C or C++ toolchain, bindgen or any system library. Compression and encryption are pure Rust too.</li>
+        <li><strong>No async runtime.</strong> Calls are plain functions. Compaction runs on a background thread, or on the calling thread where there are no threads.</li>
+      </ul>
+      <p>You can turn on two optional features:</p>
+      <div class="table"><table>
+        <thead><tr><th>Feature</th><th>What it adds</th></tr></thead>
+        <tbody>
+          <tr><td><code>testing</code></td><td>The <code>regolith::testing</code> module: property checks you run in your own test suite against your own implementations of Regolith's traits. Add it under <code>[dev-dependencies]</code>. Not built for wasm.</td></tr>
+          <tr><td><code>critical-section</code></td><td>Atomics for a target with no hardware compare-and-swap, such as <code>thumbv6m-none-eabi</code>. Your binary must also depend on <code>critical-section</code> and pick a platform implementation.</td></tr>
+        </tbody>
+      </table></div>
+
+      <h2 id="open">Open a database</h2>
+      <p><a href="https://docs.rs/regolith/latest/regolith/struct.Db.html#method.open"><code>Db::open</code></a> opens the database in a directory and creates it if it doesn't exist. It takes the path and an <a href="https://docs.rs/regolith/latest/regolith/struct.Options.html"><code>Options</code></a>, and returns <code>regolith::Result&lt;Db&gt;</code>.</p>
+      <figure class="code"><figcaption>src/main.rs</figcaption><pre><code class="language-rust">use regolith::{Db, Options};
+
+fn main() -&gt; regolith::Result&lt;()&gt; {
+    let db = Db::open("my_db", Options::default())?;
+    db.put(b"hello", b"world")?;
+    db.close()
+}</code></pre></figure>
+      <ul>
+        <li><strong>One handle per directory.</strong> The directory stays locked while the database is open, so a second open of it fails, whether it comes from this process or another one.</li>
+        <li><strong>Share the handle.</strong> <code>Db</code> is <code>Send</code> and <code>Sync</code>, and every call takes <code>&amp;self</code>, so you can put it in an <code>Arc</code> and hand it to as many threads as you like.</li>
+        <li><strong>Options are checked first.</strong> An invalid combination fails before any file is touched, and <code>Options::validate</code> runs the same check on its own.</li>
+        <li><strong>A thread is started.</strong> With the default options, open starts one compaction worker. On a platform that can't start a thread, open fails with <code>Error::Io</code> of kind <code>Unsupported</code>, so set <code>max_background_compactions(0)</code> there. Every wasm target already defaults to 0.</li>
+        <li><strong>Read-only.</strong> <code>Db::open_read_only</code> replays the log, so it sees every committed write, but it never creates, rewrites or deletes anything. A write through it fails with <code>Error::ReadOnly</code>.</li>
+      </ul>
+
+      <h2 id="first-keys">Write and read keys</h2>
+      <p>Keys and values are byte slices. <code>put</code> sets a key, <code>get</code> returns a copy of its value, and <code>delete</code> removes it.</p>
+      <figure class="code"><pre><code class="language-rust"># use regolith::{Db, Options};
+#
+# fn main() -&gt; regolith::Result&lt;()&gt; {
+# let db = Db::open("my_db", Options::default())?;
+db.put(b"user:1", b"ada")?;
+assert_eq!(db.get(b"user:1")?.as_deref(), Some(&amp;b"ada"[..]));
+assert!(db.has(b"user:1")?);
+
+db.delete(b"user:1")?;
+assert_eq!(db.get(b"user:1")?, None);
+# Ok(())
+# }</code></pre></figure>
+      <p><code>get</code> returns <code>Option&lt;Vec&lt;u8&gt;&gt;</code>. If you want to read without copying, <code>get_slice</code> returns a <a href="https://docs.rs/regolith/latest/regolith/struct.DbSlice.html"><code>DbSlice</code></a>, which borrows the bytes the database already holds and derefs to <code>[u8]</code>:</p>
+      <figure class="code"><pre><code class="language-rust"># use regolith::{Db, Options};
+#
+# fn main() -&gt; regolith::Result&lt;()&gt; {
+# let db = Db::open("my_db", Options::default())?;
+# db.put(b"user:1", b"ada")?;
+if let Some(value) = db.get_slice(b"user:1")? {
+    assert_eq!(&amp;*value, b"ada");
+}
+# Ok(())
+# }</code></pre></figure>
+      <p>When several writes must land together, put them in a <a href="https://docs.rs/regolith/latest/regolith/struct.WriteBatch.html"><code>WriteBatch</code></a>, which applies all of its operations or none of them.</p>
+      <figure class="code"><pre><code class="language-rust"># use regolith::{Db, Options};
+#
+# fn main() -&gt; regolith::Result&lt;()&gt; {
+# let db = Db::open("my_db", Options::default())?;
+use regolith::WriteBatch;
+
+let mut batch = WriteBatch::new();
+batch.put(b"plan:7", b"draft");
+batch.put(b"plan:7:step:1", b"search");
+batch.delete(b"plan:6");
+db.write(batch)?;
+# Ok(())
+# }</code></pre></figure>
+      <ul>
+        <li><strong>Size limits.</strong> By default a key can be up to 8 MiB and a value up to 64 MiB (<code>max_key_size</code>, <code>max_value_size</code>).</li>
+        <li><strong>Visibility.</strong> Once a write returns <code>Ok</code>, every read that starts after it sees it.</li>
+        <li><strong>Durability.</strong> By default a write is handed to the operating system but not synced, so it survives a crash of the process but not a power cut. See <a href="durability.html">Durability and recovery</a>.</li>
+      </ul>
+      <p><a href="reads-writes.html">Reads and writes</a> covers the rest of the surface, including merges, range deletes and scans.</p>
+
+      <h3 id="stalls">When a write is stopped</h3>
+      <p>No write waits on the engine. If background work falls far enough behind (too many level 0 tables, too many memtables, or too many bytes waiting for compaction), a write applies nothing and returns <code>Error::WouldBlock</code> with a stall wait. If your program would rather wait on its own thread, wrap the call in <a href="https://docs.rs/regolith/latest/regolith/fn.through_stalls.html"><code>through_stalls</code></a>:</p>
+      <figure class="code"><pre><code class="language-rust"># use regolith::{Db, Options};
+#
+# fn main() -&gt; regolith::Result&lt;()&gt; {
+# let db = Db::open("my_db", Options::default())?;
+use regolith::through_stalls;
+
+through_stalls(|| db.put(b"key", b"value"))?;
+# Ok(())
+# }</code></pre></figure>
+      <p>A program that must not block a thread can wait on the stall through its own I/O queue instead; see <a href="non-blocking.html">Calls that never block</a>. <code>through_stalls</code> isn't available on wasm32.</p>
+
+      <h2 id="close">Close or drop</h2>
+      <p><a href="https://docs.rs/regolith/latest/regolith/struct.Db.html#method.close"><code>close</code></a> syncs the write-ahead log, ends it with a record saying it's complete, and then stops the background work. Once it returns, every write survives a power cut, whichever durability mode you use.</p>
+      <ul>
+        <li><strong>Close is optional.</strong> If you drop a database without calling <code>close</code>, the next open recovers it, just as it would after a crash.</li>
+        <li><strong>Close is repeatable.</strong> You may call it more than once. After close, every call on the handle that returns a <code>Result</code> fails with <code>Error::Closed</code>.</li>
+        <li><strong>The lock outlives close.</strong> The directory stays locked until the handle, and every snapshot, iterator and transaction made from it, have been dropped.</li>
+        <li><strong>Open transactions are aborted.</strong> A transaction that's open when <code>close</code> begins is aborted, and committing it later fails with <code>Error::Closed</code>. A transaction that had already begun to commit is left to finish.</li>
+        <li><strong>A failed sync.</strong> If the final sync fails, <code>close</code> returns the error, and the database refuses writes until you reopen it.</li>
+      </ul>
+
+      <h2 id="options">Options</h2>
+      <p>Start from a profile and chain one builder method per option; each method is named after the option it sets.</p>
+      <figure class="code"><pre><code class="language-rust"># fn main() -&gt; regolith::Result&lt;()&gt; {
+use regolith::{CompressionType, DurabilityMode, Options};
+
+let options = Options::default()
+    .write_buffer_size(64 * 1024 * 1024)
+    .block_cache_size(512 * 1024 * 1024)
+    .compression(CompressionType::Lz4)
+    .durability(DurabilityMode::Immediate);
+# regolith::Db::open("tuned", options)?;
+# Ok(())
+# }</code></pre></figure>
+      <div class="table"><table>
+        <thead><tr><th>Profile</th><th>For</th></tr></thead>
+        <tbody>
+          <tr><td><code>Options::default()</code></td><td>A server: one compaction worker, a 64 MiB memtable, a 512 MiB block cache.</td></tr>
+          <tr><td><code>Options::embedded()</code></td><td>A small device: small buffers, no block cache, no background worker, compaction run by the writers.</td></tr>
+          <tr><td><code>Options::wasm()</code></td><td>A wasm module, in a browser or under a WASI host: no background worker and a small block cache.</td></tr>
+          <tr><td><code>Options::memory()</code></td><td>A database that lives only in memory and goes with the handle. Sized from <code>embedded()</code>.</td></tr>
+        </tbody>
+      </table></div>
+      <p>Most programs only touch a handful of settings at first:</p>
+      <div class="table"><table>
+        <thead><tr><th>Setting</th><th>Default</th><th>What it does</th></tr></thead>
+        <tbody>
+          <tr><td><code>durability</code></td><td><code>Eventual</code></td><td><code>Immediate</code> syncs the log before a write returns; many concurrent writers share one sync.</td></tr>
+          <tr><td><code>write_buffer_size</code></td><td>64 MiB</td><td>How large the memtable grows before it is written to a table.</td></tr>
+          <tr><td><code>block_cache_size</code></td><td>512 MiB</td><td>Bytes of decompressed blocks kept in memory. <code>0</code> turns the cache off.</td></tr>
+          <tr><td><code>compression</code></td><td><code>Lz4</code></td><td>Codec for table blocks: <code>Lz4</code>, <code>Snappy</code> or <code>None</code>.</td></tr>
+          <tr><td><code>max_background_compactions</code></td><td>1 (0 on wasm)</td><td>Compaction worker threads. <code>0</code> runs compaction on the calling thread.</td></tr>
+        </tbody>
+      </table></div>
+      <p>The full list, with advice on tuning for production, is in <a href="production.html">Production</a> and on <a href="https://docs.rs/regolith/latest/regolith/struct.Options.html"><code>Options</code></a>.</p>
+
+      <h2 id="tests">Databases for tests</h2>
+      <p><code>Options::memory()</code> puts the whole database in memory: there's no directory, and nothing is left behind to clean up. It doesn't start a thread, and compaction runs on the calling thread.</p>
+      <figure class="code"><pre><code class="language-rust"># use regolith::{Db, Options};
+#
+# fn main() -&gt; regolith::Result&lt;()&gt; {
+let db = Db::open("scratch", Options::memory())?;
+db.put(b"k", b"v")?;
+# Ok(())
+# }</code></pre></figure>
+      <p>Regolith reaches its file system through an <a href="https://docs.rs/regolith/latest/regolith/env/trait.Env.html"><code>Env</code></a>. <a href="https://docs.rs/regolith/latest/regolith/env/struct.MemEnv.html"><code>MemEnv</code></a> keeps a file system in memory, and every clone of it sees the same files. If you keep a clone, a test can drop the database and open it again to check what it recovers:</p>
+      <figure class="code"><figcaption>tests/reopen.rs</figcaption><pre><code class="language-rust">use std::sync::Arc;
+use regolith::{Db, MemEnv, Options};
+
+#[test]
+fn a_write_survives_a_reopen() -&gt; regolith::Result&lt;()&gt; {
+    let env = MemEnv::new();
+    let options = || Options::memory().env(Arc::new(env.clone()));
+    {
+        let db = Db::open("/db", options())?;
+        db.put(b"k", b"v")?;
+    } // dropped without close: the next open replays the log
+    let db = Db::open("/db", options())?;
+    assert_eq!(db.get(b"k")?.as_deref(), Some(&amp;b"v"[..]));
+    Ok(())
+}</code></pre></figure>
+      <ul>
+        <li><strong>Real files.</strong> For tests against the disk, use a temporary directory and <code>Options::default()</code>.</li>
+        <li><strong>Other environments.</strong> <code>Options::env</code> also accepts the WASI and browser environments; see <a href="platforms.html">Platforms</a>.</li>
+      </ul>
+    </article>
+    <nav class="pager" aria-label="Chapters"></nav>
+  </main>
+  <aside class="toc" aria-label="On this page"></aside>
+</div>
+<footer class="foot">
+  <div class="foot__meta">
+    <a class="wordmark" href="../"><svg width="18" height="18" viewBox="0 0 32 32" aria-hidden="true"><rect x="2" y="6" width="28" height="4" rx="2" fill="currentColor"/><rect x="2" y="14" width="19" height="4" rx="2" fill="currentColor" opacity="0.62"/><rect x="2" y="22" width="12" height="4" rx="2" fill="currentColor" opacity="0.34"/></svg>Regolith</a>
+    <div class="foot__links">
+      <a href="../">home</a>
+      <a href="./">docs</a>
+      <a href="https://docs.rs/regolith">api</a>
+      <a href="../perf.html">perf</a>
+      <a href="https://github.com/sourcenetwork/regolith">source</a>
+      <a href="https://crates.io/crates/regolith">crates.io</a>
+      <a href="https://source.network">source.network</a>
+    </div>
+    <span class="foot__note">Apache-2.0 or MIT &middot; pre-1.0</span>
+  </div>
+</footer>
+</body>
+</html>

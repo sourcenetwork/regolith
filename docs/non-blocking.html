@@ -1,0 +1,296 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>Calls that never block: Regolith Docs</title>
+<meta name="description" content="Pending instead of waiting: I/O queues, commit tickets and polling.">
+<meta property="og:title" content="Calls that never block: Regolith Docs">
+<meta property="og:description" content="Pending instead of waiting: I/O queues, commit tickets and polling.">
+<meta property="og:type" content="article">
+<meta property="og:url" content="https://sourcenetwork.github.io/regolith/docs/non-blocking.html">
+<meta property="og:image" content="https://github.com/sourcenetwork/regolith/raw/main/art/regolith_banner_2048x512.png">
+<link rel="canonical" href="https://sourcenetwork.github.io/regolith/docs/non-blocking.html">
+<meta name="theme-color" content="#050705">
+<meta name="color-scheme" content="dark">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%23050705'/%3E%3Crect x='6' y='8' width='20' height='3.4' rx='1.7' fill='%2339e265'/%3E%3Crect x='6' y='14.3' width='14' height='3.4' rx='1.7' fill='%2306b250'/%3E%3Crect x='6' y='20.6' width='9' height='3.4' rx='1.7' fill='%230a5629'/%3E%3C/svg%3E">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Funnel+Display:wght@400;500&family=Inter:wght@300;400;500&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="docs.css">
+<script src="docs.js" defer></script>
+</head>
+<body>
+<a class="skip" href="#content">Skip to content</a>
+<header class="bar">
+  <button class="menu-btn" type="button" aria-label="Chapters" aria-controls="side" aria-expanded="false"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M4 6h16M4 12h16M4 18h16"/></svg></button>
+  <a class="wordmark" href="../">
+    <svg width="20" height="20" viewBox="0 0 32 32" aria-hidden="true"><rect x="2" y="6" width="28" height="4" rx="2" fill="currentColor"/><rect x="2" y="14" width="19" height="4" rx="2" fill="currentColor" opacity="0.62"/><rect x="2" y="22" width="12" height="4" rx="2" fill="currentColor" opacity="0.34"/></svg>
+    Regolith<span class="wordmark__tag">docs</span>
+  </a>
+  <nav class="bar__links" aria-label="Main">
+    <a href="../#features">Features</a>
+    <a href="../#usage">Usage</a>
+    <a href="../perf.html">Performance</a>
+    <a href="./" aria-current="page">Docs</a>
+    <a href="https://docs.rs/regolith">API</a>
+  </nav>
+  <div class="bar__end">
+    <button class="search-btn" type="button" data-search aria-label="Search the docs"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg><span class="search-btn__label">Search</span><kbd><span data-mod>Ctrl</span> K</kbd></button>
+    <a class="bar__cta" href="https://github.com/sourcenetwork/regolith">GitHub</a>
+  </div>
+</header>
+<div class="docs">
+  <nav class="side" id="side" aria-label="Chapters"></nav>
+  <main class="main" id="content">
+    <article class="article">
+      <p class="eyebrow"></p>
+      <h1>Calls that never block</h1>
+      <p class="lede">Every call completes or returns at once with a wait, and the thread that asked does its own I/O when it chooses to.</p>
+      <aside class="why">
+        <p class="why__title">Why it matters for agents</p>
+        <p>An agent runtime keeps many tasks in flight on a few threads, so one thread parked on a disk read or a slow fsync stalls every task queued behind it. Storage built around blocking calls assumes one request per thread and a person who can wait. Regolith never parks the caller: a read that misses the cache, a commit that needs a sync, a write that hits a stall and a lock another transaction holds all hand back a wait at once. Completions land on the asking thread's own queue, with no extra threads and no async runtime required, so the same code runs on a server, in a browser or on a device.</p>
+      </aside>
+
+      <h2 id="the-rule">The rule</h2>
+      <p>No call blocks its caller: it either completes or returns at once with a <a href="https://docs.rs/regolith/latest/regolith/enum.WouldBlock.html"><code>WouldBlock</code></a> that tells you why, and what to wait on. A plain call delivers the wait inside <code>Error::WouldBlock</code>; a transaction delivers it inside <code>TransactionError::WouldBlock</code>.</p>
+      <div class="table"><table>
+        <thead><tr><th>Variant</th><th>Wait</th><th>When</th></tr></thead>
+        <tbody>
+          <tr><td><code>WouldBlock::Io</code></td><td><a href="https://docs.rs/regolith/latest/regolith/struct.IoWait.html"><code>IoWait</code></a></td><td>A <code>CacheOnly</code> read needs a block the cache doesn't hold, or <code>Db::allocate_nowait</code> finds device work in its way.</td></tr>
+          <tr><td><code>WouldBlock::Stall</code></td><td><a href="https://docs.rs/regolith/latest/regolith/struct.StallWait.html"><code>StallWait</code></a></td><td>A write met a write stall (too many level-0 tables, too many memtables waiting to flush, too much data waiting to compact). It applied nothing.</td></tr>
+          <tr><td><code>WouldBlock::Locked</code></td><td><a href="https://docs.rs/regolith/latest/regolith/struct.LockWait.html"><code>LockWait</code></a></td><td><code>try_get_for_update</code> found the key locked by another transaction. It took nothing.</td></tr>
+        </tbody>
+      </table></div>
+      <ul>
+        <li><strong>Every wait is a future.</strong> Each one is a <code>Future</code> with output <code>()</code>, so you can await it, or call <code>is_ready()</code>, which never waits.</li>
+        <li><strong>Ready means "run it again".</strong> It doesn't promise success. The database may have closed, or the block may fail its checksum; if so, running the call again tells you.</li>
+        <li><strong>No call stops halfway.</strong> A stalled write applied nothing and a lock call took nothing. A scan picks up where it stopped, without skipping or repeating an entry.</li>
+        <li><strong>Dropping a wait cancels nothing.</strong> If you drop one, the read still runs, the stall still clears, and a transaction keeps its place among a key's waiters.</li>
+      </ul>
+
+      <h2 id="io-queue">One queue per thread</h2>
+      <p>Each thread that works this way holds an <a href="https://docs.rs/regolith/latest/regolith/struct.IoQueue.html"><code>IoQueue</code></a> from <code>Db::io_queue()</code> and polls it whenever it has nothing else to run. To point handles and transactions at the queue, give them its <a href="https://docs.rs/regolith/latest/regolith/struct.QueueId.html"><code>QueueId</code></a> from <code>queue.id()</code>.</p>
+      <p>A call to <code>poll(budget)</code> runs the reads and jobs this thread is waiting on, picks up what other threads completed for it, and wakes the waits recorded on the queue. The <a href="https://docs.rs/regolith/latest/regolith/struct.IoBudget.html"><code>IoBudget</code></a> caps how much device work one poll does: <code>IoBudget::ALL</code>, or <code>IoBudget::units(n)</code> for at most <code>n</code> reads (with <code>0</code>, the poll only picks up completions). The poll returns an <a href="https://docs.rs/regolith/latest/regolith/struct.IoProgress.html"><code>IoProgress</code></a>:</p>
+      <div class="table"><table>
+        <thead><tr><th>Field</th><th>Meaning</th></tr></thead>
+        <tbody>
+          <tr><td><code>completed</code></td><td>Reads this queue waited on that finished during the poll, each counted once, plus the timed waits found due.</td></tr>
+          <tr><td><code>more_pending</code></td><td>The queue is still waiting on reads. Poll again, or register <code>idle_waker</code> and go idle.</td></tr>
+          <tr><td><code>wake_in</code></td><td>How long until the earliest timed wait is due (the backoff of a <code>transact_async</code> retry), or <code>None</code>. An owner that goes idle must poll again within this time.</td></tr>
+          <tr><td><code>landed_bytes</code></td><td>Bytes of blocks the queue keeps landed after the poll.</td></tr>
+          <tr><td><code>retained_live_bytes</code></td><td>Landed bytes held by completed waits whose callers are still live.</td></tr>
+        </tbody>
+      </table></div>
+      <ul>
+        <li><strong>Every completion goes to the queue that asked.</strong> Only a poll of its own queue, on the owner's thread, wakes a wait.</li>
+        <li><strong>A block is only read once.</strong> However many queues miss on it, reading it is one unit of work: the first poll to reach it claims it with a single compare-and-swap, and every queue waiting on it is told.</li>
+        <li><strong>Busy threads are left alone.</strong> The only way a queue wakes its owner is through <code>idle_waker(&amp;waker)</code>, and it does so once, for the next completion after the owner has said it's about to go idle.</li>
+        <li><strong>No extra threads.</strong> Each thread does its own I/O when it polls, and a poll never waits on another thread.</li>
+        <li><strong>Bounded by bytes.</strong> Once the reads a queue owes reach its bound, any further miss waits for room. Call <code>pending_bytes()</code> to see what it owes right now.</li>
+        <li><strong>One owner.</strong> An <code>IoQueue</code> is <code>Send</code> but not <code>Sync</code>: you can move it to the thread that will own it, but two threads can't poll it at once.</li>
+        <li><strong>Dropping a queue settles it.</strong> Every wait recorded on it completes on the dropping thread, and every commit ticket on it still gets its true outcome. After that, a handle that still names the queue fails with <code>Error::InvalidArgument</code>.</li>
+      </ul>
+
+      <h2 id="reads">Reads that never block</h2>
+      <p>You set a <a href="https://docs.rs/regolith/latest/regolith/enum.ReadMode.html"><code>ReadMode</code></a> on each handle, and with the default, <code>ReadMode::Blocking</code>, a cache miss reads the device on the calling thread. <code>ReadMode::CacheOnly(queue)</code> never touches the device: on a miss, the read returns <code>WouldBlock::Io</code> and records the block on <code>queue</code>.</p>
+      <figure class="code"><figcaption>src/main.rs</figcaption><pre><code class="language-rust">use regolith::{Db, Error, IoBudget, Options, ReadMode, WouldBlock};
+
+fn main() -&gt; regolith::Result&lt;()&gt; {
+    let db = Db::open("rows", Options::default())?;
+    db.put(b"key", b"value")?;
+    db.flush()?;
+
+    let mut queue = db.io_queue(); // one per thread
+    let snapshot = db.snapshot().with_read_mode(ReadMode::CacheOnly(queue.id()));
+    let value = loop {
+        match snapshot.get(b"key") {
+            Err(Error::WouldBlock(WouldBlock::Io(_wait))) =&gt; {
+                // Nothing else to run: do this thread's I/O, then read again.
+                queue.poll(IoBudget::ALL);
+            }
+            other =&gt; break other?,
+        }
+    };
+    assert_eq!(value.as_deref(), Some(&amp;b"value"[..]));
+    Ok(())
+}</code></pre></figure>
+      <ul>
+        <li><strong>Where to set it.</strong> Use <code>Snapshot::with_read_mode</code> for a snapshot and <code>TxnOptions::read_mode</code> for a transaction. Iterators, cursors and streams made from them inherit the mode.</li>
+        <li><strong>What it covers.</strong> It applies to data, index and filter block reads, a scan's readahead, and reopening a file that <code>Options::max_open_files</code> closed.</li>
+        <li><strong>Same answer on retry.</strong> When you run a point read again, it reads at the same sequence, so it sees what the first attempt would have seen.</li>
+        <li><strong>Wrong queue.</strong> Naming a queue that isn't open on the handle's database fails with <code>Error::InvalidArgument</code>.</li>
+      </ul>
+
+      <h2 id="commits">Commits that never block</h2>
+      <p><code>Transaction::commit_nowait</code> decides and writes the commit, then hands back a <a href="https://docs.rs/regolith/latest/regolith/struct.CommitTicket.html"><code>CommitTicket</code></a> instead of waiting for the log's sync. The ticket is a <code>Future</code> of the outcome, and it completes when the queue named by <code>TxnOptions::io_queue</code> is polled.</p>
+      <figure class="code"><pre><code class="language-rust"># fn main() -&gt; Result&lt;(), Box&lt;dyn std::error::Error&gt;&gt; {
+use regolith::{IoBudget, OptimisticTransactionDb, Options, TxnOptions};
+
+let db = OptimisticTransactionDb::open("rows", Options::default())?;
+let mut queue = db.db().io_queue();
+let txn = db.begin(&amp;TxnOptions::new().io_queue(queue.id()));
+txn.put(b"row", b"1")?;
+
+let ticket = txn.commit_nowait();
+ticket.on_complete(|outcome| println!("committed: {}", outcome.is_ok()));
+while !ticket.is_ready() {
+    queue.poll(IoBudget::ALL);
+}
+let receipt = queue.block_on(ticket)?; // ready: returns the outcome at once
+# let _ = receipt;
+# Ok(())
+# }</code></pre></figure>
+      <ul>
+        <li><strong>One sync per group.</strong> Commits from many threads share one log write and one fsync. That fsync is a unit: the first member thread to poll claims and runs it, then tells every member's queue. At <code>DurabilityMode::Immediate</code>, a commit becomes visible only after that fsync returns.</li>
+        <li><strong>Ready at return.</strong> A commit that owes no fsync (an <code>Eventual</code> commit, or a conflict found early) hands back a ticket that's ready the moment you get it, and so does a transaction with no queue.</li>
+        <li><strong>Callbacks run once.</strong> First the transaction's <code>on_commit</code> or <code>on_abort</code>, then the database hooks, then each <code>on_complete</code>: every one runs exactly once, on the thread that delivers the outcome.</li>
+        <li><strong>Validation reads from the cache.</strong> When you call <code>commit_nowait</code> on a <code>CacheOnly</code> transaction, its validation reads only the cache. A miss is read at a poll of its queue and the commit continues from there, so a miss never ends the commit.</li>
+        <li><strong>Dropping the ticket cancels nothing.</strong> If you await it again after it's ready, you get a copy of the same outcome.</li>
+      </ul>
+      <p>For the form that retries, see <code>transact_async</code> in <a href="transactions.html">Transactions</a>.</p>
+
+      <h2 id="stalls-jobs">Stalls and background jobs</h2>
+      <p>A write that runs into a write stall doesn't wait for it to clear. It applies nothing and returns <code>Error::WouldBlock(WouldBlock::Stall(wait))</code> right away. Its <code>StallWait</code> completes once background work clears the stall, either on the writer's queue when that queue is polled or directly when the writer has no queue. Call <code>reason()</code> to see which stall it was.</p>
+      <ul>
+        <li><strong>Blocking is opt-in.</strong> <code>StallWait::wait()</code> blocks the thread until the stall clears, and <a href="https://docs.rs/regolith/latest/regolith/fn.through_stalls.html"><code>through_stalls</code></a> keeps running a write until no stall stops it. Neither is available on <code>wasm32</code>.</li>
+        <li><strong>Stalls clear without a worker, too.</strong> If there's no compaction worker, <code>Options::inline_compaction(true)</code> has the stopped writer run the step that clears the stall, on its queue, or inline if it has none. With that option off, call <code>Db::compact_step</code> or <code>Db::flush</code> yourself.</li>
+        <li><strong>Refusals a wait won't fix.</strong> <code>WriteOptions::no_slowdown</code> turns a stall into <code>Error::Busy</code>, and a stall behind failing background work returns <code>Error::BackgroundFailed</code> (see <a href="errors.html">Errors</a>).</li>
+      </ul>
+      <figure class="code"><pre><code class="language-rust"># use regolith::{Db, Options};
+#
+# fn main() -&gt; regolith::Result&lt;()&gt; {
+# let db = Db::open("rows", Options::default())?;
+use regolith::through_stalls;
+
+through_stalls(|| db.put(b"key", b"value"))?;
+# Ok(())
+# }</code></pre></figure>
+      <p><code>Db::compact_range</code>, <code>Db::ingest_external_files</code> and <code>Db::checkpoint</code> return a <a href="https://docs.rs/regolith/latest/regolith/struct.JobTicket.html"><code>JobTicket</code></a> straight away. The job runs on the compaction worker if there is one. Otherwise it runs as a job on the calling thread's queue when that queue is polled, or inline for a caller with neither. A <code>JobTicket</code> is a <code>Future</code> with <code>is_ready()</code> and <code>on_complete</code>, and if you'd rather block, <code>wait()</code> does that.</p>
+      <figure class="code"><pre><code class="language-rust"># use regolith::{Db, Options};
+#
+# fn main() -&gt; regolith::Result&lt;()&gt; {
+# let db = Db::open("rows", Options::default())?;
+# db.put(b"key", b"value")?;
+db.compact_range(None, None).wait()?;
+# Ok(())
+# }</code></pre></figure>
+
+      <h2 id="driving">Driving it</h2>
+      <p>There's no runtime to set up. Whatever already runs your code polls the futures, and the thread that owns a queue polls that queue.</p>
+      <h3 id="plain-thread">From a plain thread</h3>
+      <p><code>IoQueue::block_on(future)</code> runs a future to completion on this thread. It polls the queue whenever the future can't make progress, and when neither can, it idles without a busy wait. It's the executor to reach for when your thread has nothing else to run. A future waiting on some other queue that nobody polls will never return. <code>block_on</code> isn't available on <code>wasm32</code>, which has no thread to park.</p>
+      <h3 id="own-loop">From an executor or an event loop</h3>
+      <p>A task awaits the wait (<code>wait.await</code>, <code>ticket.await</code>), and it's woken when the owner's thread polls the queue. Put the poll at the point where your loop runs out of work. In the loop below, the <code>queue</code> calls are Regolith's, and <code>run_ready_tasks</code>, <code>has_ready_tasks</code> and <code>waker</code> stand in for your executor's own parts. Full program shows a minimal executor behind them, with one task that commits through <code>commit_nowait</code>.</p>
+      <figure class="code"><figcaption>src/main.rs: an event loop that polls the queue when it runs out of work</figcaption><pre><code class="language-rust"># use std::future::Future;
+# use std::sync::Arc;
+# use std::sync::atomic::{AtomicBool, Ordering};
+# use std::task::{Context, Wake, Waker};
+# use std::thread::Thread;
+#
+# use regolith::{IoBudget, OptimisticTransactionDb, Options, TxnOptions};
+#
+# // A waker that marks the one task ready and unparks the thread.
+# struct Unpark {
+#     thread: Thread,
+#     woken: AtomicBool,
+# }
+#
+# impl Wake for Unpark {
+#     fn wake(self: Arc&lt;Self&gt;) {
+#         self.wake_by_ref();
+#     }
+#
+#     fn wake_by_ref(self: &amp;Arc&lt;Self&gt;) {
+#         self.woken.store(true, Ordering::Release);
+#         self.thread.unpark();
+#     }
+# }
+#
+# fn main() -&gt; Result&lt;(), Box&lt;dyn std::error::Error&gt;&gt; {
+#     let db = OptimisticTransactionDb::open("rows", Options::memory())?;
+#     let mut queue = db.db().io_queue();
+#     let txn = db.begin(&amp;TxnOptions::new().io_queue(queue.id()));
+#     txn.put(b"row", b"1")?;
+#
+#     // One task: commit without blocking, finish the program when it lands.
+#     let mut task = Box::pin(async move {
+#         let receipt = txn.commit_nowait().await;
+#         assert!(receipt.is_ok());
+#         std::process::exit(0);
+#     });
+#     let state = Arc::new(Unpark { thread: std::thread::current(), woken: AtomicBool::new(true) });
+#     let waker = Waker::from(state.clone());
+#     let mut run_ready_tasks = || {
+#         if state.woken.swap(false, Ordering::AcqRel) {
+#             let _ = task.as_mut().poll(&amp;mut Context::from_waker(&amp;waker));
+#         }
+#     };
+#     let has_ready_tasks = || state.woken.load(Ordering::Acquire);
+loop {
+    run_ready_tasks();
+    let progress = queue.poll(IoBudget::units(32));
+    if progress.completed &gt; 0 {
+        continue;
+    }
+    queue.idle_waker(&amp;waker); // woken at once if work is already waiting
+    if has_ready_tasks() {
+        continue;
+    }
+    match progress.wake_in {
+        Some(due_in) =&gt; std::thread::park_timeout(due_in),
+        None =&gt; std::thread::park(),
+    }
+}
+# }</code></pre></figure>
+      <ul>
+        <li><strong>Poll on the owner thread.</strong> A task on another thread that awaits a wait from this queue resumes only when this thread polls.</li>
+        <li><strong>Mind <code>wake_in</code>.</strong> Nothing wakes an idle owner when a timed wait comes due, so it has to poll again within that time.</li>
+        <li><strong>Browser and single-threaded targets.</strong> Poll the queue from your event loop whenever the loop has nothing else to run.</li>
+      </ul>
+      <div class="contrast">
+        <div><h4>Built for people</h4><ul><li>A thread per request, parked on the disk.</li><li>Completions delivered on whatever thread finished the work.</li><li>One fsync per commit, or a lock around a batch.</li></ul></div>
+        <div><h4>Built for agents</h4><ul><li>The wait comes back at once, and the thread moves on to other tasks.</li><li>Completions delivered only to the asking thread&#39;s queue, at its poll.</li><li>One fsync per group, run by whichever member polls first.</li></ul></div>
+      </div>
+
+      <h2 id="sync">Regolith::sync</h2>
+      <p>The engine does its own waiting through <a href="https://docs.rs/regolith/latest/regolith/sync/index.html"><code>regolith::sync</code></a>, and the module is public, so you can use it too. Every wait in it is a <code>Future</code> that needs no runtime, and the locks and the semaphore have <code>try_</code> forms that never wait. Nothing in it makes a system call, though the kovan queues it builds on may yield the thread under contention.</p>
+      <ul>
+        <li><strong>Locks.</strong> <code>Mutex</code>, <code>RwLock</code> (with upgradable reads), <code>ReentrantMutex</code> and <code>ReentrantRwLock</code>. The reentrant ones track reentry by an <code>Owner</code> token rather than by the thread.</li>
+        <li><strong>Signals.</strong> <code>Semaphore</code>, <code>Notify</code>, <code>Event</code>, <code>Latch</code>, <code>Barrier</code>, <code>OnceCell</code> and <code>Lazy</code>.</li>
+        <li><strong>Structures.</strong> Bounded and unbounded channels, <code>HopscotchMap</code>, <code>ArrayQueue</code>, <code>SegQueue</code> and <code>Atom</code>, re-exported.</li>
+      </ul>
+      <ul>
+        <li><strong>Barging with bounded bypass.</strong> A caller can take what's free even while others wait, but a waiter that loses <code>MAX_BYPASS</code> times is handed the next release.</li>
+        <li><strong>Cancellation-safe.</strong> Dropping a pending future withdraws its waiter and passes on anything already handed to it, so no wakeup is lost.</li>
+        <li><strong>Lock-free.</strong> Without contention, an acquire and a release cost one atomic read-modify-write each, and no call waits for another thread.</li>
+      </ul>
+      <figure class="code"><pre><code class="language-rust"># fn main() {
+use regolith::sync::Mutex;
+
+let counter = Mutex::new(0u32);
+*counter.try_lock().expect("uncontended") += 1; // or `*counter.lock().await += 1`
+assert_eq!(counter.into_inner(), 1);
+# }</code></pre></figure>
+    </article>
+    <nav class="pager" aria-label="Chapters"></nav>
+  </main>
+  <aside class="toc" aria-label="On this page"></aside>
+</div>
+<footer class="foot">
+  <div class="foot__meta">
+    <a class="wordmark" href="../"><svg width="18" height="18" viewBox="0 0 32 32" aria-hidden="true"><rect x="2" y="6" width="28" height="4" rx="2" fill="currentColor"/><rect x="2" y="14" width="19" height="4" rx="2" fill="currentColor" opacity="0.62"/><rect x="2" y="22" width="12" height="4" rx="2" fill="currentColor" opacity="0.34"/></svg>Regolith</a>
+    <div class="foot__links">
+      <a href="../">home</a>
+      <a href="./">docs</a>
+      <a href="https://docs.rs/regolith">api</a>
+      <a href="../perf.html">perf</a>
+      <a href="https://github.com/sourcenetwork/regolith">source</a>
+      <a href="https://crates.io/crates/regolith">crates.io</a>
+      <a href="https://source.network">source.network</a>
+    </div>
+    <span class="foot__note">Apache-2.0 or MIT &middot; pre-1.0</span>
+  </div>
+</footer>
+</body>
+</html>

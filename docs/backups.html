@@ -1,0 +1,257 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>Backups and checkpoints: Regolith Docs</title>
+<meta name="description" content="Backups, restores, hardlinked checkpoints and ingesting tables built elsewhere.">
+<meta property="og:title" content="Backups and checkpoints: Regolith Docs">
+<meta property="og:description" content="Backups, restores, hardlinked checkpoints and ingesting tables built elsewhere.">
+<meta property="og:type" content="article">
+<meta property="og:url" content="https://sourcenetwork.github.io/regolith/docs/backups.html">
+<meta property="og:image" content="https://github.com/sourcenetwork/regolith/raw/main/art/regolith_banner_2048x512.png">
+<link rel="canonical" href="https://sourcenetwork.github.io/regolith/docs/backups.html">
+<meta name="theme-color" content="#050705">
+<meta name="color-scheme" content="dark">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%23050705'/%3E%3Crect x='6' y='8' width='20' height='3.4' rx='1.7' fill='%2339e265'/%3E%3Crect x='6' y='14.3' width='14' height='3.4' rx='1.7' fill='%2306b250'/%3E%3Crect x='6' y='20.6' width='9' height='3.4' rx='1.7' fill='%230a5629'/%3E%3C/svg%3E">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Funnel+Display:wght@400;500&family=Inter:wght@300;400;500&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="docs.css">
+<script src="docs.js" defer></script>
+</head>
+<body>
+<a class="skip" href="#content">Skip to content</a>
+<header class="bar">
+  <button class="menu-btn" type="button" aria-label="Chapters" aria-controls="side" aria-expanded="false"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M4 6h16M4 12h16M4 18h16"/></svg></button>
+  <a class="wordmark" href="../">
+    <svg width="20" height="20" viewBox="0 0 32 32" aria-hidden="true"><rect x="2" y="6" width="28" height="4" rx="2" fill="currentColor"/><rect x="2" y="14" width="19" height="4" rx="2" fill="currentColor" opacity="0.62"/><rect x="2" y="22" width="12" height="4" rx="2" fill="currentColor" opacity="0.34"/></svg>
+    Regolith<span class="wordmark__tag">docs</span>
+  </a>
+  <nav class="bar__links" aria-label="Main">
+    <a href="../#features">Features</a>
+    <a href="../#usage">Usage</a>
+    <a href="../perf.html">Performance</a>
+    <a href="./" aria-current="page">Docs</a>
+    <a href="https://docs.rs/regolith">API</a>
+  </nav>
+  <div class="bar__end">
+    <button class="search-btn" type="button" data-search aria-label="Search the docs"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg><span class="search-btn__label">Search</span><kbd><span data-mod>Ctrl</span> K</kbd></button>
+    <a class="bar__cta" href="https://github.com/sourcenetwork/regolith">GitHub</a>
+  </div>
+</header>
+<div class="docs">
+  <nav class="side" id="side" aria-label="Chapters"></nav>
+  <main class="main" id="content">
+    <article class="article">
+      <p class="eyebrow"></p>
+      <h1>Backups and checkpoints</h1>
+      <p class="lede">Copy a live database three ways: a hardlinked checkpoint, an incremental backup you can restore, and tables built elsewhere that you ingest whole.</p>
+      <aside class="why">
+        <p class="why__title">Why it matters for agents</p>
+        <p>A fleet of agents saves its state on a schedule, copies it before a risky step and loads results computed somewhere else. Other workers keep writing through all of it. Tools built for a person assume someone will stop the service, run a dump and watch the restore. Regolith copies a live database while writers carry on. It won't quietly restore a damaged or half-written backup, and it loads a prebuilt table without making writers wait for the copy.</p>
+      </aside>
+
+      <h2 id="checkpoints">Checkpoints</h2>
+      <p>A checkpoint is a directory holding the database as it stood at one moment, and you can open it with <code>Db::open</code> as a database of its own. Its tables are hard links rather than copies, so a checkpoint costs a few inodes instead of the size of your data.</p>
+
+      <figure class="code"><figcaption>src/main.rs</figcaption><pre><code class="language-rust">use regolith::{Db, Options};
+
+fn main() -&gt; regolith::Result&lt;()&gt; {
+    let db = Db::open("data/agent", Options::default())?;
+    db.put(b"plan/42", b"step 3 of 7")?;
+
+    // Returns a JobTicket at once; wait() blocks this thread for the result.
+    db.checkpoint("branches/before-step-4").wait()?;
+
+    let branch = Db::open("branches/before-step-4", Options::default())?;
+    assert_eq!(branch.get(b"plan/42")?, Some(b"step 3 of 7".to_vec()));
+    Ok(())
+}</code></pre></figure>
+
+      <p>Like <code>compact_range</code> and <code>ingest_external_files</code>, <a href="https://docs.rs/regolith/latest/regolith/struct.Db.html#method.checkpoint"><code>Db::checkpoint</code></a> runs as a job and returns a <a href="https://docs.rs/regolith/latest/regolith/struct.JobTicket.html"><code>JobTicket</code></a>. The ticket is a <code>Future</code>, and <code>wait()</code> is its blocking form (see <a href="non-blocking.html">Calls that never block</a>). You can also write <a href="https://docs.rs/regolith/latest/regolith/struct.Checkpoint.html"><code>Checkpoint::new(&amp;db)?.create(dir)</code></a>, which does the same thing.</p>
+      <p>The job starts by flushing the memtables, so that every write acknowledged before the call is in a table. Then it takes sole hold of the compaction gate. While it holds the gate, it rewrites the manifest, captures the current version, links each table that version names into <code>dir/sst/</code>, and writes the manifest to <code>dir/MANIFEST</code>. Writers keep going throughout, and anything they write after the flush stays out of the checkpoint and can't tear it.</p>
+      <ul>
+        <li><strong>Same filesystem.</strong> Hard links can't cross devices, so a target on another filesystem fails with the I/O error. Regolith doesn't quietly fall back to a copy.</li>
+        <li><strong>Without hard links, it copies.</strong> In an environment where <code>Capabilities::hard_link</code> is <code>false</code> (the in-memory and browser environments), the job copies the bytes instead, and you end up with the same checkpoint.</li>
+        <li><strong>Empty target.</strong> If the directory doesn't exist, the job creates it. If its <code>sst/</code> already holds a file, the checkpoint fails with an <code>AlreadyExists</code> I/O error.</li>
+        <li><strong>Writable database.</strong> You can't checkpoint a database opened read-only; it refuses.</li>
+      </ul>
+
+      <h2 id="backups">Backups</h2>
+      <p>A <a href="https://docs.rs/regolith/latest/regolith/struct.BackupEngine.html"><code>BackupEngine</code></a> manages a directory of backups that share their table files. Each table is stored once, in <code>shared/</code>, under a content id. Each backup is a single metadata file in <code>meta/</code> listing the tables it needs. Back up an unchanged database a second time and all you add is one more metadata file.</p>
+
+      <figure class="code"><figcaption>src/main.rs</figcaption><pre><code class="language-rust">use regolith::{BackupEngine, Db, Options};
+
+fn main() -&gt; regolith::Result&lt;()&gt; {
+    let db = Db::open("data/agent", Options::default())?;
+    db.put(b"plan/42", b"step 3 of 7")?;
+
+    let mut backups = BackupEngine::open("backups/agent")?;
+    let id = backups.create_backup(&amp;db)?;
+    println!("backup {id} written");
+    Ok(())
+}</code></pre></figure>
+
+      <pre class="flow">backups/agent/
+  meta/
+    000001.backup      one file per backup
+    000002.backup
+  shared/
+    &lt;32-hex&gt;.sst       each table once, named by its content id</pre>
+
+      <ul>
+        <li><strong>Any filesystem.</strong> Backups copy bytes and never link, so the backup directory can live on another disk. <code>BackupEngine::open_with_env</code> lets you put it on any <a href="platforms.html"><code>Env</code></a>.</li>
+        <li><strong>Consistent.</strong> <code>create_backup</code> flushes the memtables, then copies the tables of one captured version, all on the calling thread. Compaction waits while the copy runs, but writes carry on.</li>
+        <li><strong>Crash safe.</strong> The metadata file is written last, once every table it lists is durable in <code>shared/</code>. If a crash cuts a backup short, there's no backup at all, just some unlisted shared files. A later backup reuses them, and a later delete or purge removes them.</li>
+        <li><strong>Needs a wall clock.</strong> Every backup records when it was taken. In an environment without a wall clock, the call fails with <code>Error::InvalidArgument</code> instead of stamping the backup with the epoch.</li>
+        <li><strong>One engine per directory.</strong> Never point two <code>BackupEngine</code> instances at the same directory. Nothing locks it across processes, and a purge in one engine can remove tables the other has copied but not yet listed. One instance is enough for many backups.</li>
+        <li><strong>A guard, not a seal.</strong> The content id and the metadata checksum catch accidental damage, but they don't protect against tampering.</li>
+      </ul>
+
+      <h2 id="listing">Listing and pruning</h2>
+      <p><code>list_backups</code> returns <a href="https://docs.rs/regolith/latest/regolith/struct.Backups.html"><code>Backups</code></a>, an iterator over every backup in id order. It streams: whatever the number of backups, it reads <code>meta/</code> one page of ids at a time and one backup's metadata at a time.</p>
+
+      <figure class="code"><figcaption>src/main.rs</figcaption><pre><code class="language-rust"># use regolith::{BackupEngine, Db, Options};
+#
+# fn main() -&gt; regolith::Result&lt;()&gt; {
+# let db = Db::open("data/agent", Options::default())?;
+# db.put(b"plan/42", b"step 3 of 7")?;
+# let mut backups = BackupEngine::open("backups/agent")?;
+# backups.create_backup(&amp;db)?;
+for entry in backups.list_backups() {
+    match entry? {
+        Ok(info) =&gt; println!(
+            "backup {}: {} tables, {} bytes, taken at {}",
+            info.id, info.file_count, info.bytes, info.created_at_unix
+        ),
+        Err(unreadable) =&gt; eprintln!("{unreadable}"),
+    }
+}
+
+// Keep the seven newest backups, delete the rest, then drop unused tables.
+backups.purge_old_backups(7)?;
+# Ok(())
+# }</code></pre></figure>
+
+      <p>Each item is a result inside a result. The outer <code>Result</code> fails when the walk of <code>meta/</code> itself breaks, and that ends the listing, since there's no way to account for the backups after that point. The inner one is <code>Ok(BackupInfo)</code> for a backup that reads, or <code>Err(UnreadableBackup)</code> carrying its id and the reason: a damaged file, a version this build can't read, or a failed read. No backup is skipped, so the number of items equals the number of backups.</p>
+      <ul>
+        <li><strong><code>delete_backup(id)</code></strong> removes one backup, then every shared table that no remaining backup lists. Even if the id doesn't exist, the call still collects unlisted tables.</li>
+        <li><strong><code>purge_old_backups(keep)</code></strong> deletes every backup except the <code>keep</code> newest by id, starting with the oldest, then collects. Unreadable backups count just like readable ones.</li>
+        <li><strong>An unreadable backup blocks collection.</strong> While one sits in the directory, there's no telling which tables it needs. A delete or purge still removes the backups you asked it to, but it leaves every shared table in place and fails with an error naming the unreadable backup. Once you delete or repair that backup, the next call collects.</li>
+        <li><strong>Deletion is durable first.</strong> Regolith syncs <code>meta/</code> before it removes any shared table, so a power cut can't leave behind a backup that lists a table that's gone.</li>
+      </ul>
+
+      <h2 id="restore">Restoring</h2>
+      <p><code>restore(id, target_dir, key_provider)</code> turns a backup into a directory you can open as a new database.</p>
+
+      <figure class="code"><figcaption>src/main.rs</figcaption><pre><code class="language-rust"># use regolith::{BackupEngine, Db, Options};
+#
+# fn main() -&gt; regolith::Result&lt;()&gt; {
+# let db = Db::open("data/agent", Options::default())?;
+# db.put(b"plan/42", b"step 3 of 7")?;
+# let mut backups = BackupEngine::open("backups/agent")?;
+# let id = backups.create_backup(&amp;db)?;
+# drop(db);
+backups.restore(id, "data/agent-restored", None)?;
+let db = Db::open("data/agent-restored", Options::default())?;
+# assert_eq!(db.get(b"plan/42")?, Some(b"step 3 of 7".to_vec()));
+# Ok(())
+# }</code></pre></figure>
+
+      <ul>
+        <li><strong>Empty target.</strong> If the directory doesn't exist, the restore creates it. Otherwise it must be empty, contain only empty <code>sst/</code> and <code>wal/</code> directories, or contain what an unfinished restore left behind. It won't restore over an existing database: a target that already has a <code>MANIFEST</code> gets <code>Error::InvalidArgument</code>.</li>
+        <li><strong>Every table is checked.</strong> Before copying a shared table, the restore verifies its size and content id, and fails with <code>Error::Corruption</code> on any mismatch.</li>
+        <li><strong>Manifest last.</strong> The restore holds back the <code>MANIFEST</code> until every table is durable in the target. So if a restore stops short of returning <code>Ok</code>, whether from an error or a crash, what's left isn't a database yet. Run the restore into it again before you open it.</li>
+        <li><strong>Unreadable backups.</strong> If a backup shows up in the listing as <code>UnreadableBackup</code>, the restore refuses it too, for the same reason.</li>
+        <li><strong>Deletion counts.</strong> Backups don't carry the tables' counts of deletions. Once it opens, the restored database recounts them in the background, and the integer property <code>regolith.num-uncounted-tables</code> tells you how many tables are still left to count.</li>
+      </ul>
+
+      <h2 id="encrypted">Encrypted databases</h2>
+      <p>The engine holds no key. When you back up a database opened with a <a href="encryption.html">key provider</a>, the tables are copied as they are, already sealed. The backup seals its own metadata under the provider's current key and records which key that was, so a backup taken before a key rotation still restores after it.</p>
+      <ul>
+        <li><strong>Create.</strong> If the provider's current key is one it doesn't have, the backup is refused with <code>Error::UnknownKey</code> before anything is copied.</li>
+        <li><strong>Restore.</strong> Pass the provider you'll open the restored database with. Without one, a sealed backup is refused with <code>Error::KeyProviderRequired</code>. If the backup or one of its tables names a key the provider lacks, the error is <code>Error::UnknownKey</code>, and if the metadata or a table footer doesn't verify under its key, it's <code>Error::Corruption</code>. Regolith runs every one of these checks before it writes a byte.</li>
+        <li><strong>The restored manifest.</strong> With a provider, it's sealed under the provider's current key, whichever key the backup was taken under.</li>
+        <li><strong>Managing backups needs no key.</strong> Listing, deleting and purging read only the parts every backup leaves unsealed: each table's content id and size, how many tables there are, and when the backup was taken.</li>
+      </ul>
+
+      <h2 id="sst-writer">Building tables elsewhere</h2>
+      <p><a href="https://docs.rs/regolith/latest/regolith/struct.SstFileWriter.html"><code>SstFileWriter</code></a> writes a valid table file with no database involved. You can build the file in another process, on another machine or in a batch job, and then hand it to a running database.</p>
+
+      <figure class="code"><figcaption>src/bulk.rs</figcaption><pre><code class="language-rust">use regolith::{Db, IngestOptions, Options, SstFileWriter};
+
+fn main() -&gt; regolith::Result&lt;()&gt; {
+    let options = Options::default();
+# std::fs::create_dir_all("bulk").unwrap();
+
+    let mut writer = SstFileWriter::create("bulk/embeddings-0001.sst", &amp;options)?;
+    for i in 0..10_000u32 {
+        let key = format!("doc/{i:08}");
+        writer.put(key.as_bytes(), b"vector bytes")?;
+    }
+    let meta = writer.finish()?;
+
+    let db = Db::open("data/agent", options)?;
+    db.ingest_external_files(&amp;[meta.path], IngestOptions::default()).wait()?;
+    assert!(db.get(b"doc/00000042")?.is_some());
+    Ok(())
+}</code></pre></figure>
+
+      <ul>
+        <li><strong>Ascending keys.</strong> Keys must arrive in strictly ascending order, and a duplicate or out-of-order key fails with <code>Error::InvalidArgument</code>.</li>
+        <li><strong>Puts and deletes.</strong> <code>put</code> and <code>delete</code> write to the default column family, and <code>put_cf</code> and <code>delete_cf</code> write to another one. Across families, entries are ordered by their stored form, which is the family's 4-byte big-endian id followed by the key.</li>
+        <li><strong>Same limits as the database.</strong> The writer reads <code>block_size</code>, <code>bloom_bits_per_key</code>, <code>compression</code> and the key and value size limits from the <code>Options</code> you pass. If those options carry a key provider, it seals the table as well.</li>
+        <li><strong>Not empty.</strong> Calling <code>finish</code> on a writer with no entries fails. When it succeeds, it returns an <a href="https://docs.rs/regolith/latest/regolith/struct.SstFileMeta.html"><code>SstFileMeta</code></a> with the path, the key bounds in stored form and the entry count.</li>
+      </ul>
+
+      <h2 id="ingest">Ingesting</h2>
+      <p><a href="https://docs.rs/regolith/latest/regolith/struct.Db.html#method.ingest_external_files"><code>Db::ingest_external_files</code></a> installs one or more of these files as a job and returns a <code>JobTicket</code>. Each file gets one fresh sequence number, and every entry in it reads at that sequence. Nothing is rewritten. The file is copied into the database's table directory, or linked if <code>move_files</code> is set, without holding any lock, so writers never wait for the copy. All they wait for is the manifest edit that installs the file and, if a memtable holds a key in the file's range, that memtable's flush.</p>
+      <p>As a result, the ingested entries come after every write acknowledged before the call, and before every write acknowledged after it. Files go in one at a time, and if one fails, the files before it stay installed.</p>
+      <div class="table"><table>
+        <thead><tr><th>IngestOptions field</th><th>Default</th><th>What it does</th></tr></thead>
+        <tbody>
+          <tr><td><code>move_files</code></td><td><code>false</code></td><td>Hard-link the file in and remove the source once it's installed (or copy it, where links are missing or fail). With <code>false</code>, the source is copied and left untouched.</td></tr>
+          <tr><td><code>snapshot_consistency</code></td><td><code>true</code></td><td>Refuse the ingest while any snapshot is live.</td></tr>
+          <tr><td><code>ingest_behind</code></td><td><code>false</code></td><td>Put every file at the bottom level. If a file's range overlaps any table or a memtable key, the ingest is refused with <code>Error::InvalidArgument</code>.</td></tr>
+        </tbody>
+      </table></div>
+      <ul>
+        <li><strong>Placement.</strong> Unless <code>ingest_behind</code> is set, each file goes to the deepest level where no table at that level or above overlaps it and no L0 table holds a key in its range. If there's no such level, it goes in front of every L0 table.</li>
+        <li><strong>One entry per key.</strong> A file that holds a key twice is refused, though a file from <code>SstFileWriter</code> never does.</li>
+        <li><strong>Encrypted targets.</strong> If a file is sealed under a key the provider has, it's installed as it is. A plaintext file gets sealed under the current key as it's written in, so an encrypted database never ends up holding a plaintext table. A file sealed under a key the provider lacks fails with <code>Error::UnknownKey</code>.</li>
+        <li><strong>Told once per file.</strong> An <a href="production.html"><code>EventListener</code></a> gets <code>on_external_file_ingested</code> once for each file, after the file is placed and recorded in the manifest.</li>
+      </ul>
+
+      <h2 id="which-one">Which one to use</h2>
+      <div class="table"><table>
+        <thead><tr><th>You want</th><th>Use</th><th>Cost</th></tr></thead>
+        <tbody>
+          <tr><td>A branch of the state to try something, on the same disk</td><td><code>Db::checkpoint</code></td><td>One link per table, plus the manifest</td></tr>
+          <tr><td>Copies on another disk, kept on a schedule, restorable</td><td><code>BackupEngine</code></td><td>Only tables not already in <code>shared/</code> are copied</td></tr>
+          <tr><td>Data computed elsewhere, loaded in bulk</td><td><code>SstFileWriter</code> + <code>ingest_external_files</code></td><td>One copy (or link) per file; no rewrite</td></tr>
+        </tbody>
+      </table></div>
+      <p>Because a checkpoint shares its tables with the source through hard links, it won't survive losing that disk, so take a backup when you need a copy that will.</p>
+    </article>
+    <nav class="pager" aria-label="Chapters"></nav>
+  </main>
+  <aside class="toc" aria-label="On this page"></aside>
+</div>
+<footer class="foot">
+  <div class="foot__meta">
+    <a class="wordmark" href="../"><svg width="18" height="18" viewBox="0 0 32 32" aria-hidden="true"><rect x="2" y="6" width="28" height="4" rx="2" fill="currentColor"/><rect x="2" y="14" width="19" height="4" rx="2" fill="currentColor" opacity="0.62"/><rect x="2" y="22" width="12" height="4" rx="2" fill="currentColor" opacity="0.34"/></svg>Regolith</a>
+    <div class="foot__links">
+      <a href="../">home</a>
+      <a href="./">docs</a>
+      <a href="https://docs.rs/regolith">api</a>
+      <a href="../perf.html">perf</a>
+      <a href="https://github.com/sourcenetwork/regolith">source</a>
+      <a href="https://crates.io/crates/regolith">crates.io</a>
+      <a href="https://source.network">source.network</a>
+    </div>
+    <span class="foot__note">Apache-2.0 or MIT &middot; pre-1.0</span>
+  </div>
+</footer>
+</body>
+</html>
