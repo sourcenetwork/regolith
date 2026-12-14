@@ -1,0 +1,218 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>Durability and recovery: Regolith Docs</title>
+<meta name="description" content="What a commit promises, when it reaches the disk, and how the next open tells a crash from damage.">
+<meta property="og:title" content="Durability and recovery: Regolith Docs">
+<meta property="og:description" content="What a commit promises, when it reaches the disk, and how the next open tells a crash from damage.">
+<meta property="og:type" content="article">
+<meta property="og:url" content="https://sourcenetwork.github.io/regolith/docs/durability.html">
+<meta property="og:image" content="https://github.com/sourcenetwork/regolith/raw/main/art/regolith_banner_2048x512.png">
+<link rel="canonical" href="https://sourcenetwork.github.io/regolith/docs/durability.html">
+<meta name="theme-color" content="#050705">
+<meta name="color-scheme" content="dark">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%23050705'/%3E%3Crect x='6' y='8' width='20' height='3.4' rx='1.7' fill='%2339e265'/%3E%3Crect x='6' y='14.3' width='14' height='3.4' rx='1.7' fill='%2306b250'/%3E%3Crect x='6' y='20.6' width='9' height='3.4' rx='1.7' fill='%230a5629'/%3E%3C/svg%3E">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Funnel+Display:wght@400;500&family=Inter:wght@300;400;500&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="docs.css">
+<script src="docs.js" defer></script>
+</head>
+<body>
+<a class="skip" href="#content">Skip to content</a>
+<header class="bar">
+  <button class="menu-btn" type="button" aria-label="Chapters" aria-controls="side" aria-expanded="false"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M4 6h16M4 12h16M4 18h16"/></svg></button>
+  <a class="wordmark" href="../">
+    <svg width="20" height="20" viewBox="0 0 32 32" aria-hidden="true"><rect x="2" y="6" width="28" height="4" rx="2" fill="currentColor"/><rect x="2" y="14" width="19" height="4" rx="2" fill="currentColor" opacity="0.62"/><rect x="2" y="22" width="12" height="4" rx="2" fill="currentColor" opacity="0.34"/></svg>
+    Regolith<span class="wordmark__tag">docs</span>
+  </a>
+  <nav class="bar__links" aria-label="Main">
+    <a href="../#features">Features</a>
+    <a href="../#usage">Usage</a>
+    <a href="../perf.html">Performance</a>
+    <a href="./" aria-current="page">Docs</a>
+    <a href="https://docs.rs/regolith">API</a>
+  </nav>
+  <div class="bar__end">
+    <button class="search-btn" type="button" data-search aria-label="Search the docs"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg><span class="search-btn__label">Search</span><kbd><span data-mod>Ctrl</span> K</kbd></button>
+    <a class="bar__cta" href="https://github.com/sourcenetwork/regolith">GitHub</a>
+  </div>
+</header>
+<div class="docs">
+  <nav class="side" id="side" aria-label="Chapters"></nav>
+  <main class="main" id="content">
+    <article class="article">
+      <p class="eyebrow"></p>
+      <h1>Durability and recovery</h1>
+      <p class="lede">What a commit promises, when it reaches the disk, and how the next open tells a crash from damage.</p>
+      <aside class="why">
+        <p class="why__title">Why it matters for agents</p>
+        <p>An agent runs unattended, so when a process dies or the power goes out, nobody is around to read the logs. Whatever retries next needs a plain answer about what survived. Storage built for people assumes an operator will look over a damaged log and decide what to keep. In Regolith, every log record says how far the last sync reached, so the open makes that call on its own: it keeps a gap-free prefix of the writes and reports exactly what it dropped, as an event your program can act on.</p>
+      </aside>
+
+      <h2 id="modes">Two durability modes</h2>
+      <p>You pick when a write reaches the device with <a href="https://docs.rs/regolith/latest/regolith/enum.DurabilityMode.html"><code>DurabilityMode</code></a>, set once for the database through <code>Options::durability</code>.</p>
+
+      <figure class="code"><figcaption>src/main.rs</figcaption><pre><code class="language-rust">use regolith::{Db, DurabilityMode, Options};
+
+fn main() -&gt; regolith::Result&lt;()&gt; {
+    let options = Options::default().durability(DurabilityMode::Immediate);
+    let db = Db::open("ledger", options)?;
+    // Returns once an fsync of the log covers this write.
+    db.put(b"order/7", b"paid")?;
+    Ok(())
+}</code></pre></figure>
+
+      <div class="table"><table>
+        <thead><tr><th>Mode</th><th>A write returns once</th><th>Survives a process crash</th><th>Survives a power cut</th></tr></thead>
+        <tbody>
+          <tr><td><code>Eventual</code> (default)</td><td>its log record is written to the operating system</td><td>yes</td><td>a gap-free prefix of the writes, possibly without the newest</td></tr>
+          <tr><td><code>Immediate</code></td><td>an fsync of the log covers it</td><td>yes</td><td>yes, every write that returned <code>Ok</code></td></tr>
+        </tbody>
+      </table></div>
+      <p><code>Options::memory()</code> keeps <code>Eventual</code>, since there's no device to sync.</p>
+
+      <h2 id="write-options">Per-write overrides</h2>
+      <p>To change one call without touching the rest, pass a <a href="https://docs.rs/regolith/latest/regolith/struct.WriteOptions.html"><code>WriteOptions</code></a>. The <code>_opt</code> methods take it: <code>put_opt</code>, <code>delete_opt</code>, <code>merge_opt</code>, <code>write_opt</code> and <code>write_sequenced_opt</code>.</p>
+
+      <figure class="code"><figcaption>src/main.rs</figcaption><pre><code class="language-rust">use regolith::{Db, Options, WriteOptions};
+
+fn main() -&gt; regolith::Result&lt;()&gt; {
+    let db = Db::open("state", Options::default())?;
+    // The database default: Eventual.
+    db.put(b"scratch/1", b"cheap")?;
+    // Immediate, for this call only.
+    db.put_opt(&amp;WriteOptions::sync(), b"result/1", b"kept")?;
+    Ok(())
+}</code></pre></figure>
+
+      <div class="table"><table>
+        <thead><tr><th>Field</th><th>Default</th><th>What it does</th></tr></thead>
+        <tbody>
+          <tr><td><code>sync</code></td><td><code>false</code></td><td>Treat this call as <code>Immediate</code>, whatever the database default.</td></tr>
+          <tr><td><code>disable_wal</code></td><td><code>false</code></td><td>Skip the log, so a crash before the next memtable flush loses the write. It's meant for bulk loads.</td></tr>
+          <tr><td><code>no_slowdown</code></td><td><code>false</code></td><td>Fail with <code>Error::Busy</code> under any write stall instead of going ahead or returning a wait.</td></tr>
+          <tr><td><code>low_pri</code></td><td><code>false</code></td><td>Accepted and ignored.</td></tr>
+        </tbody>
+      </table></div>
+      <ul>
+        <li><strong>An override can make a write more durable, never less.</strong> Setting <code>sync: false</code> on an <code>Immediate</code> database still syncs.</li>
+        <li><strong>Batches are atomic in either mode.</strong> Recovery never shows you half of a <code>WriteBatch</code>.</li>
+      </ul>
+
+      <h2 id="group-sync">One sync for many commits</h2>
+      <p>All commits share one lock-free pipeline. Each one takes a slot in order; whichever thread gets to the slot writes the commit's record into the log at its own offset. At <code>Immediate</code>, a commit returns once an fsync covers its record, and a single fsync covers every commit written up to that point. The sync is run by whichever waiting thread claims it, so nobody waits on one particular thread. Readers don't see an <code>Immediate</code> commit until its sync has returned.</p>
+      <pre class="flow">writer A --\
+writer B ----&gt; records written at their offsets --&gt; one fsync --&gt; all three return
+writer C --/</pre>
+      <p>If you'd rather not wait for the sync, a commit can hand back a ticket instead (see <a href="non-blocking.html">Calls that never block</a>).</p>
+
+      <h2 id="wal">What the log records</h2>
+      <p>There's one record in the write-ahead log for each commit, and every record header carries <code>synced_through</code>: the end offset that the log's last completed sync had made durable at the moment the record was written.</p>
+      <pre class="flow">stamp   "REGO" | format = 2 | reserved | head check | nonce | stamp check
+record  len | kind | synced_through | payload check | header check | payload</pre>
+      <ul>
+        <li><strong>Each header checks itself.</strong> The check covers the header's fields, the log's random nonce and the record's own offset. A record copied from another log or another position never verifies, and neither does a value you stored that happens to look like a record.</li>
+        <li><strong>A log is synced before the next one starts.</strong> When the memtable is switched, the log it sealed becomes durable before the new log exists, so only the newest log can end in bytes that no sync covered.</li>
+        <li><strong>A clean close leaves a mark.</strong> <code>Db::close</code> syncs the log and ends it with a close record. Once <code>close</code> returns, every write survives a power cut, in either mode.</li>
+      </ul>
+      <div class="note"><p class="note__title">Upgrading from 0.1.x</p><p>Regolith 0.2 opens a database written by 0.1.x and rewrites its log in format 2, which 0.1.x refuses, so the upgrade is one-way.</p></div>
+
+      <h2 id="replay">Crash or damage: how replay decides</h2>
+      <p>When you open a database, Regolith replays its logs in order, one record at a time, into a fresh memtable. Suppose it hits the first unusable record of the newest log at offset O (torn, zeroed and garbled records all count the same). It then looks through every usable record in the file, including those after the damage, for the largest <code>synced_through</code>, P.</p>
+      <ul>
+        <li><strong>O &lt; P: damage.</strong> A surviving record proves the bytes at O were synced. A crash can't leave a log in that state, so the open is refused with <a href="https://docs.rs/regolith/latest/regolith/enum.Error.html"><code>Error::Corruption</code></a>, which names the file.</li>
+        <li><strong>Otherwise: a crash.</strong> No surviving record proves those bytes were synced, so the open drops everything from O to the end of the file, truncates the file durably, and reports what it dropped.</li>
+        <li><strong>Earlier logs are never cut.</strong> They were synced whole, so any damage in them is media damage, and the open is refused.</li>
+      </ul>
+      <p>Once replay finishes, the recovered writes are rewritten into a fresh log and the open carries on. Under <code>Immediate</code>, a dropped tail never holds an acknowledged write; under <code>Eventual</code>, the database keeps a gap-free prefix of the writes.</p>
+      <div class="note note--warn"><p class="note__title">The one case it can't see</p><p>Rot inside the last synced group of a crashed log looks exactly like a sync that never finished, so it's dropped the same way. Even then, you're told about the drop.</p></div>
+
+      <h3 id="tail-report">The dropped-tail report</h3>
+      <p>Every discard is logged as a warning and counted in the <code>regolith.wal.tail_discarded</code> and <code>regolith.wal.tail_discarded_bytes</code> tickers. It's also passed to <a href="https://docs.rs/regolith/latest/regolith/trait.EventListener.html"><code>EventListener::on_wal_tail_discarded</code></a> on the opening thread before the open returns.</p>
+
+      <figure class="code"><figcaption>src/main.rs</figcaption><pre><code class="language-rust">use std::sync::Arc;
+
+use regolith::{Db, EventListener, Options, WalTailDiscardedInfo};
+
+struct TailAlarm;
+
+impl EventListener for TailAlarm {
+    fn on_wal_tail_discarded(&amp;self, info: &amp;WalTailDiscardedInfo) {
+        eprintln!(
+            "dropped {} bytes of {} from offset {}; kept writes through sequence {}",
+            info.discarded_bytes,
+            info.file_path.display(),
+            info.offset,
+            info.last_sequence,
+        );
+    }
+}
+
+fn main() -&gt; regolith::Result&lt;()&gt; {
+    let options = Options::default().add_listener(Arc::new(TailAlarm));
+    let _db = Db::open("state", options)?;
+    Ok(())
+}</code></pre></figure>
+
+      <p><a href="https://docs.rs/regolith/latest/regolith/struct.WalTailDiscardedInfo.html"><code>WalTailDiscardedInfo</code></a> gives you the file, the offset of the first byte dropped, how many bytes were dropped, and <code>last_sequence</code>: every write at or below that sequence that was in the logs survived. A read-only open replays the same way but leaves the bytes in place, so the next open reports them again. If a listener panics, the open fails.</p>
+
+      <h2 id="manifest">The manifest</h2>
+      <p>The manifest is the log of which tables the database holds at each level. A flush or compaction only becomes part of the database when its edit lands there. Until then the write-ahead log is the source of truth, so if the process crashes mid-flush, the reopen replays the writes.</p>
+      <ul>
+        <li><strong>Edits land whole or not at all.</strong> Each edit is one batch under a single length and checksum, and recovery installs either all of it or none.</li>
+        <li><strong>Edits are synced.</strong> Each batch is synced before the edit returns. The exceptions are batches that only reserve file ids or retire logs.</li>
+        <li><strong>A torn tail follows the log's rule.</strong> A torn last batch is dropped when no later synced batch proves it durable; when one does, the open is refused. A drop is logged as a warning and counted in <code>regolith.manifest.tail_discarded</code> and <code>regolith.manifest.tail_discarded_bytes</code>.</li>
+      </ul>
+
+      <h2 id="failures">When a write or a sync fails</h2>
+      <p>When a log write or sync fails, the commits it left unfinished fail with it, and the database keeps taking writes. The database latches only on a failure the engine can't undo: when the failed records couldn't be cut back out of the log, when the sync that seals or closes a log failed, or when the rollback couldn't finish.</p>
+      <ul>
+        <li><strong>A latched database refuses writes.</strong> Every later write returns <code>Error::WalLatched</code>, which carries the first failure, until you reopen the database. Reads keep working.</li>
+        <li><strong>A refused write changed nothing.</strong> It reached neither the log nor the memtable, so it won't show up after a reopen.</li>
+        <li><strong>The write that caused the latch gets its own failure.</strong> Its record may be in the log, and you'll only know whether it committed after the reopen.</li>
+        <li><strong>Ask without writing.</strong> <a href="https://docs.rs/regolith/latest/regolith/struct.Db.html#method.write_latch"><code>Db::write_latch()</code></a> returns the refusal, or <code>None</code>, in one atomic load.</li>
+        <li><strong>A failed close.</strong> If the sync inside a close fails, the close returns the error and the database refuses writes until it's reopened. There's no telling what reached the device, so the next open recovers the database as it would after a crash.</li>
+      </ul>
+      <p><a href="errors.html">Errors</a> lists every variant and what to do about each one.</p>
+
+      <h2 id="promises">What survives a power cut</h2>
+      <div class="table"><table>
+        <thead><tr><th>Write</th><th>After a power cut</th></tr></thead>
+        <tbody>
+          <tr><td>Returned <code>Ok</code> under <code>Immediate</code>, or with <code>WriteOptions::sync()</code></td><td>Present.</td></tr>
+          <tr><td>Returned <code>Ok</code> under <code>Eventual</code></td><td>Present or lost. What survives is a prefix of the write history, in order, with no gaps.</td></tr>
+          <tr><td>Written with <code>disable_wal</code></td><td>Lost if the crash comes before the next memtable flush.</td></tr>
+          <tr><td>Any write before <code>close</code> returned <code>Ok</code></td><td>Present, in either mode.</td></tr>
+          <tr><td>A <code>WriteBatch</code></td><td>All of it or none of it.</td></tr>
+        </tbody>
+      </table></div>
+      <ul>
+        <li><strong>Never a half state.</strong> Recovery reaches a valid prefix: some number of writes applied in order, with no gaps and no half-applied batch.</li>
+        <li><strong>Never silent.</strong> Dropped bytes are reported with their file and offset. If a sync made the bytes durable, damage to them refuses the open instead of dropping them.</li>
+        <li><strong>Positions and ids follow the mode.</strong> Under <code>Eventual</code>, a crash can hand the positions of lost log appends to later entries; see <a href="data-model.html">Shaping data</a>.</li>
+      </ul>
+    </article>
+    <nav class="pager" aria-label="Chapters"></nav>
+  </main>
+  <aside class="toc" aria-label="On this page"></aside>
+</div>
+<footer class="foot">
+  <div class="foot__meta">
+    <a class="wordmark" href="../"><svg width="18" height="18" viewBox="0 0 32 32" aria-hidden="true"><rect x="2" y="6" width="28" height="4" rx="2" fill="currentColor"/><rect x="2" y="14" width="19" height="4" rx="2" fill="currentColor" opacity="0.62"/><rect x="2" y="22" width="12" height="4" rx="2" fill="currentColor" opacity="0.34"/></svg>Regolith</a>
+    <div class="foot__links">
+      <a href="../">home</a>
+      <a href="./">docs</a>
+      <a href="https://docs.rs/regolith">api</a>
+      <a href="../perf.html">perf</a>
+      <a href="https://github.com/sourcenetwork/regolith">source</a>
+      <a href="https://crates.io/crates/regolith">crates.io</a>
+      <a href="https://source.network">source.network</a>
+    </div>
+    <span class="foot__note">Apache-2.0 or MIT &middot; pre-1.0</span>
+  </div>
+</footer>
+</body>
+</html>

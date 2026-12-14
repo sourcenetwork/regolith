@@ -1,0 +1,213 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>Snapshots: Regolith Docs</title>
+<meta name="description" content="Point-in-time reads that never block a writer, through sequence numbers.">
+<meta property="og:title" content="Snapshots: Regolith Docs">
+<meta property="og:description" content="Point-in-time reads that never block a writer, through sequence numbers.">
+<meta property="og:type" content="article">
+<meta property="og:url" content="https://sourcenetwork.github.io/regolith/docs/snapshots.html">
+<meta property="og:image" content="https://github.com/sourcenetwork/regolith/raw/main/art/regolith_banner_2048x512.png">
+<link rel="canonical" href="https://sourcenetwork.github.io/regolith/docs/snapshots.html">
+<meta name="theme-color" content="#050705">
+<meta name="color-scheme" content="dark">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%23050705'/%3E%3Crect x='6' y='8' width='20' height='3.4' rx='1.7' fill='%2339e265'/%3E%3Crect x='6' y='14.3' width='14' height='3.4' rx='1.7' fill='%2306b250'/%3E%3Crect x='6' y='20.6' width='9' height='3.4' rx='1.7' fill='%230a5629'/%3E%3C/svg%3E">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Funnel+Display:wght@400;500&family=Inter:wght@300;400;500&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="docs.css">
+<script src="docs.js" defer></script>
+</head>
+<body>
+<a class="skip" href="#content">Skip to content</a>
+<header class="bar">
+  <button class="menu-btn" type="button" aria-label="Chapters" aria-controls="side" aria-expanded="false"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M4 6h16M4 12h16M4 18h16"/></svg></button>
+  <a class="wordmark" href="../">
+    <svg width="20" height="20" viewBox="0 0 32 32" aria-hidden="true"><rect x="2" y="6" width="28" height="4" rx="2" fill="currentColor"/><rect x="2" y="14" width="19" height="4" rx="2" fill="currentColor" opacity="0.62"/><rect x="2" y="22" width="12" height="4" rx="2" fill="currentColor" opacity="0.34"/></svg>
+    Regolith<span class="wordmark__tag">docs</span>
+  </a>
+  <nav class="bar__links" aria-label="Main">
+    <a href="../#features">Features</a>
+    <a href="../#usage">Usage</a>
+    <a href="../perf.html">Performance</a>
+    <a href="./" aria-current="page">Docs</a>
+    <a href="https://docs.rs/regolith">API</a>
+  </nav>
+  <div class="bar__end">
+    <button class="search-btn" type="button" data-search aria-label="Search the docs"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg><span class="search-btn__label">Search</span><kbd><span data-mod>Ctrl</span> K</kbd></button>
+    <a class="bar__cta" href="https://github.com/sourcenetwork/regolith">GitHub</a>
+  </div>
+</header>
+<div class="docs">
+  <nav class="side" id="side" aria-label="Chapters"></nav>
+  <main class="main" id="content">
+    <article class="article">
+      <p class="eyebrow"></p>
+      <h1>Snapshots</h1>
+      <p class="lede">Point-in-time reads that never block a writer, built on one global sequence number.</p>
+      <aside class="why">
+        <p class="why__title">Why it matters for agents</p>
+        <p>An agent that plans over shared state needs that state to hold still while it reads, even as other workers keep writing. A plan built from half of one write and half of the next is wrong in ways nobody notices. Storage built for one person at a time gets consistency by making readers and writers wait for each other. A Regolith snapshot is a sequence number instead: taking one copies nothing, reading through it takes no lock, and no writer ever waits for it.</p>
+      </aside>
+
+      <h2 id="taking">Taking a snapshot</h2>
+      <p><code>Db::snapshot</code> gives you a <a href="https://docs.rs/regolith/latest/regolith/struct.Snapshot.html">Snapshot</a>, which marks a fixed point in the database's history. Every read through it sees the database exactly as it was when you took the snapshot, and later writes stay invisible to it.</p>
+
+      <figure class="code"><figcaption>src/main.rs</figcaption><pre><code class="language-rust">use regolith::{Db, Options};
+
+fn main() -&gt; regolith::Result&lt;()&gt; {
+    let db = Db::open("my_db", Options::default())?;
+    db.put(b"plan", b"v1")?;
+
+    let snap = db.snapshot();
+    db.put(b"plan", b"v2")?;
+    db.delete(b"plan")?;
+
+    assert_eq!(snap.get(b"plan")?.as_deref(), Some(&amp;b"v1"[..])); // still v1
+    assert_eq!(db.get(b"plan")?, None);                          // now gone
+    Ok(())
+}</code></pre></figure>
+
+      <ul>
+        <li><strong>It's cheap to take.</strong> No data is copied: the call reads the current sequence number and registers it, so compaction knows what to keep.</li>
+        <li><strong>Share it.</strong> <code>Snapshot</code> is <code>Send</code> and <code>Sync</code>, and its read methods take <code>&amp;self</code>, so several threads can read through one snapshot.</li>
+        <li><strong>One snapshot, one view.</strong> When reads have to agree with each other (a check, then a decision), take a snapshot and do every read through it. Separate <code>Db::get</code> calls each read the newest state at the time of the call.</li>
+      </ul>
+
+      <h2 id="sequence-numbers">Sequence numbers</h2>
+      <p>Every commit takes a number from one global, increasing sequence, and each stored version carries the sequence of the commit that wrote it. A snapshot is one of those numbers (<code>Snapshot::sequence</code> returns it), and reading through it gives you, for each key, the newest version at or below that number.</p>
+      <pre class="flow">seq 10  put plan=v1
+seq 11  put plan=v2     snapshot at 10 sees v1
+seq 12  delete plan     snapshot at 11 sees v2
+                        snapshot at 12 sees nothing</pre>
+      <ul>
+        <li><strong>Only finished commits.</strong> A snapshot takes the newest sequence whose commit is fully written. That means its log record is written (and synced, under <code>DurabilityMode::Immediate</code>) and its operations are applied to the memtable, so a commit that's still in flight is never half visible.</li>
+        <li><strong>Pairs with the write.</strong> <code>Db::write_sequenced</code> returns the sequence a batch committed at. A snapshot taken afterwards reports at least that value, and one taken before reports less.</li>
+        <li><strong><code>Db::latest_sequence</code></strong> is the sequence a snapshot taken right now would read at, and it never decreases while the database is open.</li>
+        <li><strong>Within one database.</strong> A sequence orders commits only in the database that issued it. Don't carry one across <code>drop_all</code> or into a restored database.</li>
+      </ul>
+
+      <figure class="code"><pre><code class="language-rust"># use regolith::{Db, Options};
+#
+# fn main() -&gt; regolith::Result&lt;()&gt; {
+# let db = Db::open("my_db", Options::default())?;
+use regolith::WriteBatch;
+
+let mut batch = WriteBatch::new();
+batch.put(b"note", b"seen");
+let seq = db.write_sequenced(batch)?;
+
+let snap = db.snapshot();
+assert!(snap.sequence() &gt;= seq); // this snapshot sees the batch
+# Ok(())
+# }</code></pre></figure>
+
+      <h2 id="reading">Reading through a snapshot</h2>
+      <p>A snapshot has the read side of <code>Db</code>, with each method anchored at the snapshot's sequence.</p>
+      <div class="table"><table>
+        <thead><tr><th>Method</th><th>Returns</th></tr></thead>
+        <tbody>
+          <tr><td><code>get</code>, <code>get_slice</code></td><td>The value at the snapshot, copied or as a zero-copy <code>DbSlice</code></td></tr>
+          <tr><td><code>has</code>, <code>get_size</code></td><td>Whether a value exists, or its length, without the copy</td></tr>
+          <tr><td><code>multi_get</code></td><td>One <code>Option&lt;Vec&lt;u8&gt;&gt;</code> per key</td></tr>
+          <tr><td><code>iter</code>, <code>owned_iter</code>, <code>into_owned_iter</code></td><td>A cursor over the snapshot (see <a href="iterators.html">Iterators and streams</a>)</td></tr>
+          <tr><td><code>scan_stream</code>, <code>into_scan_stream</code></td><td>A lazy scan of a key range</td></tr>
+          <tr><td><code>scan_page</code></td><td>At most <code>limit</code> entries, and the key to continue from</td></tr>
+          <tr><td><code>scan</code></td><td>The whole range as a <code>Vec</code></td></tr>
+        </tbody>
+      </table></div>
+      <p><code>get</code>, <code>get_slice</code>, <code>has</code>, <code>get_size</code>, <code>multi_get</code>, <code>iter</code>, <code>scan</code> and <code>scan_page</code> each have a <code>_cf</code> form for a <a href="data-model.html">column family</a>; the owned iterators and the streams don't. There's no separate read-options type, because the snapshot is the read option. For a paged walk that must not shift between pages, call <code>Snapshot::scan_page</code> repeatedly and pass each page's <code>next_start</code> back as <code>start</code>.</p>
+
+      <figure class="code"><pre><code class="language-rust"># use regolith::{Db, Options};
+#
+# fn main() -&gt; regolith::Result&lt;()&gt; {
+# let db = Db::open("my_db", Options::default())?;
+# for i in 0..250u32 {
+#     db.put(format!("key/{i:04}").as_bytes(), b"v")?;
+# }
+let snap = db.snapshot();
+let mut start: Option&lt;Vec&lt;u8&gt;&gt; = None;
+loop {
+    let page = snap.scan_page(start.as_deref(), None, 100)?;
+    for (key, value) in &amp;page.entries {
+        // every page reads the same point in time
+#         assert_eq!(snap.get(key)?.as_deref(), Some(&amp;value[..]));
+    }
+    match page.next_start {
+        Some(next) =&gt; start = Some(next),
+        None =&gt; break,
+    }
+}
+# Ok(())
+# }</code></pre></figure>
+
+      <h2 id="no-blocking">Readers never block writers</h2>
+      <p>A read loads the published view of the database (the memtables and the current set of tables) without taking a lock, and then walks it at the snapshot's sequence. Writers keep committing while snapshots are open. No snapshot waits for a writer, and no writer waits for a snapshot.</p>
+      <div class="contrast">
+        <div><h4>Built for people</h4><ul><li>A reader takes a lock, or a writer waits for readers to finish.</li><li>A long-running report stalls the edits queued behind it.</li><li>You pay for consistency in waiting.</li></ul></div>
+        <div><h4>Built for agents</h4><ul><li>A snapshot is a number; reading through it takes no lock.</li><li>Readers and writers run side by side in one process.</li><li>You pay for consistency in disk space, for the versions kept.</li></ul></div>
+      </div>
+      <p>Call <code>with_read_mode(ReadMode::CacheOnly(queue.id()))</code> on a snapshot and its reads never touch the device: each one returns <code>Error::WouldBlock</code> instead of waiting on a block the cache doesn't hold. See <a href="non-blocking.html">Calls that never block</a>.</p>
+
+      <h2 id="cost">What holding one costs</h2>
+      <p>Taking a snapshot is free, and reading through one is cheap; you pay for holding it. While a snapshot at sequence <code>S</code> is alive, compaction keeps every version that a read at <code>S</code> needs, so overwritten and deleted data stays on disk until no snapshot can see it.</p>
+      <ul>
+        <li><strong>Space grows with age.</strong> The older the snapshot and the busier the writers, the more old versions it holds back.</li>
+        <li><strong>Deleted ranges wait.</strong> A table holding a deletion newer than the oldest live snapshot isn't compacted for its deletions until that snapshot is dropped. Until then, scans over a range deleted since the snapshot keep stepping over the deleted entries.</li>
+        <li><strong>Compaction still works.</strong> It still drops what no reader can see, and it folds merge operands between one snapshot and the next.</li>
+        <li><strong>Cursors pin too.</strong> An iterator or stream made from a snapshot holds its own pin for as long as it lives, even after the <code>Snapshot</code> itself is dropped. An open transaction pins its snapshot as well.</li>
+      </ul>
+      <div class="note note--warn"><p class="note__title">A compaction filter isn't held back</p><p>Live snapshots don't stop a <a href="data-model.html">compaction filter</a> from running. If it changes or removes a value that a live snapshot can see, that snapshot reads the changed result from then on, and the same goes for a transaction's snapshot. A filter that only removes values readers already treat as absent, such as expired TTL values, changes nothing a snapshot sees.</p></div>
+      <p>To see what's pinned, check two properties. <code>db.get_int_property("regolith.num-snapshots")</code> counts live snapshot pins, and <code>"regolith.oldest-snapshot-time"</code> gives the Unix time, in seconds, of the oldest one, or <code>None</code> if there are none.</p>
+
+      <h2 id="release">Releasing a snapshot</h2>
+      <p>Dropping a <code>Snapshot</code> releases it, on whichever thread drops it, so there's no release call to forget. Once the last pin on old versions is gone, later compactions can reclaim their space.</p>
+      <p>Before a clean shutdown, you can call <code>Db::wait_for_snapshots</code>. It returns a <a href="https://docs.rs/regolith/latest/regolith/struct.SnapshotWait.html">SnapshotWait</a> that tracks every pin still live, including cursors and open transactions. You can ask it, await it, or block on it:</p>
+
+      <figure class="code"><pre><code class="language-rust"># use regolith::{Db, Options};
+#
+# fn main() -&gt; regolith::Result&lt;()&gt; {
+# let db = Db::open("my_db", Options::default())?;
+use std::time::Duration;
+
+let snapshot = db.snapshot();
+let readers = db.wait_for_snapshots();
+assert_eq!(readers.pinned(), 1);           // ask: never waits
+
+drop(snapshot);
+assert!(readers.is_ready());
+assert_eq!(readers.wait(Duration::from_secs(5)), 0); // block, with a timeout
+db.close()?;
+# Ok(())
+# }</code></pre></figure>
+
+      <ul>
+        <li><strong><code>pinned</code> and <code>is_ready</code></strong> read the live pins and never wait.</li>
+        <li><strong>As a <code>Future</code></strong>, it's ready once nothing is pinned. It doesn't need a runtime, because releasing the last pin wakes the task.</li>
+        <li><strong><code>wait(timeout)</code></strong> parks the thread and returns the number of pins still live when it stops.</li>
+        <li><strong>Optional.</strong> <code>Db::close</code> doesn't require it. A database closed while snapshots are live is consistent, just untidy: the tables they pin are left on disk with their readers open.</li>
+      </ul>
+    </article>
+    <nav class="pager" aria-label="Chapters"></nav>
+  </main>
+  <aside class="toc" aria-label="On this page"></aside>
+</div>
+<footer class="foot">
+  <div class="foot__meta">
+    <a class="wordmark" href="../"><svg width="18" height="18" viewBox="0 0 32 32" aria-hidden="true"><rect x="2" y="6" width="28" height="4" rx="2" fill="currentColor"/><rect x="2" y="14" width="19" height="4" rx="2" fill="currentColor" opacity="0.62"/><rect x="2" y="22" width="12" height="4" rx="2" fill="currentColor" opacity="0.34"/></svg>Regolith</a>
+    <div class="foot__links">
+      <a href="../">home</a>
+      <a href="./">docs</a>
+      <a href="https://docs.rs/regolith">api</a>
+      <a href="../perf.html">perf</a>
+      <a href="https://github.com/sourcenetwork/regolith">source</a>
+      <a href="https://crates.io/crates/regolith">crates.io</a>
+      <a href="https://source.network">source.network</a>
+    </div>
+    <span class="foot__note">Apache-2.0 or MIT &middot; pre-1.0</span>
+  </div>
+</footer>
+</body>
+</html>
