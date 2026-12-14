@@ -1,0 +1,40 @@
+# Regolith
+
+> The storage engine for software that doesn't wait for a person. From the first key to production, one idea at a time.
+
+Regolith is an embedded, transactional key-value storage engine written in pure Rust. These are its Docs as Markdown, in reading order. Every Rust example is a full program the site's check compiles, lints and runs before it is published. The API reference is at https://docs.rs/regolith.
+
+## Start
+
+- [Why Regolith](https://sourcenetwork.github.io/regolith/docs/why.md): The data layer agents need, and why the tools built for people fall short.
+- [Setup](https://sourcenetwork.github.io/regolith/docs/setup.md): Add the crate, open a database, write and read your first keys.
+- [How it works](https://sourcenetwork.github.io/regolith/docs/how-it-works.md): Memtable, write-ahead log, sorted tables and compaction: the few ideas the rest builds on.
+
+## Core
+
+- [Reads and writes](https://sourcenetwork.github.io/regolith/docs/reads-writes.md): Put, get, delete, atomic batches, zero-copy values and range deletes.
+- [Snapshots](https://sourcenetwork.github.io/regolith/docs/snapshots.md): Point-in-time reads that never block a writer, through sequence numbers.
+- [Iterators and streams](https://sourcenetwork.github.io/regolith/docs/iterators.md): Range scans, prefix scans, tailing iterators and bounded-memory write streams.
+- [Transactions](https://sourcenetwork.github.io/regolith/docs/transactions.md): Optimistic and pessimistic transactions, isolation levels, conflicts and retries.
+- [Calls that never block](https://sourcenetwork.github.io/regolith/docs/non-blocking.md): Pending instead of waiting: I/O queues, commit tickets and polling.
+
+## Data
+
+- [Shaping data](https://sourcenetwork.github.io/regolith/docs/data-model.md): Column families, merge operators, compaction filters, TTL and allocation.
+
+## Safety
+
+- [Durability and recovery](https://sourcenetwork.github.io/regolith/docs/durability.md): What a commit promises, when it reaches the disk, and how a crash is replayed.
+- [Encryption at rest](https://sourcenetwork.github.io/regolith/docs/encryption.md): Sealed tables, logs and manifests through a key provider you own.
+- [Backups and checkpoints](https://sourcenetwork.github.io/regolith/docs/backups.md): Backups, restores, hardlinked checkpoints and ingesting tables built elsewhere.
+
+## Ship it
+
+- [Platforms](https://sourcenetwork.github.io/regolith/docs/platforms.md): Servers, browsers, WASI and small devices: one engine, the same files.
+- [Production](https://sourcenetwork.github.io/regolith/docs/production.md): Options that matter, statistics, events, rate limits and health.
+- [Errors](https://sourcenetwork.github.io/regolith/docs/errors.md): Every error you may meet, what it means and what to do.
+
+## Optional
+
+- [All pages in one file](https://sourcenetwork.github.io/regolith/llms-full.txt): every page above, in order
+- [API reference](https://docs.rs/regolith): every public item
