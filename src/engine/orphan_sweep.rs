@@ -63,9 +63,9 @@ enum Kind {
     /// An SSTable, whose removal renames it aside when a handle still
     /// reads it (`env::open_file_limit`).
     Tables,
-    /// A blob file. Nothing renames one aside: it is read at offsets by
-    /// the version that names it, and only once no version names it is it
-    /// unlinked.
+    /// A blob file, which `env::open_file_limit` manages for the same
+    /// reason it manages a table: a version holds its reader for that
+    /// version's lifetime.
     Blobs,
 }
 
@@ -75,10 +75,6 @@ impl Kind {
             Kind::Tables => "sst",
             Kind::Blobs => "blob",
         }
-    }
-
-    fn renames_aside(self) -> bool {
-        matches!(self, Kind::Tables)
     }
 
     fn describe(self) -> &'static str {
@@ -156,9 +152,11 @@ fn sweep(
     }
     for entry in env.read_dir(dir)? {
         let entry = entry?;
-        // A table renamed aside on removal while a handle read it (see
-        // `env::open_file_limit`): its handles died with the process.
-        let removed = kind.renames_aside() && crate::env::is_removed_table(&entry.path);
+        // A file renamed aside on removal while a handle read it (see
+        // `env::open_file_limit`): its handles died with the process. Its
+        // name still ends in the removed suffix, so `file_id` cannot read
+        // an id out of it and the check below would keep it forever.
+        let removed = crate::env::is_removed_file(&entry.path);
         if !removed {
             let Some(id) = file_id(&entry.path, kind) else {
                 continue;
@@ -270,6 +268,21 @@ mod tests {
         assert_eq!(report.files, 1);
         assert!(!dir.path().join("000003.sst.removed-17").exists());
         assert!(dir.path().join("000004.sst").exists());
+    }
+
+    /// A blob file's removal renames it aside for the same reason a table's
+    /// does, so both sweeps have to reclaim one their handles outlived.
+    #[test]
+    fn removes_blob_files_renamed_aside_on_removal() {
+        let dir = tempfile::tempdir().unwrap();
+        touch(dir.path(), "000003.blob.removed-17", 10);
+        touch(dir.path(), "000004.blob", 1);
+        let report =
+            sweep_unreferenced_blob_files(&*std_env(), dir.path(), &version_with_next_id(4))
+                .unwrap();
+        assert_eq!(report.files, 1);
+        assert!(!dir.path().join("000003.blob.removed-17").exists());
+        assert!(dir.path().join("000004.blob").exists());
     }
 
     #[test]

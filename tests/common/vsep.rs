@@ -598,6 +598,73 @@ fn le64(b: &[u8]) -> u64 {
     u64::from_le_bytes(b[..8].try_into().unwrap())
 }
 
+/// A blob record's checksum over its key and value, as `BlobReader::read` computes it: XXH3 of the
+/// domain, then each part behind its length as a little-endian `u64`. Repeated here because the
+/// engine's copy is `pub(crate)`; a mismatch with `checksum::blob_record` fails every recovery test.
+fn record_checksum(key: &[u8], value: &[u8]) -> u32 {
+    let mut hasher = xxhash_rust::xxh3::Xxh3Default::new();
+    hasher.update(b"regolith/blob-record/v1");
+    for part in [key, value] {
+        hasher.update(&(part.len() as u64).to_le_bytes());
+        hasher.update(part);
+    }
+    hasher.digest() as u32
+}
+
+/// A stored body is a pointer when it is 29 bytes and starts with the format byte 1.
+pub fn pointer_file(body: &[u8]) -> Option<u64> {
+    (body.len() == 29 && body[0] == 1).then(|| le64(&body[1..9]))
+}
+
+/// The value a pointer names, read from its blob file with no engine code.
+pub fn resolve(db_dir: &Path, key: &[u8], body: &[u8]) -> Vec<u8> {
+    let (file, offset, len) = (
+        le64(&body[1..9]),
+        le64(&body[9..17]) as usize,
+        le64(&body[17..25]) as usize,
+    );
+    let path = db_dir.join("blobs").join(blob_name(file));
+    let bytes = std::fs::read(&path).unwrap_or_else(|e| {
+        panic!(
+            "a pointer names {}, which cannot be read: {e}",
+            path.display()
+        )
+    });
+    assert!(
+        offset + 16 <= bytes.len(),
+        "pointer past the end of {}",
+        path.display()
+    );
+    let key_len = le32(&bytes[offset + 4..]) as usize;
+    assert_eq!(
+        le64(&bytes[offset + 8..]) as usize,
+        len,
+        "record length disagrees with its pointer in {}",
+        path.display()
+    );
+    let (start, end) = (offset + 16, offset + 16 + key_len + len);
+    assert!(
+        end <= bytes.len(),
+        "record runs past the end of {}",
+        path.display()
+    );
+    let (stored_key, stored) = (&bytes[start..start + key_len], &bytes[start + key_len..end]);
+    assert!(
+        stored_key.ends_with(key),
+        "record at {offset} in {} is for another key",
+        path.display()
+    );
+    // What `BlobReader::read` refuses, this helper must refuse too, or the crash and power-loss
+    // checks would accept a corrupted record the engine will not read back.
+    assert_eq!(
+        record_checksum(stored_key, stored),
+        le32(&bytes[offset..]),
+        "record at {offset} in {} failed its checksum",
+        path.display()
+    );
+    stored.to_vec()
+}
+
 /// The blob files left in the blobs directory after the open's sweep: it removes every blob file
 /// the version does not name, bar one whose id the version has not yet handed out from.
 pub fn live_blob_files(db_dir: &Path) -> BTreeSet<u64> {
@@ -620,6 +687,13 @@ pub fn live_blob_files(db_dir: &Path) -> BTreeSet<u64> {
 /// Whole records from byte 0 to the exact end of the file; the record count. Strict: for a file
 /// the version names, which the open has already held to its recorded size.
 pub fn walk_blob_file_exact(path: &Path) -> usize {
+    walk_blob_file(path)
+}
+
+/// Whole records from byte 0 to the exact end of the file, each held to its checksum; the
+/// record count. Strict: for a file the version names, which the open has already held to
+/// its recorded size.
+pub fn walk_blob_file(path: &Path) -> usize {
     let bytes = std::fs::read(path)
         .unwrap_or_else(|e| panic!("blob file {} unreadable: {e}", path.display()));
     let (mut at, mut records) = (0usize, 0usize);
@@ -633,6 +707,16 @@ pub fn walk_blob_file_exact(path: &Path) -> usize {
         assert!(
             end <= bytes.len(),
             "{}: record at {at} runs past the end of the file",
+            path.display()
+        );
+        let key_len = le32(&bytes[at + 4..]) as usize;
+        assert_eq!(
+            record_checksum(
+                &bytes[at + 16..at + 16 + key_len],
+                &bytes[at + 16 + key_len..end]
+            ),
+            le32(&bytes[at..]),
+            "{}: record at {at} failed its checksum",
             path.display()
         );
         at = end;

@@ -5,6 +5,8 @@
 
 use std::sync::Arc;
 
+use crate::engine::blob::BLOB_POINTER_LEN;
+use crate::engine::blob::pointer::BlobPointer;
 use crate::engine::block_cache::BlockCache;
 use crate::engine::internal_key::{VALUE_TYPE_BLOB_INDEX, decode_internal_key};
 use crate::{Db, MergeOperator, Options};
@@ -52,6 +54,23 @@ fn blob_index_entries(db: &Db) -> usize {
         .flat_map(|table| table.reader.iter_internal(&cache).unwrap())
         .filter(|(key, _)| decode_internal_key(key).2 == VALUE_TYPE_BLOB_INDEX)
         .count()
+}
+
+/// The body the current version's tables store for `user_key`, unresolved: what
+/// `db.get` would hand back only if nothing were a pointer. A read resolves a
+/// pointer, so a test that needs the stored bytes reads the table itself.
+fn stored_body(db: &Db, user_key: &[u8]) -> Vec<u8> {
+    let version = db.engine().versions.current();
+    let cache = BlockCache::new(0);
+    let prefixed = crate::column_family::prefix_key(crate::column_family::DEFAULT_CF_ID, user_key);
+    for table in version.levels.iter().flatten() {
+        for (key, value) in table.reader.iter_internal(&cache).unwrap() {
+            if crate::engine::internal_key::user_key_of(&key) == prefixed {
+                return value;
+            }
+        }
+    }
+    panic!("no table of the current version holds {user_key:?}");
 }
 
 /// Every live entry, ascending by user key.
@@ -317,4 +336,61 @@ fn a_range_deleted_key_over_a_damaged_blob_record_reads_as_absent() {
     );
     let scan = db.scan(Some(hidden), Some(b"a-hidden\x00")).unwrap();
     assert!(scan.is_empty(), "the scan yielded the hidden key: {scan:?}");
+}
+
+/// Each separating flush leaves its own blob file, and there are far more of
+/// them than the store has open-file slots. A reopen must nonetheless hand
+/// every separated value back byte for byte: a blob file holds no descriptor
+/// for its version's lifetime, it is reopened for the read that needs it.
+#[test]
+fn a_store_with_more_blob_files_than_open_file_slots_reads_every_value_back() {
+    const FLUSHES: u8 = 16;
+    const SLOTS: usize = 4;
+    let dir = tempfile::tempdir().unwrap();
+    let options = separating().max_open_files(SLOTS);
+    {
+        let db = Db::open(dir.path(), options.clone()).unwrap();
+        for i in 0..FLUSHES {
+            let key = [b'b', i];
+            db.put(&key, &large(&key, 512)).unwrap();
+            db.flush().unwrap();
+        }
+        db.close().unwrap();
+    }
+
+    let db = Db::open(dir.path(), options).unwrap();
+    assert_eq!(
+        db.engine().versions.current().blob_files.len(),
+        FLUSHES as usize,
+        "the flushes did not leave one blob file each"
+    );
+    for i in 0..FLUSHES {
+        let key = [b'b', i];
+        // The read path: what a caller sees, which is the value even though the
+        // table holds a pointer.
+        assert_eq!(
+            db.get(&key).unwrap().expect("a flushed key reads back"),
+            large(&key, 512),
+            "the read for {key:?} did not resolve its pointer"
+        );
+        let stored = stored_body(&db, &key);
+        assert_eq!(stored.len(), BLOB_POINTER_LEN, "not the stored pointer");
+        let pointer = BlobPointer::decode(&stored).unwrap();
+        let file = db
+            .engine()
+            .versions
+            .current()
+            .blob_file(pointer.file_number)
+            .expect("a live pointer names a file the version keeps")
+            .clone();
+        // A record repeats the key as the tree stores it, in its prefixed form.
+        let record_key =
+            crate::column_family::prefix_key(crate::column_family::DEFAULT_CF_ID, &key);
+        assert_eq!(
+            file.read(&record_key, pointer.offset, pointer.len).unwrap(),
+            large(&key, 512),
+            "blob file {} did not hand back the value for {key:?}",
+            pointer.file_number
+        );
+    }
 }
