@@ -48,10 +48,12 @@ use std::path::{Path, PathBuf};
 #[cfg(test)]
 use std::fs::OpenOptions;
 use std::sync::Arc;
+use std::sync::Weak;
 
 use crate::env::{BufferedWriter, Env, WriteMode};
 
 use super::blob::file::BlobReader;
+use super::block_cache::BlockCache;
 use super::checksum;
 use super::seal::Keyring;
 use super::sstable::{
@@ -796,6 +798,10 @@ pub(crate) struct VersionSet {
     /// Set when the manifest on disk is sealed: every batch appended to it
     /// is sealed under the keyring's current key and bound to its salt.
     sealing: Option<ManifestSeal>,
+    /// The cache every read under this set carries, so a blob file the set
+    /// publishes can queue a `CacheOnly` read of its records. Held weakly:
+    /// the cache outlives the set on its own.
+    io_cache: Option<Weak<BlockCache>>,
     /// Every key a batch of the manifest on disk is sealed under, so a
     /// rotation can tell whether the file still names a retired key.
     sealed_under: Vec<KeyId>,
@@ -833,6 +839,25 @@ struct ManifestReplay {
 }
 
 impl VersionSet {
+    /// Attach `cache`, which every read under this set carries, so the blob
+    /// files the set publishes serve a `CacheOnly` read through its queues.
+    ///
+    /// Called once, by the engine that owns the set.
+    pub(crate) fn attach_io_cache(&mut self, cache: Weak<BlockCache>) {
+        for file in &self.current.blob_files {
+            file.attach(Weak::clone(&cache));
+        }
+        self.io_cache = Some(cache);
+    }
+
+    /// Let `file` queue its `CacheOnly` reads on the cache this set carries,
+    /// if the engine gave it one.
+    fn attach_blob_io(&self, file: &Arc<BlobReader>) {
+        if let Some(cache) = &self.io_cache {
+            file.attach(Weak::clone(cache));
+        }
+    }
+
     /// Create or recover a VersionSet from the given directory, with an
     /// explicit policy for how the readers it opens hold their index and
     /// filter blocks.
@@ -984,6 +1009,7 @@ impl VersionSet {
             unlogged,
             range_deletes_checked,
             sync_check_record,
+            io_cache: None,
         };
         // The one-time conversion of a database written without encryption
         // and opened with a key provider: its manifest names every table
@@ -1101,6 +1127,7 @@ impl VersionSet {
             unlogged: Vec::new(),
             range_deletes_checked: replay.range_deletes_checked,
             sync_check_record: false,
+            io_cache: None,
         })
     }
 
@@ -1201,6 +1228,7 @@ impl VersionSet {
                     // are equal by construction, and the reader's is the one
                     // that can be read without trusting the log.
                     debug_assert_eq!(file.len(), *size);
+                    self.attach_blob_io(file);
                     version.add_blob_file(Arc::clone(file));
                 }
                 VersionEdit::RemoveBlobFile { file_number } => {

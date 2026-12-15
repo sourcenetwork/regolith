@@ -890,6 +890,10 @@ impl RegolithEngine {
             )
             .with_stats(options.statistics.clone()),
         );
+        // Every blob file the set publishes from here serves a `CacheOnly`
+        // read on the queue of the call that made it, so the records a
+        // version names are read through the same cache a block miss is.
+        versions.run(|versions| versions.attach_io_cache(Arc::downgrade(&cache)));
         let compaction_opts = options.to_compaction_options();
 
         let compaction_gate = CompactionGate::new();
@@ -943,6 +947,7 @@ impl RegolithEngine {
             options.clone(),
             Arc::clone(&background_health),
             Arc::clone(&stall_signal),
+            Arc::clone(&cache),
         ));
         compaction.set_flush(Box::new({
             let flusher = Arc::clone(&flusher);
@@ -1130,6 +1135,10 @@ impl RegolithEngine {
             frozen: Vec::new(),
             version: versions.current(),
         }));
+        // Every blob file the set publishes from here serves a `CacheOnly`
+        // read on the queue of the call that made it, so the records a
+        // version names are read through the same cache a block miss is.
+        versions.run(|versions| versions.attach_io_cache(Arc::downgrade(&cache)));
         versions.attach_view(Arc::clone(&view));
         let snapshot_registry = Arc::new(SnapshotRegistry::with_env(Arc::clone(&env)));
         let cached_stall_level = Arc::new(AtomicU8::new(0));
@@ -1150,6 +1159,7 @@ impl RegolithEngine {
             options.clone(),
             Arc::clone(&background_health),
             Arc::clone(&stall_signal),
+            Arc::clone(&cache),
         ));
 
         Ok(Arc::new_cyclic(|me| Self {

@@ -263,6 +263,62 @@ fn a_merge_over_a_separated_base_and_a_pointer_width_operand_sees_the_values() {
 }
 
 #[test]
+fn a_covering_range_tombstone_over_a_separated_chain_hands_the_fold_bytes() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Db::open(
+        dir.path(),
+        separating().merge_operator(Some(Arc::new(Append))),
+    )
+    .unwrap();
+    // A separated base in one table, a range delete over it, and an operand
+    // above the delete in the next: the tombstone hides the base, so the fold
+    // starts from nothing and is handed the operand's own bytes.
+    db.put(b"k", &vec![b'B'; 4096]).unwrap();
+    db.flush().unwrap();
+    db.delete_range(b"k", b"l").unwrap();
+    db.merge(b"k", b"operand").unwrap();
+    db.flush().unwrap();
+
+    assert_eq!(
+        db.get(b"k").unwrap(),
+        Some(b"operand".to_vec()),
+        "the fold was not handed the operand's bytes"
+    );
+    assert_eq!(
+        db.scan(None, None).unwrap(),
+        vec![(b"k".to_vec(), b"operand".to_vec())]
+    );
+}
+
+#[test]
+fn a_pointer_newer_than_a_covering_range_tombstone_is_folded_as_its_bytes() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Db::open(
+        dir.path(),
+        separating().merge_operator(Some(Arc::new(Append))),
+    )
+    .unwrap();
+    // The pointer stands above the tombstone, which therefore cannot hide it:
+    // it is the chain's base, and what the fold is handed has to be the value
+    // in the blob file rather than the 29 bytes that name it.
+    db.put(b"k", &vec![b'B'; 4096]).unwrap();
+    db.flush().unwrap();
+    db.delete_range(b"k", b"l").unwrap();
+    let newer = vec![b'N'; 4096];
+    db.put(b"k", &newer).unwrap();
+    db.merge(b"k", b"x").unwrap();
+    db.flush().unwrap();
+
+    let mut expected = newer.clone();
+    expected.push(b'x');
+    assert_eq!(
+        db.get(b"k").unwrap().as_deref(),
+        Some(expected.as_slice()),
+        "the fold was handed the tombstone's base, or a pointer's bytes"
+    );
+}
+
+#[test]
 fn a_compaction_copies_the_pointer_with_its_type() {
     let dir = tempfile::tempdir().unwrap();
     let db = Db::open(dir.path(), separating()).unwrap();
@@ -798,4 +854,101 @@ fn review_manifest_rewrite_keeps_blob_files() {
     }
     let db = Db::open(dir.path(), separating()).unwrap();
     assert_eq!(db.get(b"k").unwrap(), Some(large));
+}
+
+/// Rewrites the one key it is told to to exactly a pointer's width, so a
+/// compaction writes back 29 bytes that are a caller's value and not an
+/// address.
+struct ShrinkToPointerWidth(&'static [u8]);
+
+impl crate::CompactionFilter for ShrinkToPointerWidth {
+    fn filter(&self, _level: usize, key: &[u8], _value: &[u8]) -> crate::CompactionDecision {
+        if key == self.0 {
+            crate::CompactionDecision::Change(vec![b'C'; BLOB_POINTER_LEN])
+        } else {
+            crate::CompactionDecision::Keep
+        }
+    }
+
+    fn name(&self) -> &'static str {
+        "shrink_to_pointer_width"
+    }
+}
+
+#[test]
+fn a_filter_change_and_a_merge_fold_that_yield_29_bytes_read_back_after_compaction_and_reopen() {
+    let dir = tempfile::tempdir().unwrap();
+    let large = vec![b'L'; 4096];
+    let operand = b"operand".to_vec();
+    let short = vec![b'S'; BLOB_POINTER_LEN - operand.len()];
+    // The fold's own output is exactly a pointer's width, in a table a filter
+    // then rewrites to the same width: neither may be read as an address.
+    let mut folded = short.clone();
+    folded.extend_from_slice(&operand);
+    assert_eq!(
+        folded.len(),
+        BLOB_POINTER_LEN,
+        "the operand was meant to land the fold on a pointer's width"
+    );
+
+    {
+        let db = Db::open(
+            dir.path(),
+            separating()
+                .merge_operator(Some(Arc::new(Append)))
+                .compaction_filter(Some(Arc::new(ShrinkToPointerWidth(b"a-filtered")))),
+        )
+        .unwrap();
+        db.put(b"a-filtered", &large).unwrap();
+        db.put(b"b-folded", &short).unwrap();
+        db.merge(b"b-folded", &operand).unwrap();
+        db.flush().unwrap();
+        db.compact_range(None, None).wait().unwrap();
+
+        let filtered = vec![b'C'; BLOB_POINTER_LEN];
+        assert_eq!(
+            db.get(b"a-filtered").unwrap(),
+            Some(filtered.clone()),
+            "the filter's 29 bytes read back as something else"
+        );
+        assert_eq!(
+            db.get_size(b"a-filtered").unwrap(),
+            Some(BLOB_POINTER_LEN),
+            "the filter's entry was separated again"
+        );
+        assert_eq!(
+            db.get(b"b-folded").unwrap(),
+            Some(folded.clone()),
+            "the fold's output read back as something else"
+        );
+        assert_eq!(db.get_size(b"b-folded").unwrap(), Some(folded.len()));
+        let scanned = db.scan(None, None).unwrap();
+        assert_eq!(
+            scanned,
+            vec![
+                (b"a-filtered".to_vec(), filtered.clone()),
+                (b"b-folded".to_vec(), folded.clone()),
+            ],
+            "the scan disagreed with the point reads"
+        );
+    }
+
+    // A reopen reads the same entries out of the tables the compaction wrote.
+    let db = Db::open(
+        dir.path(),
+        separating().merge_operator(Some(Arc::new(Append))),
+    )
+    .unwrap();
+    let filtered = vec![b'C'; BLOB_POINTER_LEN];
+    assert_eq!(db.get(b"a-filtered").unwrap(), Some(filtered.clone()));
+    assert_eq!(db.get_size(b"a-filtered").unwrap(), Some(BLOB_POINTER_LEN));
+    assert_eq!(db.get(b"b-folded").unwrap(), Some(folded.clone()));
+    assert_eq!(
+        db.scan(None, None).unwrap(),
+        vec![
+            (b"a-filtered".to_vec(), filtered),
+            (b"b-folded".to_vec(), folded),
+        ],
+        "the reopen's scan disagreed with its point reads"
+    );
 }

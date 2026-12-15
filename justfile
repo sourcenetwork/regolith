@@ -1617,7 +1617,10 @@ tla:
     # from an inline body by its length; blob files are Version members with
     # the tables' lifetime rules; and the read side keys on that type alone,
     # so an inline body of any length reads as itself and a tagged one is
-    # never handed back as its pointer bytes. Lean:
+    # never handed back as its pointer bytes. A read under ReadMode::CacheOnly
+    # queues a cold record as a unit on the caller's IoQueue and is handed
+    # WouldBlock::Io rather than blocking on the device, and the retry is
+    # served from the landed bytes. Lean:
     # Regolith/ValueSeparation.lean, mem_addFile, mem_removeFile, mem_union,
     # pointer_round_trips, valueType_round_trips, blobIndex_byte_distinct,
     # unknown_byte_rejected, separated_entry_is_blob_index,
@@ -1632,6 +1635,7 @@ tla:
     check MC_ValueSeparation_Red_UnpublishedPointer    RED PointersArePublished
     check MC_ValueSeparation_Red_SnapshotFileDropped   RED SnapshotFilesKept
     check MC_ValueSeparation_Red_ReplayForgetsFiles    RED ReplayKeepsFiles
+    check MC_ValueSeparation_Red_ReplayReadFails       RED ReplayReadSucceeds
     check MC_ValueSeparation_Red_GcDuringCompaction    RED NoGcDuringCompaction
     check MC_ValueSeparation_Red_SweepNamedFile        RED SweepKeepsNamedFiles
     check MC_ValueSeparation_Red_SweepForeignFile      RED SweepKeepsForeignFiles
@@ -1643,6 +1647,7 @@ tla:
     check MC_ValueSeparation_Red_SkipFilter            RED FilterJudgedCompacted
     check MC_ValueSeparation_Red_RewriteDropsBlobFiles RED RewriteKeepsFiles
     check MC_ValueSeparation_Red_ReadShadowedVersion   RED ReverseReturnsNewest
+    check MC_ValueSeparation_Red_CacheOnlyReadsDevice  RED CacheOnlyReadsNothing
     wait
     rm -rf ./*_TTrace_*.tla ./*_TTrace_*.bin
     cat "$results"/*.out

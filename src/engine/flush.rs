@@ -21,6 +21,7 @@ use std::task::Waker;
 use super::background_health::{BackgroundHealth, Job};
 use super::blob::separation::Separation;
 use super::blob::{blob_dir_for, pointer::BlobPointer};
+use super::block_cache::BlockCache;
 use super::callback::{self, InBackground};
 use super::commit::StallSignal;
 use super::internal_key::{VALUE_TYPE_BLOB_INDEX, decode_internal_key, encode_internal_key};
@@ -51,6 +52,10 @@ pub(crate) struct Flusher {
     retired_logs: RetiredLogs,
     options: EngineOptions,
     env: Arc<dyn Env>,
+    /// The cache whose queues a `CacheOnly` read of a separated value is met
+    /// on, given to every blob file a flush seals so the file it published
+    /// serves those reads through it.
+    cache: Arc<BlockCache>,
     health: Arc<BackgroundHealth>,
     /// Refreshed after each flush a worker makes: a flush removes a memtable
     /// and adds an L0 file, both of which the stall thresholds count, and
@@ -128,6 +133,7 @@ impl Flusher {
         options: EngineOptions,
         health: Arc<BackgroundHealth>,
         stall_signal: Arc<StallSignal>,
+        cache: Arc<BlockCache>,
     ) -> Self {
         Self {
             view,
@@ -138,6 +144,7 @@ impl Flusher {
             options,
             health,
             stall_signal,
+            cache,
             flushing: Mutex::new_without_spin(()),
             held_by: AtomicUsize::new(0),
             parked: Parked::new(),
@@ -401,7 +408,15 @@ impl Flusher {
         // Sealed and synced before the edit that names them, so a pointer
         // the version publishes never names bytes that are not durable.
         let blobs = match separation.as_mut() {
-            Some(sep) => sep.finish()?,
+            Some(sep) => {
+                let blobs = sep.finish()?;
+                // The edit that installs these is applied under the engine's
+                // cache, so a `CacheOnly` read of a value in them queues there.
+                for file in &blobs {
+                    file.attach(Arc::downgrade(&self.cache));
+                }
+                blobs
+            }
             None => Vec::new(),
         };
 
