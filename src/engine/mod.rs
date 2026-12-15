@@ -1774,17 +1774,26 @@ impl RegolithEngine {
     ///
     /// A separated value is resolved here, so a caller of [`crate::Db::get`]
     /// never sees the pointer a `put` of a large value left in the tree.
+    ///
+    /// `rt_seq` is the covering range tombstone's sequence. An entry at or
+    /// below it is hidden, and is reported as a tombstone before its body is
+    /// resolved: a key a range delete hides reads as absent, not as whatever
+    /// its unread body would have reported.
     fn probe_file(
         &self,
         reader: &SsTableReader,
         lk: &LookupKey,
         materialize: Materialize,
         version: &Version,
+        rt_seq: u64,
     ) -> std::io::Result<LookupResult<PointValue>> {
         let user_key = lk.prefixed_user_key();
         with_key_scratch(|buf| match materialize {
             Materialize::Value => Ok(match reader.get(lk, buf, &self.cache)? {
                 LookupResult::NotInTable => LookupResult::NotInTable,
+                LookupResult::Found { seq, .. } if seq <= rt_seq => {
+                    LookupResult::FoundTombstone { seq }
+                }
                 LookupResult::FoundTombstone { seq } => LookupResult::FoundTombstone { seq },
                 LookupResult::Found {
                     seq,
@@ -1801,6 +1810,9 @@ impl RegolithEngine {
             Materialize::LengthOnly(limit) => {
                 Ok(match reader.get_size(lk, buf, &self.cache, limit)? {
                     LookupResult::NotInTable => LookupResult::NotInTable,
+                    LookupResult::Found { seq, .. } if seq <= rt_seq => {
+                        LookupResult::FoundTombstone { seq }
+                    }
                     LookupResult::FoundTombstone { seq } => LookupResult::FoundTombstone { seq },
                     LookupResult::Found {
                         seq,
@@ -1950,10 +1962,14 @@ impl RegolithEngine {
                             PerfTimer::new(PerfTimerField::GetFromOutputFiles),
                         ));
                     }
-                    match self.probe_file(reader, lk, materialize, view.version.as_ref())? {
-                        LookupResult::Found { seq, value, .. } => {
-                            ControlFlow::Break((seq > max_rt_seq).then_some(value))
-                        }
+                    match self.probe_file(
+                        reader,
+                        lk,
+                        materialize,
+                        view.version.as_ref(),
+                        max_rt_seq,
+                    )? {
+                        LookupResult::Found { value, .. } => ControlFlow::Break(Some(value)),
                         LookupResult::FoundTombstone { .. } => ControlFlow::Break(None),
                         LookupResult::NotInTable => ControlFlow::Continue(()),
                     }
@@ -2226,16 +2242,19 @@ impl RegolithEngine {
                 }
                 lk.reset_prefixed(&entry.key, snapshot_seq);
                 match with_key_scratch(|buf| file.reader.get(&lk, buf, &self.cache))? {
+                    LookupResult::Found { seq, .. } if seq <= entry.max_rt => {
+                        // Hidden by a range delete: absent, and its body is
+                        // never resolved.
+                        set_multi_get_result(entry, &mut results, None);
+                        unresolved -= 1;
+                    }
                     LookupResult::Found {
-                        seq,
-                        value_type,
-                        value,
+                        value_type, value, ..
                     } => {
                         // A batched read hands back the same bytes a single-key
                         // one does, so a pointer is resolved here too.
                         let value = resolve_value_body(version, &entry.key, value, value_type)?;
-                        let value = resolve_multi_get_value(seq, Some(value), entry.max_rt);
-                        set_multi_get_result(entry, &mut results, value);
+                        set_multi_get_result(entry, &mut results, Some(value.into_vec()));
                         unresolved -= 1;
                     }
                     LookupResult::FoundTombstone { .. } => {
@@ -2277,14 +2296,16 @@ impl RegolithEngine {
                 for file in run.iter().filter(|file| file.meta.num_entries > 0) {
                     lk.reset_prefixed(&entry.key, snapshot_seq);
                     match with_key_scratch(|buf| file.reader.get(&lk, buf, &self.cache))? {
+                        LookupResult::Found { seq, .. } if seq <= entry.max_rt => {
+                            set_multi_get_result(entry, &mut results, None);
+                            unresolved -= 1;
+                            break;
+                        }
                         LookupResult::Found {
-                            seq,
-                            value_type,
-                            value,
+                            value_type, value, ..
                         } => {
                             let value = resolve_value_body(version, &entry.key, value, value_type)?;
-                            let value = resolve_multi_get_value(seq, Some(value), entry.max_rt);
-                            set_multi_get_result(entry, &mut results, value);
+                            set_multi_get_result(entry, &mut results, Some(value.into_vec()));
                             unresolved -= 1;
                             break;
                         }

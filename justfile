@@ -1640,6 +1640,9 @@ tla:
     check MC_ValueSeparation_Red_ResolveByLength       RED InlineStaysInline
     check MC_ValueSeparation_Red_FoldPointer           RED MergeNeverFoldsPointer
     check MC_ValueSeparation_Red_FilterSeesPointer     RED FilterNeverSeesPointer
+    check MC_ValueSeparation_Red_SkipFilter            RED FilterJudgedCompacted
+    check MC_ValueSeparation_Red_RewriteDropsBlobFiles RED RewriteKeepsFiles
+    check MC_ValueSeparation_Red_ReadShadowedVersion   RED ReverseReturnsNewest
     wait
     rm -rf ./*_TTrace_*.tla ./*_TTrace_*.bin
     cat "$results"/*.out

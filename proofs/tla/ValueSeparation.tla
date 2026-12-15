@@ -194,6 +194,22 @@
 \*                 open at src/engine/manifest.rs:882, which is after replay.
 \*   Replay        VersionSet::open_with_policy, src/engine/manifest.rs:841,
 \*                 opening each named file at :1685 and adding it at :1710
+\*   RewriteManifest
+\*                 the manifest rewriting its records as one image of the
+\*                 live files rather than appending another edit: the
+\*                 `snapshot` the manifest's own compaction writes
+\*                 (src/engine/manifest/), which carries the blob files
+\*                 beside the tables. Gap, explained: the call site is the
+\*                 manifest's compaction, not a blob path, so the action
+\*                 models the image's contents rather than a call from
+\*                 src/engine/blob/.
+\*   CompactShadowed
+\*                 a compaction writing a key's older version under its
+\*                 newer one, src/engine/compaction.rs, which keeps each
+\*                 key's versions in order in the output table
+\*   ReadReverse   Iterator::prev and materialize_prev_visible, which build
+\*                 the group's raw bodies and resolve only the terminator
+\*                 they return, src/engine/iterator.rs
 \*   onDisk        the `.blob` files the blob directory holds
 \*                 (blob_dir_for, src/engine/blob/mod.rs:95)
 \*   pointers      the entries durable tables hold that point into a blob
@@ -236,13 +252,24 @@
 \*   read, foldInput, filterInput
 \*                 what each caller, operator and filter is handed, all from
 \*                 resolve::body (src/engine/blob/resolve.rs)
+\*   compacted     the keys whose entry a compaction has written into an
+\*                 output table, the entries it decided to keep
+\*                 (src/engine/compaction/stripes.rs)
+\*   shadowed      the keys whose older version sits under a newer one in a
+\*                 compaction's output, which a reverse scan must step over
+\*                 without resolving (src/engine/iterator.rs,
+\*                 materialize_prev_visible)
+\*   reverseRead   what a reverse scan handed back per key, from the group it
+\*                 built and the one version it resolves
+\*                 (src/engine/iterator.rs)
 \*   NextFileId    Version::next_file_id, src/engine/manifest.rs:103, the
 \*                 value the sweep tests against at orphan_sweep.rs:166
 \*   TypeOK, PointerIsTagged, InlineNeverTagged, PointerHasBytes,
 \*   PointersArePublished, SnapshotFilesKept, ReplayKeepsFiles,
 \*   NoGcDuringCompaction, SweepKeepsNamedFiles, SweepKeepsForeignFiles,
 \*   DirEntriesDurable, ReadReturnsValue, InlineStaysInline,
-\*   MergeNeverFoldsPointer, FilterNeverSeesPointer
+\*   MergeNeverFoldsPointer, FilterNeverSeesPointer, FilterJudgedCompacted,
+\*   RewriteKeepsFiles, ReverseReturnsNewest
 \*                 properties of the state above; none is a separate check in
 \*                 the code, each is the contract the code above must keep.
 \*
@@ -312,6 +339,15 @@
 \*   MC_ValueSeparation_Red_ResolveByLength       InlineStaysInline fails.
 \*   MC_ValueSeparation_Red_FoldPointer           MergeNeverFoldsPointer fails.
 \*   MC_ValueSeparation_Red_FilterSeesPointer     FilterNeverSeesPointer fails.
+\*   MC_ValueSeparation_Red_SkipFilter            the compaction writes an entry
+\*                                                with no filter call at all:
+\*                                                FilterJudgedCompacted fails.
+\*   MC_ValueSeparation_Red_RewriteDropsBlobFiles the manifest's rewrite drops
+\*                                                the blob files from its image:
+\*                                                RewriteKeepsFiles fails.
+\*   MC_ValueSeparation_Red_ReadShadowedVersion   a reverse scan resolves a
+\*                                                version a newer one shadows:
+\*                                                ReverseReturnsNewest fails.
 
 \* Borrow the standard definitions of numbers and finite sets.
 EXTENDS Naturals, FiniteSets
@@ -351,7 +387,8 @@ ASSUME Mutant \in
    "UnpublishedPointer", "DropUnderSnapshot", "ReplayForgetsFiles",
    "GcDuringCompaction", "SweepNamedFile", "SweepForeignFile",
    "UnsyncedDirEntry", "ReadLeaksPointer", "ResolveByLength", "FoldPointer",
-   "FilterSeesPointer"}
+   "FilterSeesPointer", "SkipFilter", "RewriteDropsBlobFiles",
+   "ReadShadowedVersion"}
 
 \* The two value types an entry may carry. In the code: the last byte of an
 \* internal key, VALUE_TYPE_BLOB_INDEX for a pointer and VALUE_TYPE_VALUE or
@@ -449,12 +486,26 @@ VARIABLES
   \* What a compaction filter judged, per key: the value, the pointer's
   \* bytes, or nothing yet. In the code: the value CompactionFilter::filter
   \* is called with (src/engine/compaction/stripes.rs).
-  filterInput
+  filterInput,
+  \* The keys whose entry a finished compaction has written into an output
+  \* table. In the code: the entries a compaction decided to keep, which is
+  \* what EndCompaction's guard needs to say a filter ran first
+  \* (src/engine/compaction/stripes.rs).
+  compacted,
+  \* The keys with an older version under a newer one, which a reverse scan
+  \* must step over without resolving. In the code: the shadowed versions a
+  \* merged group holds (src/engine/iterator.rs, materialize_prev_visible).
+  shadowed,
+  \* What a reverse scan handed back per key while stepping over a shadowed
+  \* version: the value, the shadowed version's pointer's bytes, a corruption
+  \* error, or nothing yet. In the code: the group a reverse scan builds and
+  \* the one version it resolves, src/engine/iterator.rs.
+  reverseRead
 
 \* Every variable, so a step that changes none of them is a stutter.
 vars == <<onDisk, pointers, inline, manifest, snapFiles, compacting, replayFiles,
           swept, dirDurable, replayed, separated, inlineBody, mixed, read, foldInput,
-          filterInput>>
+          filterInput, compacted, shadowed, reverseRead>>
 
 \* Whether any live snapshot's version names blob file f.
 NamedBySnapshot(f) ==
@@ -503,6 +554,12 @@ Init ==
   /\ foldInput   = [k \in Keys |-> "unread"]
   \* No compaction filter has run.
   /\ filterInput = [k \in Keys |-> "unread"]
+  \* No compaction has written an entry of its own.
+  /\ compacted   = {}
+  \* No key has an older version under a newer one.
+  /\ shadowed    = {}
+  \* No reverse scan has run.
+  /\ reverseRead = [k \in Keys |-> "unread"]
 
 \* A value that was too large to keep in the tree is appended to blob file f
 \* and the file is synced, so its bytes are durable. It is not named by the
@@ -519,8 +576,8 @@ AppendValue(f) ==
   /\ onDisk' = onDisk \cup {f}
   \* Nothing else changes.
   /\ UNCHANGED <<pointers, inline, manifest, snapFiles, compacting, replayFiles, swept,
-                 replayed, dirDurable, mixed, separated, inlineBody, read, foldInput,
-                 filterInput>>
+                 replayed, dirDurable, mixed, separated, inlineBody, read,
+                 foldInput, filterInput, compacted, shadowed, reverseRead>>
 
 \* Blob file f's directory entry is made durable: `sync_parent_dir` fsyncs the
 \* `blobs` directory, which is what puts the entry naming f on the disk. The
@@ -543,9 +600,9 @@ DurableDirEntry(f) ==
   \* "UnsyncedDirEntry" skips it and publishes the file anyway.
   /\ dirDurable' = dirDurable \cup {f}
   \* Nothing else changes.
-  /\ UNCHANGED <<onDisk, pointers, inline, manifest, snapFiles, compacting,
-                 replayFiles, swept, replayed, mixed, separated, inlineBody, read,
-                 foldInput, filterInput>>
+  /\ UNCHANGED <<onDisk, pointers, inline, manifest, snapFiles, compacting, replayFiles,
+                 swept, replayed, mixed, separated, inlineBody, read,
+                 foldInput, filterInput, compacted, shadowed, reverseRead>>
 
 \* Blob file f is sealed, finished and published: its manifest record is
 \* synced, so the manifest names it and a replayed version reopens it. In the
@@ -570,8 +627,8 @@ PublishFile(f) ==
   /\ manifest' = manifest \cup {f}
   \* Nothing else changes.
   /\ UNCHANGED <<onDisk, pointers, inline, snapFiles, compacting, replayFiles, swept,
-                 replayed, dirDurable, mixed, separated, inlineBody, read, foldInput,
-                 filterInput>>
+                 replayed, dirDurable, mixed, separated, inlineBody, read,
+                 foldInput, filterInput, compacted, shadowed, reverseRead>>
 
 \* A durable table entry pointing into blob file f is written: some key's
 \* value now lives in f, and a reopen will look it up there. The flush mints
@@ -601,8 +658,8 @@ WritePointer(f) ==
   /\ pointers' = pointers \cup {<<f, IF Mutant = "UntaggedPointer" THEN "value" ELSE "blobindex">>}
   \* Nothing else changes.
   /\ UNCHANGED <<onDisk, inline, manifest, snapFiles, compacting, replayFiles, swept,
-                 replayed, dirDurable, mixed, separated, inlineBody, read, foldInput,
-                 filterInput>>
+                 replayed, dirDurable, mixed, separated, inlineBody, read,
+                 foldInput, filterInput, compacted, shadowed, reverseRead>>
 
 \* The flush's other arm: a key's body stays in the table itself. The entry
 \* keeps the type the memtable gave it, VALUE_TYPE_VALUE for a value and
@@ -629,7 +686,7 @@ WriteInline(k) ==
   \* written, which is why a flush that separates nothing writes no blob file.
   /\ UNCHANGED <<onDisk, pointers, manifest, snapFiles, compacting, replayFiles, swept,
                  replayed, dirDurable, mixed, separated, read, foldInput,
-                 filterInput>>
+                 filterInput, compacted, shadowed, reverseRead>>
 
 \* A reader pins a version. Every blob file the version names is now held
 \* open by that reader, so its bytes stay readable however the manifest moves
@@ -651,8 +708,8 @@ TakeSnapshot(s) ==
   /\ snapFiles' = [snapFiles EXCEPT ![s] = manifest]
   \* Nothing else changes.
   /\ UNCHANGED <<onDisk, pointers, inline, manifest, compacting, replayFiles, swept,
-                 replayed, dirDurable, mixed, separated, inlineBody, read, foldInput,
-                 filterInput>>
+                 replayed, dirDurable, mixed, separated, inlineBody, read,
+                 foldInput, filterInput, compacted, shadowed, reverseRead>>
 
 \* The reader holding snapshot s goes away, so s names nothing and stops
 \* keeping any blob file alive.
@@ -667,8 +724,8 @@ DropSnapshot(s) ==
   /\ snapFiles' = [snapFiles EXCEPT ![s] = {}]
   \* Nothing else changes.
   /\ UNCHANGED <<onDisk, pointers, inline, manifest, compacting, replayFiles, swept,
-                 replayed, dirDurable, mixed, separated, inlineBody, read, foldInput,
-                 filterInput>>
+                 replayed, dirDurable, mixed, separated, inlineBody, read,
+                 foldInput, filterInput, compacted, shadowed, reverseRead>>
 
 \* A compaction begins and reads blob file f: the tables it is rewriting hold
 \* records in f, so it needs f's bytes and f's name until it is done.
@@ -683,21 +740,32 @@ StartCompaction(f) ==
   /\ compacting' = compacting \cup {f}
   \* Nothing else changes.
   /\ UNCHANGED <<onDisk, pointers, inline, manifest, snapFiles, replayFiles, swept,
-                 replayed, dirDurable, mixed, separated, inlineBody, read, foldInput,
-                 filterInput>>
+                 replayed, dirDurable, mixed, separated, inlineBody, read,
+                 foldInput, filterInput, compacted, shadowed, reverseRead>>
 
 \* The compaction finishes: it no longer reads f.
+\*
+\* It may not finish with an entry it wrote left unjudged. Every separated entry
+\* that reached an output table went through the filter first, so
+\* FilterNeverSeesPointer is a statement about something that happened rather
+\* than one that is trivially true because no filter ever ran on a pointer: a
+\* compaction that wrote a pointer entry without calling the filter cannot
+\* complete here. That is the condition the mutant "SkipFilter" breaks (with
+\* CompactUnfiltered), and FilterJudgedCompacted is the guard that catches it.
 EndCompaction(f) ==
   \* When: no power cut has happened yet,
   /\ ~replayed
-  \* and a compaction reads f.
+  \* and a compaction reads f,
   /\ f \in compacting
-  \* It no longer does.
+  \* and every separated entry the compaction has written into an output table
+  \* has been judged by the filter already, so no pointer entry slips past it.
+  /\ \A k \in compacted \cap separated : filterInput[k] # "unread"
+  \* It no longer reads f.
   /\ compacting' = compacting \ {f}
   \* Nothing else changes.
   /\ UNCHANGED <<onDisk, pointers, inline, manifest, snapFiles, replayFiles, swept,
-                 replayed, dirDurable, mixed, separated, inlineBody, read, foldInput,
-                 filterInput>>
+                 replayed, dirDurable, mixed, separated, inlineBody, read,
+                 foldInput, filterInput, compacted, shadowed, reverseRead>>
 
 \* The last table entry pointing into blob file f is compacted away, so no key
 \* the tree can reach points into f any more. Its bytes are then dead.
@@ -710,8 +778,8 @@ DropPointers(f) ==
   /\ pointers' = { p \in pointers : p[1] # f }
   \* Nothing else changes.
   /\ UNCHANGED <<onDisk, inline, manifest, snapFiles, compacting, replayFiles, swept,
-                 replayed, dirDurable, mixed, separated, inlineBody, read, foldInput,
-                 filterInput>>
+                 replayed, dirDurable, mixed, separated, inlineBody, read,
+                 foldInput, filterInput, compacted, shadowed, reverseRead>>
 
 \* The collector drops blob file f: the manifest stops naming it. This is
 \* NOT the sweep that runs at open. It is manifest-based collection, whose
@@ -743,8 +811,28 @@ CollectFile(f) ==
   /\ manifest' = manifest \ {f}
   \* Nothing else changes.
   /\ UNCHANGED <<onDisk, pointers, inline, snapFiles, compacting, replayFiles, swept,
-                 replayed, dirDurable, mixed, separated, inlineBody, read, foldInput,
-                 filterInput>>
+                 replayed, dirDurable, mixed, separated, inlineBody, read,
+                 foldInput, filterInput, compacted, shadowed, reverseRead>>
+
+\* The manifest is rewritten from a version image rather than appended to: the
+\* whole set of live files is written out as it stands and replaces the old
+\* records. In the code this is the manifest's rewrite path (the `snapshot`
+\* the manifest's own compaction writes, src/engine/manifest/), which must
+\* carry every blob file the old records named, exactly as it carries every
+\* table. The mutant "RewriteDropsBlobFiles" writes the image with the blob
+\* files left out, which is what a rewrite that copies the table list and
+\* forgets the second directory does: the next reopen names no blob file, every
+\* pointer reads as corruption, and the sweep removes every blob file.
+RewriteManifest ==
+  \* When: no power cut has happened yet,
+  /\ ~replayed
+  \* The new image names the same blob files, unless the mutant drops them.
+  /\ manifest' = IF Mutant = "RewriteDropsBlobFiles" THEN {} ELSE manifest
+  \* Nothing else changes: a rewrite changes the encoding of the records, not
+  \* which files are live, so no pointer, snapshot or compaction moves.
+  /\ UNCHANGED <<onDisk, pointers, inline, snapFiles, compacting, replayFiles, swept,
+                 dirDurable, replayed, separated, inlineBody, mixed, read, foldInput,
+                 filterInput, compacted, shadowed, reverseRead>>
 
 \* The open-time orphan sweep removes blob file f from the disk. This is
 \* `sweep_unreferenced_blob_files` (src/engine/orphan_sweep.rs:120), called
@@ -777,8 +865,8 @@ SweepFile(f) ==
   \* before any reader exists, so no snapshot, compaction or pointer moves and
   \* the reopen stays done.
   /\ UNCHANGED <<pointers, inline, manifest, snapFiles, compacting, replayFiles, swept,
-                 replayed, dirDurable, mixed, separated, inlineBody, read, foldInput,
-                 filterInput>>
+                 replayed, dirDurable, mixed, separated, inlineBody, read,
+                 foldInput, filterInput, compacted, shadowed, reverseRead>>
 
 \* A power cut, then a reopen: the manifest is replayed and the version it
 \* builds is what a reader starts from. The design opens every blob file the
@@ -801,7 +889,8 @@ Replay ==
   \* snapshots, the compactions and those directory entries all stay as they
   \* were. The sweep that follows is SweepFile's own step.
   /\ UNCHANGED <<onDisk, pointers, inline, manifest, snapFiles, compacting, dirDurable,
-                 mixed, separated, inlineBody, read, foldInput, filterInput>>
+                 mixed, separated, inlineBody, read, foldInput, filterInput,
+                 compacted, shadowed, reverseRead>>
 
 \* A key's value is over the threshold, so it is appended to a blob file and a
 \* pointer to it is what the tree keeps. In the code: the flush appends the
@@ -825,8 +914,8 @@ SeparateValue(k) ==
   /\ separated' = separated \cup {k}
   \* Nothing else changes.
   /\ UNCHANGED <<onDisk, pointers, inline, manifest, snapFiles, compacting, replayFiles,
-                 swept, dirDurable, replayed, inlineBody, mixed, read, foldInput,
-                 filterInput>>
+                 swept, dirDurable, replayed, inlineBody, mixed, read,
+                 foldInput, filterInput, compacted, shadowed, reverseRead>>
 
 \* A compaction merges a table written with separation on and one written with
 \* it off into one output table, so that table holds a pointer and a caller's
@@ -851,8 +940,8 @@ CompactMixed(k) ==
   \* Nothing else changes: the type each entry carries is copied, so `separated`
   \* and `inlineBody` are the same before and after.
   /\ UNCHANGED <<onDisk, pointers, inline, manifest, snapFiles, compacting, replayFiles,
-                 swept, dirDurable, replayed, separated, inlineBody, read, foldInput,
-                 filterInput>>
+                 swept, dirDurable, replayed, separated, inlineBody, read,
+                 foldInput, filterInput, compacted, shadowed, reverseRead>>
 
 \* What a read of key k hands back. In the design a read asks the entry's value
 \* type: a blob-index entry is resolved through the version the reader holds,
@@ -882,8 +971,72 @@ ReadValue(k) ==
   /\ read' = [read EXCEPT ![k] = ReadOf(k)]
   \* Nothing else changes.
   /\ UNCHANGED <<onDisk, pointers, inline, manifest, snapFiles, compacting, replayFiles,
-                 swept, dirDurable, replayed, separated, inlineBody, mixed, foldInput,
-                 filterInput>>
+                 swept, dirDurable, replayed, separated, inlineBody, mixed,
+                 foldInput, filterInput, compacted, shadowed, reverseRead>>
+
+\* A compaction writes an older version of key k under a newer one, so the
+\* older body is now shadowed: only a scan that walks back over it ever sees it,
+\* and no reader is entitled to its value. In the code: compaction keeps each
+\* key's versions in order in the output table (src/engine/compaction.rs), and a
+\* reverse scan's group holds both (src/engine/iterator.rs,
+\* materialize_prev_visible).
+CompactShadowed(k) ==
+  \* When: no power cut has happened yet,
+  /\ ~replayed
+  \* and k is a key of this run,
+  /\ k \in Keys
+  \* whose value has been written, either way, so there is a version to shadow,
+  /\ k \in separated \cup inlineBody
+  \* and no older version of it has been put under a newer one yet.
+  /\ k \notin shadowed
+  \* Its older version is shadowed now.
+  /\ shadowed' = shadowed \cup {k}
+  \* Nothing else changes: the versions themselves are what the compaction
+  \* copied and the entry's type comes with them.
+  /\ UNCHANGED <<onDisk, pointers, inline, manifest, snapFiles, compacting, replayFiles,
+                 swept, dirDurable, replayed, separated, inlineBody, mixed, read,
+                 foldInput, filterInput, compacted, reverseRead>>
+
+\* What a reverse scan of key k hands back while stepping over its shadowed
+\* version. In the design the scan collects the group's raw bodies and resolves
+\* only the version it returns, so a shadowed version's blob is never read: a
+\* damaged record under a key whose newest version is inline is not an error,
+\* it is a body nobody asks for. The mutants are the two ways that goes wrong.
+\* "ReadShadowedVersion" resolves the shadowed version too and hands back what
+\* that record says, so a scan of a live key reports the dead version's bytes;
+\* "ResolveByLength" is the shared mutant: it tells a body by its width, so an
+\* inline body of the pointer's own width under a shadowed version fails the
+\* pointer's checksum.
+ReverseOf(k) ==
+  \* The shadowed version's own bytes, when the scan resolves it,
+  CASE Mutant = "ReadShadowedVersion" /\ k \in shadowed /\ k \in separated
+         -> "pointer"
+  \* a corruption error, when a body is told apart by its length,
+    [] Mutant = "ResolveByLength" /\ k \in shadowed /\ k \in inlineBody
+         -> "error"
+  \* and the version the scan returns otherwise.
+    [] OTHER -> "value"
+
+\* A reverse scan walks back over key k's versions and returns the newest. In
+\* the code: Iterator::prev and materialize_prev_visible, which resolve the
+\* terminator of the group it built and nothing else (src/engine/iterator.rs).
+ReadReverse(k) ==
+  \* When: no power cut has happened yet,
+  /\ ~replayed
+  \* and k is a key of this run,
+  /\ k \in Keys
+  \* with an older version under a newer one,
+  /\ k \in shadowed
+  \* its value having been written, either way,
+  /\ k \in separated \cup inlineBody
+  \* and no reverse scan has returned it yet.
+  /\ reverseRead[k] = "unread"
+  \* The scan is handed what ReverseOf says.
+  /\ reverseRead' = [reverseRead EXCEPT ![k] = ReverseOf(k)]
+  \* Nothing else changes.
+  /\ UNCHANGED <<onDisk, pointers, inline, manifest, snapFiles, compacting, replayFiles,
+                 swept, dirDurable, replayed, separated, inlineBody, mixed, read,
+                 foldInput, filterInput, compacted, shadowed>>
 
 \* A merge operand over key k is folded onto the base the chain found. In the
 \* design the chain resolves a blob-index base before the operator sees
@@ -903,14 +1056,17 @@ MergeInto(k) ==
        IF Mutant = "FoldPointer" /\ k \in separated THEN "pointer" ELSE "value"]
   \* Nothing else changes.
   /\ UNCHANGED <<onDisk, pointers, inline, manifest, snapFiles, compacting, replayFiles,
-                 swept, dirDurable, replayed, separated, inlineBody, mixed, read,
-                 filterInput>>
+                 swept, dirDurable, replayed, separated, inlineBody, mixed,
+                 read, filterInput, compacted, shadowed, reverseRead>>
 
-\* A compaction filter judges key k's entry and decides whether to keep it. In
-\* the design a blob-index entry's blob is read before the filter is called, so
-\* the filter judges the value the caller wrote (src/engine/compaction/stripes.rs,
-\* and the TTL filter that has to expire a large value, src/ttl.rs). The mutant
-\* "FilterSeesPointer" calls it with the pointer's 29 bytes.
+\* A compaction filter judges key k's entry and decides whether to keep it, and
+\* the compaction writes the entry it kept into an output table. In the design a
+\* blob-index entry's blob is read before the filter is called, so the filter
+\* judges the value the caller wrote (src/engine/compaction/stripes.rs, and the
+\* TTL filter that has to expire a large value, src/ttl.rs). The mutant
+\* "FilterSeesPointer" calls it with the pointer's 29 bytes; the mutant
+\* "SkipFilter" is CompactUnfiltered below, which writes the entry with no
+\* call at all.
 Filter(k) ==
   \* When: no power cut has happened yet,
   /\ ~replayed
@@ -918,14 +1074,43 @@ Filter(k) ==
   /\ k \in Keys
   \* whose entry a filter has not judged yet.
   /\ filterInput[k] = "unread"
+  \* and the compaction is not the mutant that skips the filter.
+  /\ Mutant # "SkipFilter"
   \* The filter is handed the value's bytes, unless the mutant hands it a
   \* pointer's.
   /\ filterInput' = [filterInput EXCEPT ![k] =
        IF Mutant = "FilterSeesPointer" /\ k \in separated THEN "pointer" ELSE "value"]
+  \* The entry it kept is written into the compaction's output table.
+  /\ compacted' = compacted \cup {k}
   \* Nothing else changes.
   /\ UNCHANGED <<onDisk, pointers, inline, manifest, snapFiles, compacting, replayFiles,
                  swept, dirDurable, replayed, separated, inlineBody, mixed, read,
-                 foldInput>>
+                 foldInput, shadowed, reverseRead>>
+
+\* The mutant "SkipFilter": the compaction writes key k's entry into its output
+\* table without calling the filter on it at all. In the code that is the
+\* filter's early return for a blob-index entry (src/engine/compaction/stripes.rs,
+\* the `continue` a pointer short-circuits), which is the bug the fourteenth
+\* guard's other half is about: a filter that is never called cannot be seen to
+\* be handed the wrong bytes, so FilterNeverSeesPointer would hold while every
+\* separated value escapes it. The design has no such step.
+CompactUnfiltered(k) ==
+  \* When: no power cut has happened yet,
+  /\ ~replayed
+  \* and k is a key of this run,
+  /\ k \in Keys
+  \* and this is the mutant that skips the filter,
+  /\ Mutant = "SkipFilter"
+  \* and a filter has not judged it, which is the point,
+  /\ filterInput[k] = "unread"
+  \* and the compaction has not written its entry yet.
+  /\ k \notin compacted
+  \* Its entry is written all the same.
+  /\ compacted' = compacted \cup {k}
+  \* Nothing else changes; in particular filterInput stays "unread".
+  /\ UNCHANGED <<onDisk, pointers, inline, manifest, snapFiles, compacting, replayFiles,
+                 swept, dirDurable, replayed, separated, inlineBody, mixed, read,
+                 foldInput, filterInput, shadowed, reverseRead>>
 
 
 \* Every step the system can take.
@@ -964,6 +1149,14 @@ Next ==
   \/ \E k \in Keys : MergeInto(k)
   \* or a compaction filter judges an entry,
   \/ \E k \in Keys : Filter(k)
+  \* or the mutant's compaction writes one with no filter call at all,
+  \/ \E k \in Keys : CompactUnfiltered(k)
+  \* or an older version of a key is put under a newer one,
+  \/ \E k \in Keys : CompactShadowed(k)
+  \* or a reverse scan returns a key with a shadowed version,
+  \/ \E k \in Keys : ReadReverse(k)
+  \* or the manifest is rewritten from an image of the live files,
+  \/ RewriteManifest
   \* or the power fails and the database reopens.
   \/ Replay
 
@@ -1008,6 +1201,12 @@ TypeOK ==
   /\ \A k \in Keys : foldInput[k] \in {"unread", "value", "pointer"}
   \* A filter judged a value, a pointer's bytes, or nothing yet.
   /\ \A k \in Keys : filterInput[k] \in {"unread", "value", "pointer"}
+  \* Every key a compaction wrote is a key of this run.
+  /\ compacted \subseteq Keys
+  \* Every key with a shadowed version is a key of this run.
+  /\ shadowed \subseteq Keys
+  \* A reverse scan reports one of the four things a read can report.
+  /\ \A k \in Keys : reverseRead[k] \in {"unread", "value", "pointer", "error"}
 
 \* THE FIRST GUARD, and the point of this change: a table entry that points
 \* into a blob file carries the blob-index value type, so a reader knows the
@@ -1196,5 +1395,55 @@ NeverRemovesBelowBound ==
   \/ ~replayed
   \* or every file the walk saw is out of bounds, named, or still on disk.
   \/ \A f \in swept : f >= NextFileId \/ f \in replayFiles \/ f \in onDisk
+
+
+
+\* THE FILTER'S OTHER HALF, the guard that keeps the fourteenth from being
+\* vacuous. A compaction may not finish with a separated entry it wrote left
+\* unjudged, so every pointer that reached an output table was handed to the
+\* filter first. Example ruled out: a compaction's filter returns early for
+\* every blob-index entry, so no separated value is ever expired and
+\* FilterNeverSeesPointer holds while the filter never ran at all. The program
+\* needs this because the guard is only worth having if it is a statement about
+\* a filter call that happened (src/engine/compaction/stripes.rs).
+FilterJudgedCompacted ==
+  \* Every separated entry written into an output table has been judged,
+  \* and, once the compaction that wrote it has finished, judged as its value:
+  \* a finished compaction leaves no pointer entry unjudged.
+  \A k \in compacted \cap separated :
+        \* Its filter saw it, whatever the filter was handed.
+        filterInput[k] # "unread"
+        \* And once the compaction is over, saw it as the value itself.
+        /\ (compacting = {} => filterInput[k] = "value")
+
+\* THE MANIFEST REWRITE. A rewrite writes out an image of the files that are
+\* live, so it names every blob file the records it replaced named: the image is
+\* a snapshot of a state, and a blob file the version could reach before is
+\* still reachable after. Example ruled out: the manifest's own compaction
+\* copies the table list into its image and forgets the blob files, the next
+\* reopen names none of them, every pointer in every table reads as corruption,
+\* and the sweep that follows unlinks the lot. The program needs this because
+\* the blob files are a second directory the image has to carry
+\* (src/engine/manifest/).
+RewriteKeepsFiles ==
+  \* No step ever takes a file out of the manifest except the collector, so
+  \* every file that was ever named is either still named or was collected:
+  \* that is, a file a durable pointer names is always named. Stated on the
+  \* pointer side, since that is what breaks first.
+  PointedFiles \subseteq manifest
+
+\* THE REVERSE SCAN. A reverse scan hands back the newest version's value and
+\* never reads a shadowed version's record, so a scan of a live key cannot
+\* report the dead version's bytes, nor an error from a record nobody asked
+\* for. Example ruled out: a key's newest version is a small inline value and
+\* an older version holds a blob pointer whose record was damaged by a torn
+\* write, and the scan resolves the old body on its way past and reports
+\* corruption for a key whose value is fine. The program needs this because the
+\* group the scan builds holds several versions and only one is the answer
+\* (src/engine/iterator.rs, materialize_prev_visible).
+ReverseReturnsNewest ==
+  \* No reverse scan handed back a shadowed version's pointer bytes, and none
+  \* reported an error for a version it was not asked about.
+  \A k \in shadowed : reverseRead[k] # "pointer" /\ reverseRead[k] # "error"
 
 ====

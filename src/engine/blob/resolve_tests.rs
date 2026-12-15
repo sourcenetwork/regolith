@@ -344,7 +344,7 @@ fn one_record_version(env: &MemEnv, key: &[u8], value: &[u8]) -> (Version, BlobP
     let path = dir.join(blob_filename(9));
     let mut file = env.open_write(&path, WriteMode::Truncate).unwrap();
     let mut buf = Vec::new();
-    encode_record(key, value).encode(&mut buf);
+    encode_record(key, value).encode(&mut buf).unwrap();
     file.write_all(&buf).unwrap();
     file.sync_all().unwrap();
 
@@ -537,7 +537,9 @@ fn a_record_whose_bytes_were_damaged_fails_its_checksum() {
 
     // A genuine record's header and checksum, one value byte changed.
     let mut buf = Vec::new();
-    encode_record(b"the-key", b"the-value").encode(&mut buf);
+    encode_record(b"the-key", b"the-value")
+        .encode(&mut buf)
+        .unwrap();
     let last = buf.len() - 1;
     buf[last] ^= 0xff;
     let mut file = env.open_write(&path, WriteMode::Truncate).unwrap();
@@ -713,4 +715,87 @@ fn a_compaction_of_a_pointer_table_and_an_inline_one_keeps_the_29_byte_value() {
     assert_eq!(scanned.len(), 2, "the scan lost an entry: {scanned:?}");
     assert_eq!(scanned[0].0, b"a-inline".to_vec());
     assert_eq!(scanned[1].1, vec![b'L'; 4096]);
+}
+
+// The maintainer's repro tests from the review of PR #324, kept as he wrote
+// them: each one checks what he says it checks. Only the flag that became a
+// value type changed shape.
+
+#[test]
+fn review_reverse_scan_does_not_read_a_shadowed_version() {
+    let dir = tempfile::tempdir().unwrap();
+    let old = {
+        let db = Db::open(dir.path(), separating()).unwrap();
+        db.put(b"k", &vec![b'O'; 4096]).unwrap();
+        db.flush().unwrap();
+        let old = pointer_of(&db, b"k");
+        db.put(b"k", &vec![b'N'; 4096]).unwrap();
+        db.flush().unwrap();
+        old
+    };
+    // Damage only the overwritten version's record.
+    let path = dir
+        .path()
+        .join("blobs")
+        .join(blob_filename(old.file_number));
+    let mut on_disk = std::fs::read(&path).unwrap();
+    let at = old.offset as usize + RECORD_HEADER_LEN + prefix_key(DEFAULT_CF_ID, b"k").len();
+    on_disk[at] ^= 0xff;
+    std::fs::write(&path, &on_disk).unwrap();
+
+    let db = Db::open(dir.path(), separating()).unwrap();
+    assert_eq!(db.get(b"k").unwrap(), Some(vec![b'N'; 4096]), "forward get");
+    let mut it = db.iter();
+    it.seek_to_last();
+    it.status().unwrap();
+    assert_eq!(it.value(), Some(&vec![b'N'; 4096][..]), "reverse scan");
+}
+
+#[test]
+fn review_mixed_compaction_keeps_an_inline_29_byte_value() {
+    let dir = tempfile::tempdir().unwrap();
+    let value = vec![b'X'; BLOB_POINTER_LEN];
+    {
+        let db = Db::open(dir.path(), not_separating()).unwrap();
+        db.put(b"a", &value).unwrap();
+        db.flush().unwrap();
+    }
+    let db = Db::open(dir.path(), separating()).unwrap();
+    db.put(b"b", &vec![b'L'; 4096]).unwrap();
+    db.flush().unwrap();
+    db.compact_range(None, None).wait().unwrap();
+    assert_eq!(db.get(b"a").unwrap(), Some(value));
+}
+
+#[test]
+fn review_compaction_fold_sees_the_value_not_the_pointer() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Db::open(
+        dir.path(),
+        separating().merge_operator(Some(Arc::new(Append))),
+    )
+    .unwrap();
+    let base = vec![b'B'; 4096];
+    db.put(b"k", &base).unwrap();
+    db.flush().unwrap();
+    db.merge(b"k", b"x").unwrap();
+    db.flush().unwrap();
+    db.compact_range(None, None).wait().unwrap();
+    let mut expected = base.clone();
+    expected.push(b'x');
+    assert_eq!(db.get(b"k").unwrap(), Some(expected));
+}
+
+#[test]
+fn review_manifest_rewrite_keeps_blob_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let large = vec![b'L'; 4096];
+    {
+        let db = Db::open(dir.path(), separating()).unwrap();
+        db.put(b"k", &large).unwrap();
+        db.flush().unwrap();
+        db.engine().force_manifest_rewrite().unwrap();
+    }
+    let db = Db::open(dir.path(), separating()).unwrap();
+    assert_eq!(db.get(b"k").unwrap(), Some(large));
 }

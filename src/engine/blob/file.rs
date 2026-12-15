@@ -198,7 +198,7 @@ mod tests {
         let mut file = env.open_write(&path, WriteMode::Truncate).unwrap();
         for (key, value) in records {
             let mut buf = Vec::new();
-            encode_record(key, value).encode(&mut buf);
+            encode_record(key, value).encode(&mut buf).unwrap();
             file.write_all(&buf).unwrap();
         }
         file.sync_all().unwrap();

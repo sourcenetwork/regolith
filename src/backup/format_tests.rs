@@ -242,6 +242,29 @@ fn a_hostile_table_count_is_refused_without_reserving_room_for_it() {
 }
 
 #[test]
+fn a_hostile_blob_count_is_refused_without_reserving_room_for_it() {
+    for sealer in [None, Some(keyring(&[1]).current().unwrap())] {
+        let mut m = manifest(None, None);
+        m.files.clear();
+        let mut data = encode(&m, BackupId(1), sealer.as_ref()).unwrap();
+        // Past no table, to the count of the one blob file they point into.
+        let count_at = match sealer {
+            None => HEAD_LEN + 8 * 3 + 4,
+            Some(_) => HEAD_LEN + 8 + 4,
+        };
+        data[count_at..count_at + 4].copy_from_slice(&u32::MAX.to_le_bytes());
+        rechecksum(&mut data);
+        let err = decode_listing(&data).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains(&format!("counts {} blob files where", u32::MAX)),
+            "{err}"
+        );
+        assert!(decode(&data, BackupId(1), Some(&keyring(&[1]))).is_err());
+    }
+}
+
+#[test]
 fn a_sealed_file_too_short_to_hold_its_seal_has_no_listing() {
     let data = sealed(&manifest(Some(KeyId(1)), None), 1, &[1], 1);
     // Past the two tables, the one blob file they point into, and its count.

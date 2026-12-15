@@ -212,6 +212,14 @@ fn capture_into_between(
                 copy_truncated(&**env, &src, &dst, len).map_err(Error::from)?;
             }
         }
+        // The entries the links just made, made durable before the manifest
+        // that names those files is: a checkpoint whose directory entry was
+        // still in the OS cache at a power cut loses the file the manifest
+        // points into, and opens refusing rather than with the value
+        // (`proofs/tla/ValueSeparation.tla`, `DirEntriesDurable`).
+        if !snapshot.version.blob_files.is_empty() {
+            env.sync_dir(&target_blobs).map_err(Error::from)?;
+        }
 
         // Written from the bytes captured under the version lock, not
         // re-read from the source. Re-reading would race a concurrent
@@ -710,3 +718,7 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "checkpoint/blob_sync_tests.rs"]
+mod blob_sync_tests;

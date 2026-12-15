@@ -261,3 +261,60 @@ fn the_test_workload_stores_pointers_not_values() {
     db.flush().unwrap();
     assert_eq!(blob_index_entries(&db), 1);
 }
+
+/// A range delete hides every version at or below its sequence, so a value
+/// under it is never part of an answer: whichever record holds it, damaged or
+/// not, the key reads as absent. Resolving first would report corruption for a
+/// key the reader asked about and cannot have, so this test damages the blob
+/// files and checks that only the key with no tombstone over it sees the damage.
+#[test]
+fn a_range_deleted_key_over_a_damaged_blob_record_reads_as_absent() {
+    let dir = tempfile::tempdir().unwrap();
+    let hidden: &[u8] = b"a-hidden";
+    let live: &[u8] = b"b-live";
+    {
+        let db = Db::open(dir.path(), separating()).unwrap();
+        // One record per blob file, so the damage below lands on both keys.
+        db.put(hidden, &large(hidden, 512)).unwrap();
+        db.flush().unwrap();
+        db.put(live, &large(live, 512)).unwrap();
+        db.flush().unwrap();
+        db.delete_range(hidden, b"a-hidden\x00").unwrap();
+        db.flush().unwrap();
+        assert!(blob_index_entries(&db) > 0, "nothing was separated");
+    }
+
+    // Each blob file holds one record, and a record's value is its last bytes,
+    // so flipping a file's last byte leaves only the record's checksum to catch
+    // it: no length or key check can.
+    let blobs = dir.path().join("blobs");
+    let mut damaged = 0;
+    for entry in std::fs::read_dir(&blobs).unwrap() {
+        let path = entry.unwrap().path();
+        let mut bytes = std::fs::read(&path).unwrap();
+        let last = bytes.len() - 1;
+        bytes[last] ^= 0xff;
+        std::fs::write(&path, &bytes).unwrap();
+        damaged += 1;
+    }
+    assert_eq!(damaged, 2, "the two flushes wrote {damaged} blob files");
+
+    let db = Db::open(dir.path(), separating()).unwrap();
+    // The damage is real: the key nothing hides it from is corruption.
+    match db.get(live).unwrap_err() {
+        crate::Error::Corruption(source) => assert!(
+            source.to_string().contains("checksum"),
+            "the damage should fail the record's checksum: {source}"
+        ),
+        other => panic!("a damaged record read as {other:?}"),
+    }
+    assert_eq!(db.get(hidden).unwrap(), None, "the hidden key was read");
+    assert_eq!(db.get_size(hidden).unwrap(), None, "the hidden key's size");
+    assert_eq!(
+        db.multi_get(&[hidden]).unwrap()[0],
+        None,
+        "multi_get resolved the hidden key's record"
+    );
+    let scan = db.scan(Some(hidden), Some(b"a-hidden\x00")).unwrap();
+    assert!(scan.is_empty(), "the scan yielded the hidden key: {scan:?}");
+}

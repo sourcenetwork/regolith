@@ -171,8 +171,12 @@ const VERSION_OLDEST: u32 = 2;
 /// Bytes of the magic and the version.
 const HEAD_LEN: usize = MAGIC.len() + 4;
 
-/// Bytes of one listing entry: a content id and a size.
+/// Bytes of one listing entry: a content id and a size. A blob file's entry
+/// in the listing is the same pair.
 const LISTING_ENTRY_LEN: usize = 16 + 8;
+
+/// Bytes of one blob file's entry in a sealed listing.
+const BLOB_LISTING_ENTRY_LEN: usize = LISTING_ENTRY_LEN;
 
 /// The fewest bytes one table takes in the plaintext body of version 2:
 /// its fixed fields and two empty keys. Bounds the entry count a damaged
@@ -181,6 +185,14 @@ const PLAIN_ENTRY_MIN_LEN: usize = 4 + 8 + 8 + 8 + 16 + 4 + 4;
 
 /// The fewest bytes one table takes in sealed contents.
 const SEALED_ENTRY_MIN_LEN: usize = 4 + 8 + 8 + 8 + 1 + 4 + 4 + 4;
+
+/// Bytes of one blob file's entry in the plaintext body: a file number, a
+/// size and a content id.
+const BLOB_PLAIN_ENTRY_LEN: usize = 8 + 8 + 16;
+
+/// Bytes of one blob file's number in sealed contents: the numbers are the
+/// only thing sealed, the listing already gave each its id and size.
+const BLOB_SEALED_ENTRY_LEN: usize = 8;
 
 /// Encode `m` as backup `id`'s metadata: sealed under `sealer`
 /// ([`VERSION_SEALED`]) when given, plaintext ([`VERSION_PLAIN`]) otherwise.
@@ -352,7 +364,7 @@ pub(super) fn decode(
     }
     // The blob numbers, one per listed blob, sealed beside the tables they
     // belong to. The listing already gave each its id and its size.
-    let sealed_blobs = blob_count(contents, &mut q, version)? as usize;
+    let sealed_blobs = blob_count(contents, &mut q, version, BLOB_SEALED_ENTRY_LEN)? as usize;
     if sealed_blobs != listing.blob_objects.len() {
         return Err(invalid_data(format!(
             "backup {id}: its listing names {} blob files but its sealed body holds {sealed_blobs}",
@@ -439,7 +451,7 @@ fn decode_sealed_listing(body: &[u8], p: &mut usize, version: u32) -> io::Result
     // collection sees them without a key. The listing stops here; the rest
     // of the head is the key id and the seal.
     let mut blob_objects = Vec::new();
-    for _ in 0..blob_count(body, p, version)? {
+    for _ in 0..blob_count(body, p, version, BLOB_LISTING_ENTRY_LEN)? {
         let hash = read_u128(body, p)?;
         let size = read_u64(body, p)?;
         blob_objects.push((hash, size));
@@ -451,13 +463,21 @@ fn decode_sealed_listing(body: &[u8], p: &mut usize, version: u32) -> io::Result
     })
 }
 
-/// The count of an object list that follows the tables: zero for a version
-/// written before blob files were recorded, so those still decode.
-fn blob_count(body: &[u8], p: &mut usize, version: u32) -> io::Result<u32> {
+/// The count of a blob list, at most what the bytes left after it can hold:
+/// each entry is `entry_len` bytes, so a count past that is damage, and is
+/// answered without reserving room for the entries it claims.
+fn blob_count(body: &[u8], p: &mut usize, version: u32, entry_len: usize) -> io::Result<u32> {
     if version <= VERSION_LAST_WITHOUT_BLOBS {
         return Ok(0);
     }
-    read_u32(body, p)
+    let count = read_u32(body, p)?;
+    let room = body.len().saturating_sub(*p) / entry_len;
+    if count as usize > room {
+        return Err(invalid_data(format!(
+            "backup manifest counts {count} blob files where {room} fit"
+        )));
+    }
+    Ok(count)
 }
 
 fn decode_plain(body: &[u8], version: u32) -> io::Result<BackupManifest> {
@@ -492,8 +512,9 @@ fn decode_plain(body: &[u8], version: u32) -> io::Result<BackupManifest> {
             seal_key: None,
         });
     }
-    let mut blob_files = Vec::with_capacity(blob_count(body, &mut p, version)? as usize);
-    for _ in 0..blob_files.capacity() {
+    let blobs = blob_count(body, &mut p, version, BLOB_PLAIN_ENTRY_LEN)? as usize;
+    let mut blob_files = Vec::with_capacity(blobs);
+    for _ in 0..blobs {
         blob_files.push(BackupBlobFile {
             file_number: read_u64(body, &mut p)?,
             file_size: read_u64(body, &mut p)?,
