@@ -93,12 +93,12 @@ pub(crate) struct Version {
     /// The blob files this version's separated values live in, ascending by
     /// file number.
     ///
-    /// Held as open readers for the same reason the levels hold
+    /// Held as readers for the same reason the levels hold
     /// [`LiveSst`]: a pointer in a table may name a record in one of these
-    /// files, and unlinking a file a live version still names must not
-    /// pull its bytes out from under a reader. The `Arc` keeps the handle
-    /// alive past the unlink, so a version that names a blob file can
-    /// always read it.
+    /// files, and a live version still names it after an unlink. The `Arc`
+    /// keeps the reader alive past that: `env::open_file_limit` renames the
+    /// file aside for it instead of unlinking it, and the descriptor is one
+    /// of the bounded slots, reopened for the read that needs it.
     pub(crate) blob_files: Vec<Arc<BlobReader>>,
     pub(crate) next_file_id: u64,
     /// Upper bound of every sequence in this version's tables, including
@@ -1678,10 +1678,11 @@ impl VersionSet {
         }
         // The blob files, in the order their numbers sort so
         // `Version::add_blob_file` keeps the list it searches by. A file
-        // this version names is opened here and never reopened: a
-        // pointer in one of the tables above may name a record in it, and
-        // the open is what keeps its bytes readable past a later unlink.
-        // Every read of a separated value goes through this handle.
+        // this version names is opened here: a pointer in one of the tables
+        // above may name a record in it. The reader holds no descriptor for
+        // its lifetime, only one of `env`'s bounded slots, so a manifest
+        // naming more files than `max_open_files` still opens: each read
+        // reopens its file into a free slot.
         for (file_number, size) in &live_blob_files {
             let blob_dir = super::blob::blob_dir_for(sst_dir);
             let path = blob_dir.join(super::blob::blob_filename(*file_number));

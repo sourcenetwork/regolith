@@ -105,11 +105,11 @@
 \* CORRESPONDENCE. Every action, variable and invariant, and the Rust it
 \* mirrors. Line numbers are at this change.
 \*   Init          Version::new, src/engine/manifest.rs:116
-\*   AppendValue   BlobWriter::append + sync, src/engine/blob/write.rs:109,120
+\*   AppendValue   BlobWriter::append + sync, src/engine/blob/write.rs:111,122
 \*   DurableDirEntry
 \*                 sync_parent_dir of the `blobs` directory, the second one in
-\*                 BlobWriter::create_in, src/engine/blob/write.rs:64; the
-\*                 first (:61) is the create's own entry into the database
+\*                 BlobWriter::create_in, src/engine/blob/write.rs:66; the
+\*                 first (:63) is the create's own entry into the database
 \*                 directory, which the model does not distinguish
 \*   PublishFile   Separation::finish, src/engine/blob/separation.rs:102, then
 \*                 VersionEdit::AddBlobFile in the flush's batch,
@@ -145,16 +145,16 @@
 \*                 src/engine/manifest.rs:1198. Gap, explained: nothing
 \*                 constructs that edit yet (src/engine/manifest.rs:301-307),
 \*                 so the action models the machinery, not a call site.
-\*   SweepFile     sweep_unreferenced_blob_files, src/engine/orphan_sweep.rs:120,
-\*                 whose removal is sweep's unlink at :172; called from the
+\*   SweepFile     sweep_unreferenced_blob_files, src/engine/orphan_sweep.rs:116,
+\*                 whose removal is sweep's unlink at :170; called from the
 \*                 open at src/engine/manifest.rs:882, which is after replay.
 \*   Replay        VersionSet::open_with_policy, src/engine/manifest.rs:841,
-\*                 opening each named file at :1685 and adding it at :1710
+\*                 opening each named file at :1686 and adding it at :1711
 \*   onDisk        the `.blob` files the blob directory holds
-\*                 (blob_dir_for, src/engine/blob/mod.rs:95)
+\*                 (blob_dir_for, src/engine/blob/mod.rs:94)
 \*   pointers      the entries durable tables hold that point into a blob
 \*                 file, each a `<<file, type>>` pair (BLOB_POINTER_LEN,
-\*                 src/engine/blob/mod.rs:77; VALUE_TYPE_BLOB_INDEX,
+\*                 src/engine/blob/mod.rs:76; VALUE_TYPE_BLOB_INDEX,
 \*                 src/engine/internal_key.rs)
 \*   inline        the entries durable tables hold whose body is the value
 \*                 itself, each a `<<key, type>>` pair under
@@ -164,14 +164,14 @@
 \*   snapFiles     Version::blob_files, src/engine/manifest.rs:102
 \*   compacting    the files a running compaction's inputs point into
 \*   replayFiles   Version::add_blob_file from replay,
-\*                 src/engine/manifest.rs:1710
+\*                 src/engine/manifest.rs:1711
 \*   swept         the entries the sweep's directory walk saw, before any of
-\*                 them is unlinked, src/engine/orphan_sweep.rs:156
+\*                 them is unlinked, src/engine/orphan_sweep.rs:154
 \*   dirDurable    the entries a sync of the `blobs` directory put on the disk,
-\*                 src/engine/blob/write.rs:64
+\*                 src/engine/blob/write.rs:66
 \*   replayed      RegolithEngine::open having returned
 \*   NextFileId    Version::next_file_id, src/engine/manifest.rs:103, the
-\*                 value the sweep tests against at orphan_sweep.rs:166
+\*                 value the sweep tests against at orphan_sweep.rs:164
 \*   TypeOK, PointerIsTagged, InlineNeverTagged, PointerHasBytes,
 \*   PointersArePublished, SnapshotFilesKept, ReplayKeepsFiles,
 \*   NoGcDuringCompaction, SweepKeepsNamedFiles, SweepKeepsForeignFiles,
@@ -218,7 +218,7 @@
 \*     counter, because a `take_file_id` and the record it raises are one
 \*     atomic step in the code (src/engine/version_store.rs:122) and no
 \*     invariant below reads the intermediate value. What matters is only
-\*     the test the sweep makes against it (orphan_sweep.rs:166).
+\*     the test the sweep makes against it (orphan_sweep.rs:164).
 \*   - A snapshot taken before any file is published: its version names no
 \*     blob file, so no guard here can see it, and TakeSnapshot leaves that
 \*     reader out. The other reader, one that pins a version naming a file
@@ -333,16 +333,16 @@ VARIABLES
   \* reopen found on disk at the instant of the power cut. In the code: the
   \* entries `env.read_dir` returns to
   \* `sweep_unreferenced_blob_files`, before any of them is unlinked
-  \* (src/engine/orphan_sweep.rs:156).
+  \* (src/engine/orphan_sweep.rs:154).
   swept,
   \* The blob files whose NAME is durable, which is a different thing from
   \* their bytes: a file's bytes can be synced while the directory entry
   \* naming it is still only in the OS cache, and a power cut then loses the
   \* whole file. In the code: the entry that reaches the disk when
   \* `sync_parent_dir` fsyncs the `blobs` directory
-  \* (src/engine/blob/write.rs:64), which is also the call that makes the
+  \* (src/engine/blob/write.rs:66), which is also the call that makes the
   \* `blobs` directory's own entry in the database directory durable on the
-  \* path that creates it (src/engine/blob/write.rs:60-61).
+  \* path that creates it (src/engine/blob/write.rs:61-63).
   dirDurable,
   \* TRUE once a power cut has happened and the reopen has replayed the
   \* manifest. In the code: the state RegolithEngine::open returns in.
@@ -407,10 +407,10 @@ AppendValue(f) ==
 \* `blobs` directory, which is what puts the entry naming f on the disk. The
 \* bytes may already be durable (`AppendValue`) while the name is not. A sync
 \* that fails is not retried: the error propagates out of create_in
-\* (src/engine/blob/write.rs:61) and the create is abandoned, so no batch ever
+\* (src/engine/blob/write.rs:63) and the create is abandoned, so no batch ever
 \* publishes f and no state of its own needs modelling. Every state here is
 \* one where the sync returned Ok. In the code: the second `sync_parent_dir`
-\* in BlobWriter::create_in (src/engine/blob/write.rs:64).
+\* in BlobWriter::create_in (src/engine/blob/write.rs:66).
 DurableDirEntry(f) ==
   \* When: no power cut has happened yet,
   /\ ~replayed
@@ -604,14 +604,14 @@ CollectFile(f) ==
   /\ UNCHANGED <<onDisk, pointers, inline, snapFiles, compacting, replayFiles, swept, replayed, dirDurable>>
 
 \* The open-time orphan sweep removes blob file f from the disk. This is
-\* `sweep_unreferenced_blob_files` (src/engine/orphan_sweep.rs:120), called
+\* `sweep_unreferenced_blob_files` (src/engine/orphan_sweep.rs:116), called
 \* from the open AFTER the manifest has been replayed
 \* (src/engine/manifest.rs:882). Its four properties, each a conjunct below:
 \* the reopen happened first; f was allocated by this database, so its id is
-\* below the `next_file_id` the reopen hands out from (orphan_sweep.rs:166);
+\* below the `next_file_id` the reopen hands out from (orphan_sweep.rs:164);
 \* the version the reopen BUILT does not name it (that is the membership test,
 \* and it is not the manifest's); and the removal is physical, the file is
-\* unlinked (orphan_sweep.rs:172) and no manifest edit is written. The bytes
+\* unlinked (orphan_sweep.rs:170) and no manifest edit is written. The bytes
 \* go away, unlike CollectFile's. The mutant "SweepNamedFile" removes a file
 \* the replayed version names, which is the bug that would break every
 \* separated value in it.
@@ -819,7 +819,7 @@ SweepKeepsNamedFiles ==
 \* 3, and the sweep unlinks it because no version names it, destroying a file
 \* the manifest may simply have failed to record. The program needs this
 \* because the id test is the sweep's only evidence that a file is this
-\* database's to delete (src/engine/orphan_sweep.rs:166).
+\* database's to delete (src/engine/orphan_sweep.rs:164).
 SweepKeepsForeignFiles ==
   \* Either no power cut has happened yet, so no sweep has run,
   \/ ~replayed
@@ -835,7 +835,7 @@ SweepKeepsForeignFiles ==
 \* fails, and the reopen refuses to open because blob file 1 is gone.
 \* The program needs this because the entry is only made durable by a sync of
 \* the `blobs` directory, which nothing but BlobWriter::create_in does
-\* (src/engine/blob/write.rs:64).
+\* (src/engine/blob/write.rs:66).
 DirEntriesDurable ==
   \* Either no power cut has happened yet,
   \/ ~replayed
@@ -847,7 +847,7 @@ DirEntriesDurable ==
 
 \* The witness for the OTHER side of that boundary, which the guard must not
 \* make vacuous: a file BELOW the id and named by no replayed version IS the
-\* sweep's to remove (src/engine/orphan_sweep.rs:172). Stated as the claim
+\* sweep's to remove (src/engine/orphan_sweep.rs:170). Stated as the claim
 \* that the sweep never removes such a file, which the design's sweep breaks:
 \* AppendValue(2), Replay, SweepFile(2) with NextFileId = 3. A sweep that
 \* simply kept everything would pass SweepKeepsForeignFiles and fail this.

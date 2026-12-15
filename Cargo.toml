@@ -49,6 +49,11 @@ required-features = ["unread-value-separation"]
 name = "value_separation_power_loss"
 required-features = ["unread-value-separation"]
 
+# The same helper, checkable natively: the binaries above need the fault shim.
+[[test]]
+name = "value_separation_blob_record_checksum"
+required-features = ["unread-value-separation"]
+
 # `--cfg loom` swaps the memtable's atomics and locks for loom's mocks
 # (see `src/engine/sync.rs`). Declaring it keeps `unexpected_cfgs` quiet
 # in the ordinary build without turning the lint off.

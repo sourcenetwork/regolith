@@ -5,6 +5,7 @@
 use std::sync::Arc;
 
 use crate::engine::blob::BLOB_POINTER_LEN;
+use crate::engine::blob::pointer::BlobPointer;
 use crate::engine::block_cache::BlockCache;
 use crate::engine::internal_key::{VALUE_TYPE_BLOB_INDEX, decode_internal_key};
 use crate::{Db, MergeOperator, Options};
@@ -252,4 +253,54 @@ fn the_test_workload_stores_pointers_not_values() {
     db.put(b"k", &large(b"k", 512)).unwrap();
     db.flush().unwrap();
     assert_eq!(blob_index_entries(&db), 1);
+}
+
+/// Each separating flush leaves its own blob file, and there are far more of
+/// them than the store has open-file slots. A reopen must nonetheless hand
+/// every separated value back byte for byte: a blob file holds no descriptor
+/// for its version's lifetime, it is reopened for the read that needs it.
+#[test]
+fn a_store_with_more_blob_files_than_open_file_slots_reads_every_value_back() {
+    const FLUSHES: u8 = 16;
+    const SLOTS: usize = 4;
+    let dir = tempfile::tempdir().unwrap();
+    let options = separating().max_open_files(SLOTS);
+    {
+        let db = Db::open(dir.path(), options.clone()).unwrap();
+        for i in 0..FLUSHES {
+            let key = [b'b', i];
+            db.put(&key, &large(&key, 512)).unwrap();
+            db.flush().unwrap();
+        }
+        db.close().unwrap();
+    }
+
+    let db = Db::open(dir.path(), options).unwrap();
+    assert_eq!(
+        db.engine().versions.current().blob_files.len(),
+        FLUSHES as usize,
+        "the flushes did not leave one blob file each"
+    );
+    for i in 0..FLUSHES {
+        let key = [b'b', i];
+        let stored = db.get(&key).unwrap().expect("a flushed key reads back");
+        assert_eq!(stored.len(), BLOB_POINTER_LEN, "not the stored pointer");
+        let pointer = BlobPointer::decode(&stored).unwrap();
+        let file = db
+            .engine()
+            .versions
+            .current()
+            .blob_file(pointer.file_number)
+            .expect("a live pointer names a file the version keeps")
+            .clone();
+        // A record repeats the key as the tree stores it, in its prefixed form.
+        let record_key =
+            crate::column_family::prefix_key(crate::column_family::DEFAULT_CF_ID, &key);
+        assert_eq!(
+            file.read(&record_key, pointer.offset, pointer.len).unwrap(),
+            large(&key, 512),
+            "blob file {} did not hand back the value for {key:?}",
+            pointer.file_number
+        );
+    }
 }

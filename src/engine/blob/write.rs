@@ -7,15 +7,17 @@
 //! the offsets its records occupy, and two requests never interleave
 //! mid-record.
 //!
-//! # The two orders
+//! # The publication boundary
 //!
-//! Within a request the record is appended *before* the write-ahead log
-//! record that carries its pointer is written, and the blob file is synced
-//! before the log record's sync completes. A crash then leaves at worst an
-//! unreferenced record, which the sweeper drops; it never leaves a pointer
-//! naming bytes that were never written.
+//! The write-ahead log keeps each value in full, so a crash before a flush
+//! loses nothing but a memtable. Flush is where pointers are minted: it
+//! appends the separated values, syncs the blob files, and only then
+//! publishes those files and the table together in one MANIFEST batch. A
+//! crash at any point leaves either a file no manifest names, which the
+//! sweeper drops, or nothing at all; never a pointer naming bytes that were
+//! never written.
 //!
-//! The file is synced once per request that appended to it, not once per
+//! A file is synced once per flush that appended to it, not once per
 //! value: a batch of a thousand separated values pays one sync.
 //!
 //! # Sealing

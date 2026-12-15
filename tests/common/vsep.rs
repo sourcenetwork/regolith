@@ -598,6 +598,19 @@ fn le64(b: &[u8]) -> u64 {
     u64::from_le_bytes(b[..8].try_into().unwrap())
 }
 
+/// A blob record's checksum over its key and value, as `BlobReader::read` computes it: XXH3 of the
+/// domain, then each part behind its length as a little-endian `u64`. Repeated here because the
+/// engine's copy is `pub(crate)`; a mismatch with `checksum::blob_record` fails every recovery test.
+fn record_checksum(key: &[u8], value: &[u8]) -> u32 {
+    let mut hasher = xxhash_rust::xxh3::Xxh3Default::new();
+    hasher.update(b"regolith/blob-record/v1");
+    for part in [key, value] {
+        hasher.update(&(part.len() as u64).to_le_bytes());
+        hasher.update(part);
+    }
+    hasher.digest() as u32
+}
+
 /// A stored body is a pointer when it is 29 bytes and starts with the format byte 1.
 pub fn pointer_file(body: &[u8]) -> Option<u64> {
     (body.len() == 29 && body[0] == 1).then(|| le64(&body[1..9]))
@@ -635,12 +648,21 @@ pub fn resolve(db_dir: &Path, key: &[u8], body: &[u8]) -> Vec<u8> {
         "record runs past the end of {}",
         path.display()
     );
+    let (stored_key, stored) = (&bytes[start..start + key_len], &bytes[start + key_len..end]);
     assert!(
-        bytes[start..start + key_len].ends_with(key),
+        stored_key.ends_with(key),
         "record at {offset} in {} is for another key",
         path.display()
     );
-    bytes[start + key_len..end].to_vec()
+    // What `BlobReader::read` refuses, this helper must refuse too, or the crash and power-loss
+    // checks would accept a corrupted record the engine will not read back.
+    assert_eq!(
+        record_checksum(stored_key, stored),
+        le32(&bytes[offset..]),
+        "record at {offset} in {} failed its checksum",
+        path.display()
+    );
+    stored.to_vec()
 }
 
 /// Whole records from byte 0 to the exact end of the file; the record count.
@@ -658,6 +680,16 @@ pub fn walk_blob_file(path: &Path) -> usize {
         assert!(
             end <= bytes.len(),
             "{}: record at {at} runs past the end of the file",
+            path.display()
+        );
+        let key_len = le32(&bytes[at + 4..]) as usize;
+        assert_eq!(
+            record_checksum(
+                &bytes[at + 16..at + 16 + key_len],
+                &bytes[at + 16 + key_len..end]
+            ),
+            le32(&bytes[at..]),
+            "{}: record at {at} failed its checksum",
             path.display()
         );
         at = end;

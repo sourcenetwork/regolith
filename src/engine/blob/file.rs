@@ -2,11 +2,13 @@
 //!
 //! A [`BlobReader`] is opened once per blob file and shared by every
 //! reader of the version that names it, exactly as an
-//! [`SsTableReader`](crate::engine::sstable::SsTableReader) is. It holds the
-//! file's length so a pointer naming bytes past the end is refused before
-//! a read is issued, and it reads with `read_exact_at`, so no cursor moves
-//! and no lock is taken: two threads read two values from one file at
-//! once.
+//! [`SsTableReader`](crate::engine::sstable::SsTableReader) is. It holds no
+//! descriptor of its own for that lifetime: the handle comes from the
+//! environment, so a counted one (`env::open_file_limit`) bounds it and
+//! reopens the file for the read that needs it. It holds the file's length
+//! so a pointer naming bytes past the end is refused before a read is
+//! issued, and it reads with `read_exact_at`, so no cursor moves and no
+//! lock is taken: two threads read two values from one file at once.
 //!
 //! Nothing is cached here. A separated value is by definition large, so a
 //! cache of them would be a cache of the whole database; the block cache

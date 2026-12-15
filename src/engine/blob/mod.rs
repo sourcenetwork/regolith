@@ -9,10 +9,9 @@
 //! [`pointer::BlobPointer`] instead of the value. Everything downstream of
 //! that choice sees an ordinary small value: the commit fast paths, the
 //! merge folding, recovery, the transaction conflict rules and the
-//! iterator all carry the pointer through unread. It is resolved at the
-//! one place where a resolved value is handed to a caller, so `get`,
-//! `get_slice`, `has`, `get_size`, the merge chain and every iterator
-//! agree by construction rather than by four copies of the same rule.
+//! iterator all carry the pointer through unread. Read paths do not yet
+//! resolve pointers, so a caller reading a separated value receives the
+//! stored pointer bytes rather than the original value.
 //!
 //! Compaction moves pointers, not values. A compaction that rewrites a
 //! table copies the pointer bytes, which is why the bytes written to
