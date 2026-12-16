@@ -130,7 +130,9 @@ use version_store::VersionStore;
 
 use crate::env::{Capabilities, Env, FileLock};
 use crate::{Access, Conflict, DbSlice, WriteBatchOp, WriteKind, event_listener};
-use sstable::{LiveSst, LookupResult, Materialize, PointValue, SsTableReader, sst_filename};
+use sstable::{
+    LiveSst, LookupResult, Materialize, PointValue, SizedBody, SsTableReader, sst_filename,
+};
 use wal::{RecordLen, Wal, WalEntry, check_write_len, wal_filename};
 
 /// Controls when data is flushed to disk after a commit.
@@ -381,36 +383,53 @@ fn resolve_value_body(
     }
 }
 
-/// The length a length-only read reports: a pointer's 29 bytes are not the
-/// value's length, so the record it names has to be asked.
-fn resolve_value_len(
-    cache: &BlockCache,
+/// [`resolve_value_body`] for a caller that wants the bytes alone: an inline
+/// body is copied out of its block once, and a resolved one is not boxed into
+/// an `Arc` only to be unwrapped again.
+fn resolve_value_bytes(
     version: &Version,
     user_key: &[u8],
-    reader: &SsTableReader,
-    lk: &LookupKey,
-    len: usize,
+    value: DbSlice,
     value_type: u8,
-) -> std::io::Result<usize> {
-    if value_type != internal_key::VALUE_TYPE_BLOB_INDEX {
-        return Ok(len);
+) -> std::io::Result<Vec<u8>> {
+    match resolve_body(
+        version,
+        user_key,
+        &value,
+        value_type,
+        blob::resolve::Want::Bytes,
+    )? {
+        blob::resolve::Body::Inline => Ok(value.into_vec()),
+        blob::resolve::Body::Bytes(bytes) => Ok(bytes),
+        // A `Bytes` request never answers with a length.
+        blob::resolve::Body::Length(len) => Err(blob::corrupt(format!(
+            "a value body for {user_key:?} resolved to {len} bytes instead of its bytes"
+        ))),
     }
-    // The scan that counted 29 bytes took no block, so this read pays the
-    // pointer and its record's header, never its bytes.
-    let body = with_key_scratch(|buf| reader.get(lk, buf, cache))?;
-    let LookupResult::Found { value, .. } = body else {
-        return Err(blob::corrupt(format!(
-            "the body for {user_key:?} is a pointer when counted and not when read"
-        )));
+}
+
+/// The length a length-only read reports: a pointer's 29 bytes are not the
+/// value's length, so the record it names has to be asked.
+///
+/// `body` is what the lookup already found, so the pointer is not read out of
+/// its block a second time.
+fn resolve_value_len(
+    version: &Version,
+    user_key: &[u8],
+    body: SizedBody,
+) -> std::io::Result<usize> {
+    // A pointer is the only body whose length is not the value's.
+    let SizedBody::Pointer(pointer) = body else {
+        return Ok(body.len());
     };
     Ok(resolve_body(
         version,
         user_key,
-        &value,
+        &pointer,
         internal_key::VALUE_TYPE_BLOB_INDEX,
         blob::resolve::Want::Length,
     )?
-    .len(value.len()))
+    .len(pointer.len()))
 }
 
 fn set_multi_get_result(
@@ -1818,7 +1837,7 @@ impl RegolithEngine {
                 },
             }),
             Materialize::LengthOnly(limit) => {
-                Ok(match reader.get_size(lk, buf, &self.cache, limit)? {
+                Ok(match reader.get_sized_body(lk, buf, &self.cache, limit)? {
                     LookupResult::NotInTable => LookupResult::NotInTable,
                     LookupResult::Found { seq, .. } if seq <= rt_seq => {
                         LookupResult::FoundTombstone { seq }
@@ -1827,19 +1846,11 @@ impl RegolithEngine {
                     LookupResult::Found {
                         seq,
                         value_type,
-                        value: len,
+                        value,
                     } => LookupResult::Found {
                         seq,
                         value_type,
-                        value: PointValue::Length(resolve_value_len(
-                            &self.cache,
-                            version,
-                            user_key,
-                            reader,
-                            lk,
-                            len,
-                            value_type,
-                        )?),
+                        value: PointValue::Length(resolve_value_len(version, user_key, value)?),
                     },
                 })
             }
@@ -2263,8 +2274,8 @@ impl RegolithEngine {
                     } => {
                         // A batched read hands back the same bytes a single-key
                         // one does, so a pointer is resolved here too.
-                        let value = resolve_value_body(version, &entry.key, value, value_type)?;
-                        set_multi_get_result(entry, &mut results, Some(value.into_vec()));
+                        let value = resolve_value_bytes(version, &entry.key, value, value_type)?;
+                        set_multi_get_result(entry, &mut results, Some(value));
                         unresolved -= 1;
                     }
                     LookupResult::FoundTombstone { .. } => {
@@ -2314,8 +2325,9 @@ impl RegolithEngine {
                         LookupResult::Found {
                             value_type, value, ..
                         } => {
-                            let value = resolve_value_body(version, &entry.key, value, value_type)?;
-                            set_multi_get_result(entry, &mut results, Some(value.into_vec()));
+                            let value =
+                                resolve_value_bytes(version, &entry.key, value, value_type)?;
+                            set_multi_get_result(entry, &mut results, Some(value));
                             unresolved -= 1;
                             break;
                         }

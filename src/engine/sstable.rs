@@ -75,7 +75,9 @@ use super::filter_block::{FilterBlock, prefix_header, prefix_section};
 use super::index_block::IndexBlock;
 #[cfg(test)]
 use super::internal_key::user_key_of;
-use super::internal_key::{VALUE_TYPE_DELETION, VALUE_TYPE_MERGE, decode_internal_key};
+use super::internal_key::{
+    VALUE_TYPE_BLOB_INDEX, VALUE_TYPE_DELETION, VALUE_TYPE_MERGE, decode_internal_key,
+};
 use super::io::Landed;
 use super::io::scope;
 use super::io::unit::{UnitKey, Work};
@@ -556,6 +558,29 @@ pub(crate) enum Materialize {
     Value,
     /// Hand back the value's length and nothing else.
     LengthOnly(Option<usize>),
+}
+
+/// The body a length-only lookup found.
+///
+/// A blob index's body is a pointer, not the value, so the caller has to ask
+/// the record it names for the length; every other entry's body length is the
+/// value's own.
+pub(crate) enum SizedBody {
+    /// The value's length.
+    Inline(usize),
+    /// A blob index's pointer bytes, borrowed from the block they were found
+    /// in.
+    Pointer(DbSlice),
+}
+
+impl SizedBody {
+    /// Bytes the body itself occupies, which for a pointer is its 29 bytes.
+    pub(crate) fn len(&self) -> usize {
+        match self {
+            Self::Inline(len) => *len,
+            Self::Pointer(pointer) => pointer.len(),
+        }
+    }
 }
 
 /// What a point lookup across every source produced.
@@ -2062,22 +2087,40 @@ impl SsTableReader {
         })
     }
 
-    /// [`SsTableReader::get`] reporting the winning value's length
-    /// instead of its bytes.
+    /// [`SsTableReader::get_size`] that hands back the body itself when the
+    /// entry is a blob index.
     ///
-    /// Runs the identical bloom check, index search, block read and
-    /// block scan; it only declines to take a reference on the block
-    /// the value lives in, so nothing is pinned after it returns.
-    pub(crate) fn get_size(
+    /// A pointer's 29 bytes are not the value's length, so its record has to
+    /// be asked. Handing the pointer back with the length lets that happen
+    /// without running this scan a second time, and an inline value still
+    /// takes no reference on its block.
+    pub(crate) fn get_sized_body(
         &self,
         lk: &LookupKey,
         key_buf: &mut Vec<u8>,
         cache: &BlockCache,
         limit: Option<usize>,
-    ) -> io::Result<LookupResult<usize>> {
+    ) -> io::Result<LookupResult<SizedBody>> {
         Ok(match self.probe(lk, key_buf, cache, limit)? {
             None => LookupResult::NotInTable,
             Some((_, BlockHit::Tombstone { seq })) => LookupResult::FoundTombstone { seq },
+            Some((
+                block,
+                BlockHit::Value {
+                    seq,
+                    value_type,
+                    value_offset,
+                    value_len,
+                },
+            )) if value_type == VALUE_TYPE_BLOB_INDEX => {
+                let pointer = DbSlice::from_block(block, value_offset, value_len)
+                    .ok_or_else(|| invalid_data("block value extends past block"))?;
+                LookupResult::Found {
+                    seq,
+                    value_type,
+                    value: SizedBody::Pointer(pointer),
+                }
+            }
             Some((
                 _,
                 BlockHit::Value {
@@ -2089,7 +2132,34 @@ impl SsTableReader {
             )) => LookupResult::Found {
                 seq,
                 value_type,
-                value: value_len,
+                value: SizedBody::Inline(value_len),
+            },
+        })
+    }
+
+    /// [`SsTableReader::get_sized_body`] reporting only the length.
+    ///
+    /// Runs the identical bloom check, index search, block read and
+    /// block scan.
+    #[cfg(test)]
+    pub(crate) fn get_size(
+        &self,
+        lk: &LookupKey,
+        key_buf: &mut Vec<u8>,
+        cache: &BlockCache,
+        limit: Option<usize>,
+    ) -> io::Result<LookupResult<usize>> {
+        Ok(match self.get_sized_body(lk, key_buf, cache, limit)? {
+            LookupResult::NotInTable => LookupResult::NotInTable,
+            LookupResult::FoundTombstone { seq } => LookupResult::FoundTombstone { seq },
+            LookupResult::Found {
+                seq,
+                value_type,
+                value,
+            } => LookupResult::Found {
+                seq,
+                value_type,
+                value: value.len(),
             },
         })
     }

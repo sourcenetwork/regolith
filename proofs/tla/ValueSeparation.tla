@@ -223,7 +223,8 @@
 \*                 they return, src/engine/iterator.rs
 \*   CacheRead     a read under ReadMode::CacheOnly answering from the landed
 \*                 table or parking on the caller's IoQueue,
-\*                 src/engine/blob/file.rs, BlobReader::read
+\*                 src/engine/blob/file.rs, BlobReader::read, which hands a
+\*                 call that may queue to BlobReader::read_queued
 \*   QueueLoad     the owner's poll reading a missed unit off the device on the
 \*                 queue's thread and landing it, src/engine/io/mod.rs
 \*                 (queue_miss and its retry path)
@@ -1582,7 +1583,8 @@ ReverseReturnsNewest ==
 \* read_exact_at on the caller's own thread: that one thread stalls the core it
 \* drives. The program needs this because the record is device bytes like a
 \* table block and the queue is the only thing that may fetch either
-\* (src/engine/blob/file.rs, BlobReader::read, and src/engine/io/mod.rs).
+\* (src/engine/blob/file.rs, BlobReader::read -> read_queued, and
+\* src/engine/io/mod.rs).
 CacheOnlyReadsNothing ==
   \* No cache-only read read a record off the device on the caller's thread.
   \A k \in Keys : read[k] # "device"

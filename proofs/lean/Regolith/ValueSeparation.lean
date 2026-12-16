@@ -535,9 +535,9 @@ What must never happen: a refused record handed on as if it ended somewhere
 short, apparently valid, extent, and a walk that stands still on a record it
 accepted, which on a damaged file would loop for ever.
 
-The callers are `BlobReader::read` (`src/engine/blob/file.rs:118`), which
+The callers are `BlobReader::read` (`src/engine/blob/file.rs:178`), which
 passes the file's length less the offset as the available bytes, and
-`BlobReader::walk` (`src/engine/blob/file.rs:172`), which does the same and
+`BlobReader::walk` (`src/engine/blob/file.rs:326`), which does the same and
 moves its offset to the end the record is given. The two lemmas
 `recordEnd_advances` and `walk_remaining_shrinks` are what makes that loop finish.
 -/

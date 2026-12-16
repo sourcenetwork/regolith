@@ -1910,20 +1910,32 @@ impl RegolithIterator {
     /// body is the value itself, which is every body whose entry is not a
     /// blob index.
     fn resolve_current_body(&self, user_key: &[u8], value_type: u8) -> io::Result<Option<DbSlice>> {
+        Ok(self
+            .resolve_current_body_vec(user_key, value_type)?
+            .map(DbSlice::from_vec))
+    }
+
+    /// [`Self::resolve_current_body`] for a fold that wants the bytes alone: a
+    /// slice here would only be unwrapped again, boxing an `Arc` for nothing.
+    fn resolve_current_body_vec(
+        &self,
+        user_key: &[u8],
+        value_type: u8,
+    ) -> io::Result<Option<Vec<u8>>> {
         let Some(value) = self.inner.value_slice() else {
             return Ok(None);
         };
-        self.resolve_body(user_key, value_type, value.as_slice())
+        self.resolve_body_vec(user_key, value_type, value.as_slice())
     }
 
-    /// [`Self::resolve_current_body`] for a body the caller already holds, so
-    /// a walk that has moved past the entry can still resolve it.
-    fn resolve_body(
+    /// [`Self::resolve_current_body_vec`] for a body the caller already holds,
+    /// so a walk that has moved past the entry can still resolve it.
+    fn resolve_body_vec(
         &self,
         user_key: &[u8],
         value_type: u8,
         value: &[u8],
-    ) -> io::Result<Option<DbSlice>> {
+    ) -> io::Result<Option<Vec<u8>>> {
         if value_type != VALUE_TYPE_BLOB_INDEX {
             return Ok(None);
         }
@@ -1935,13 +1947,24 @@ impl RegolithIterator {
             super::blob::resolve::Want::Bytes,
         )? {
             super::blob::resolve::Body::Inline => Ok(None),
-            super::blob::resolve::Body::Bytes(bytes) => Ok(Some(DbSlice::from_vec(bytes))),
+            super::blob::resolve::Body::Bytes(bytes) => Ok(Some(bytes)),
             // A `Bytes` request never answers with a length: reading one as
             // the value would hand back the pointer's 29 bytes.
             super::blob::resolve::Body::Length(len) => Err(super::blob::corrupt(format!(
                 "the body for {user_key:?} resolved to {len} bytes instead of its bytes"
             ))),
         }
+    }
+
+    fn resolve_body(
+        &self,
+        user_key: &[u8],
+        value_type: u8,
+        value: &[u8],
+    ) -> io::Result<Option<DbSlice>> {
+        Ok(self
+            .resolve_body_vec(user_key, value_type, value)?
+            .map(DbSlice::from_vec))
     }
 
     fn materialize_next_visible(&mut self) {
@@ -2127,8 +2150,8 @@ impl RegolithIterator {
             // A merge operator may not fold a pointer's 29 bytes in place of
             // the value it names, so a base is resolved before it joins.
             let value = if vt == VALUE_TYPE_BLOB_INDEX {
-                match self.resolve_current_body(uk, vt) {
-                    Ok(Some(resolved)) => resolved.into_vec(),
+                match self.resolve_current_body_vec(uk, vt) {
+                    Ok(Some(resolved)) => resolved,
                     Ok(None) => self.inner.value().map(|s| s.to_vec()).unwrap_or_default(),
                     // The caller reads the error off `self`, as it does for
                     // every other failure inside this walk.
