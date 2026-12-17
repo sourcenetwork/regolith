@@ -177,7 +177,7 @@ impl MemTable {
         Ok(Self {
             list,
             range_tombstones: TombstoneLog::new(),
-            folds: fold::FoldIndex::new(),
+            folds: fold::FoldIndex::new(config.budget),
             fold_settings: config.fold_operands.zip(config.merge_operator.clone()),
             sealed_wal: OnceLock::new(),
             sealed_seq: OnceLock::new(),
@@ -387,8 +387,9 @@ impl MemTable {
         };
         let folded = folded?;
         debug_assert_eq!(folded.low, low);
-        self.folds.record(key, folded.clone());
-        Some(folded)
+        // A fold the memtable has no budget left for is not held: this read
+        // has its answer, and later ones walk the operands.
+        self.folds.record(key, folded.clone()).then_some(folded)
     }
 
     /// A hint for a run of writes in key order; see
