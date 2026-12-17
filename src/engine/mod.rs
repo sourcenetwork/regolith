@@ -110,6 +110,7 @@ use drain::ActiveFlush;
 pub(crate) use foreground::Work;
 use lookup_key::{LookupKey, with_key_scratch};
 use manifest::{VersionEdit, VersionSet};
+use memtable::key_walk::ChainWalk;
 use memtable::{MemTable, MemTableConfig};
 
 const STOP_TOO_MANY_MEMTABLES: &str = "stop: too many memtables";
@@ -370,6 +371,8 @@ pub(crate) struct EngineOptions {
     pub(crate) compaction_filter: Option<Arc<dyn crate::options::CompactionFilter>>,
     pub(crate) prefix_extractor: Option<Arc<dyn crate::options::PrefixExtractor>>,
     pub(crate) merge_operator: Option<Arc<dyn crate::options::MergeOperator>>,
+    /// The operands one memtable fold covers, or `None` for no fold.
+    pub(crate) memtable_merge_fold: Option<std::num::NonZeroUsize>,
     pub(crate) listeners: Vec<Arc<dyn crate::event_listener::EventListener>>,
     pub(crate) transaction_hooks: Option<Arc<dyn crate::TransactionHooks>>,
     /// Set when the database is encrypted at rest: every file the engine
@@ -487,6 +490,7 @@ impl Default for EngineOptions {
             compaction_filter: None,
             prefix_extractor: None,
             merge_operator: None,
+            memtable_merge_fold: Some(crate::engine::memtable::fold::DEFAULT_OPERANDS),
             listeners: Vec::new(),
             transaction_hooks: None,
             keyring: None,
@@ -709,7 +713,8 @@ impl RegolithEngine {
             options.arena_profile,
             options.write_buffer_size,
             options.max_write_buffer_number,
-        );
+        )
+        .fold_merges(options.memtable_merge_fold, options.merge_operator.clone());
         let memtable = Arc::new(MemTable::new(&memtable_config)?);
         let wal_files = wal_scan::live_removing_staged(&*env, &wal_dir, version.min_wal_id)?;
 
@@ -976,7 +981,8 @@ impl RegolithEngine {
             options.arena_profile,
             options.write_buffer_size,
             options.max_write_buffer_number,
-        );
+        )
+        .fold_merges(options.memtable_merge_fold, options.merge_operator.clone());
         let mut version_set = VersionSet::open_read_only(
             &env,
             db_dir,
@@ -1138,6 +1144,17 @@ impl RegolithEngine {
 
     pub(crate) fn is_read_only(&self) -> bool {
         self.options.read_only
+    }
+
+    /// Whether the active memtable holds a fold over `prefixed_key`'s
+    /// operands. Test seam: the fold is internal to a read's cost.
+    #[cfg(test)]
+    pub(crate) fn memtable_has_fold(&self, prefixed_key: &[u8]) -> bool {
+        self.view
+            .load()
+            .active
+            .fold_at_or_below(prefixed_key, u64::MAX)
+            .is_some()
     }
 
     /// The operator that folds merge operands into a value, if one is
@@ -1842,17 +1859,27 @@ impl RegolithEngine {
         // terminator (`VALUE` or `DELETION`). Range tombstones that
         // cover the key are treated as virtual deletion terminators.
         let mut chain = MergeChain::default();
+        // The published sequence, sampled once, that decides whether a run a
+        // source hands over may fold: no write at or below it can arrive.
+        let published_seq = self.visible_seq.visible();
+        let fold_operands = self.options.memtable_merge_fold;
         // The chain is the result; where the walk ended adds nothing to it.
         let _ = view.walk_newest_first(
             lk.prefixed_user_key(),
             lk.snapshot_seq(),
             |source, max_rt_seq| {
                 let start = chain.len();
-                let terminated = match source {
-                    Source::Memtable(mt) => mt.collect_merge_chain(lk, &mut chain),
-                    Source::Table(reader) => with_key_scratch(|buf| {
-                        reader.collect_merge_chain(lk, buf, &self.cache, &mut chain)
-                    })?,
+                let walked = match source {
+                    Source::Memtable(mt) => mt.collect_merge_chain(lk, max_rt_seq, &mut chain),
+                    Source::Table(reader) => {
+                        let terminated = with_key_scratch(|buf| {
+                            reader.collect_merge_chain(lk, buf, &self.cache, &mut chain)
+                        })?;
+                        ChainWalk {
+                            terminated,
+                            operands: 0,
+                        }
+                    }
                 };
                 // Entries are newest first, so a range tombstone hides the
                 // first entry at or below it and every older one: it stands
@@ -1866,7 +1893,16 @@ impl RegolithEngine {
                     chain.push((max_rt_seq, VALUE_TYPE_DELETION, DbSlice::empty()));
                     return Ok(ControlFlow::Break(()));
                 }
-                Ok(if terminated {
+                // This read walked a hot key's run: fold it here, so the next
+                // read steps over it. Only a source that handed over a whole
+                // fold's worth of operands folds, and only a snapshot at or
+                // below the published sequence may.
+                if let Source::Memtable(mt) = source
+                    && fold_operands.is_some_and(|operands| walked.operands >= operands.get())
+                {
+                    mt.fold_long_run(lk, max_rt_seq, published_seq);
+                }
+                Ok(if walked.terminated {
                     ControlFlow::Break(())
                 } else {
                     ControlFlow::Continue(())

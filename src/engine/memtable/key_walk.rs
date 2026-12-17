@@ -3,9 +3,12 @@
 //! nodes in place; `sstable::key_walk` is its twin for one table.
 
 use std::ops::ControlFlow;
+use std::sync::Arc;
 
 use super::super::merge_chain::VersionSink;
-use super::{DbSlice, LookupKey, MemTable, NodeRef, VALUE_TYPE_MERGE, decode_internal_key};
+use super::{
+    DbSlice, LookupKey, MemTable, NodeRef, VALUE_TYPE_MERGE, VALUE_TYPE_VALUE, decode_internal_key,
+};
 
 /// Visits one entry of a key in a memtable: its node, sequence and value type.
 pub(crate) trait VisitNode<'mem, R>:
@@ -14,6 +17,18 @@ pub(crate) trait VisitNode<'mem, R>:
 }
 
 impl<'mem, R, F> VisitNode<'mem, R> for F where F: FnMut(NodeRef<'mem>, u64, u8) -> ControlFlow<R> {}
+
+/// What one memtable's [`MemTable::collect_merge_chain`] found: whether it
+/// reached a terminator, and how many merge operands it handed over.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ChainWalk {
+    /// Whether the walk reached a value or a deletion, so no older source
+    /// can contribute to the chain.
+    pub(crate) terminated: bool,
+    /// The merge operands this memtable contributed, above any fold it
+    /// serves.
+    pub(crate) operands: usize,
+}
 use super::super::source_walk::{Above, Skip};
 
 impl MemTable {
@@ -43,29 +58,85 @@ impl MemTable {
         None
     }
 
-    /// Walk every visible entry for `key` at `snapshot_seq` in
+    /// Walk every visible entry for `lk`'s key at its snapshot in
     /// newest-seq-first order, appending `(seq, value_type, bytes)`
     /// tuples onto `out` and stopping at (and including) the first
     /// terminator (`VALUE_TYPE_VALUE` or `VALUE_TYPE_DELETION`).
-    /// Returns `true` when a terminator was reached - callers walking
-    /// multiple sources use this to decide whether to continue the
-    /// walk into the next source.
+    ///
+    /// `hidden` is the newest sequence of a covering range tombstone the
+    /// caller can see. This memtable's fold over the key is taken in place of
+    /// the entries it covers, unless a tombstone reaching into it is visible:
+    /// the fold's bytes hold entries the tombstone hides, so it must not
+    /// stand in for them.
+    ///
+    /// Returns whether a terminator was reached - callers walking multiple
+    /// sources use this to decide whether to continue the walk into the next
+    /// source - and how many operands this source contributed, which a caller
+    /// folding the memtable's long runs needs.
     ///
     /// Used by the merge-operator read path to collect a chain of
     /// merge operands layered on top of the underlying base value.
-    pub(crate) fn collect_merge_chain<S>(&self, lk: &LookupKey, out: &mut S) -> bool
+    pub(crate) fn collect_merge_chain<S>(
+        &self,
+        lk: &LookupKey,
+        hidden: u64,
+        out: &mut S,
+    ) -> ChainWalk
     where
         S: VersionSink,
     {
+        // A fold covers every entry of this key at or below its sequence, so
+        // the walk stops there: the fold is the key's state at that point,
+        // its operands already in its bytes.
+        let fold = self.fold_at_or_below_hidden(lk.prefixed_user_key(), lk.snapshot_seq(), hidden);
+        let floor = fold.as_ref().map_or(0, |fold| fold.seq);
+        // Whether a value or deletion above the fold ended the chain. It
+        // outranks the fold, which covers only what is under it.
+        let mut terminated = false;
+        let mut operands = 0;
         self.scan_key(lk, |node, seq, value_type| {
-            out.push_version((seq, value_type, self.value_slice(&node)));
             if value_type != VALUE_TYPE_MERGE {
-                ControlFlow::Break(())
-            } else {
-                ControlFlow::Continue(())
+                out.push_version((seq, value_type, self.value_slice(&node)));
+                terminated = true;
+                return ControlFlow::Break(());
             }
-        })
-        .is_some()
+            if seq <= floor {
+                return ControlFlow::Break(());
+            }
+            operands += 1;
+            out.push_version((seq, value_type, self.value_slice(&node)));
+            ControlFlow::Continue(())
+        });
+        let walked = ChainWalk {
+            terminated,
+            operands,
+        };
+        if terminated {
+            return walked;
+        }
+        // The fold stands under the operands the walk collected. A value fold
+        // ends the chain; an operand fold leaves it open, so an older source
+        // still supplies the base it builds on.
+        if let Some(fold) = fold {
+            let is_value = fold.is_value();
+            let kind = if is_value {
+                VALUE_TYPE_VALUE
+            } else {
+                VALUE_TYPE_MERGE
+            };
+            out.push_version((
+                fold.seq,
+                kind,
+                DbSlice::from_arc_vec(Arc::clone(&fold.bytes)),
+            ));
+            if is_value {
+                return ChainWalk {
+                    terminated: true,
+                    operands,
+                };
+            }
+        }
+        walked
     }
 
     /// Skips `lk`'s merge operands above `floor`, newest first among the
@@ -304,7 +375,9 @@ mod tests {
         mt.merge(b"k", b"b", 3);
 
         let mut chain = Vec::new();
-        let reached_term = mt.collect_merge_chain(&probe(b"k", 3), &mut chain);
+        let reached_term = mt
+            .collect_merge_chain(&probe(b"k", 3), 0, &mut chain)
+            .terminated;
         assert!(reached_term);
         // Newest seq first: b, a, base (terminator).
         assert_eq!(chain.len(), 3);
@@ -320,7 +393,9 @@ mod tests {
         mt.merge(b"k", b"a", 2);
 
         let mut chain = Vec::new();
-        let reached_term = mt.collect_merge_chain(&probe(b"k", 2), &mut chain);
+        let reached_term = mt
+            .collect_merge_chain(&probe(b"k", 2), 0, &mut chain)
+            .terminated;
         assert!(reached_term);
         assert_eq!(chain.len(), 2);
         assert_eq!(chain[1].1, VALUE_TYPE_DELETION);
@@ -332,7 +407,9 @@ mod tests {
         mt.merge(b"k", b"a", 1);
         mt.merge(b"k", b"b", 2);
         let mut chain = Vec::new();
-        let terminated = mt.collect_merge_chain(&probe(b"k", 2), &mut chain);
+        let terminated = mt
+            .collect_merge_chain(&probe(b"k", 2), 0, &mut chain)
+            .terminated;
         assert!(!terminated, "pure-merge chain must return false");
         assert_eq!(chain.len(), 2);
     }
@@ -344,7 +421,10 @@ mod tests {
         mt.merge(b"k", b"a", 2);
         mt.merge(b"k", b"future", 9);
         let mut chain = Vec::new();
-        assert!(mt.collect_merge_chain(&probe(b"k", 2), &mut chain));
+        assert!(
+            mt.collect_merge_chain(&probe(b"k", 2), 0, &mut chain)
+                .terminated
+        );
         assert_eq!(chain.len(), 2);
         assert_eq!(chain[0].0, 2);
     }
