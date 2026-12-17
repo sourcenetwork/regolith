@@ -98,11 +98,14 @@ test-fault:
     cargo nextest run --test fault_smoke --retries 0
 
 # Process-crash recovery: kill -9 at every point in the write path, each in
-# a child process the harness kills at a byte-exact point. Linux only.
+# a child process the harness kills at a byte-exact point. Linux only. The
+# value-separation checksum regression runs natively beside it: the child
+# binaries need the fault shim, and it does not.
 
 test-crash:
     cargo nextest run --test crash_recovery --retries 0
     cargo nextest run --features unread-value-separation --test value_separation_crash --retries 0
+    cargo nextest run --features unread-value-separation --test value_separation_blob_record_checksum --retries 0
 
 # Power loss: a child killed at a byte-exact point, then every byte it never
 # synced discarded. One test at a time with its output shown, so the

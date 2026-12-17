@@ -681,7 +681,14 @@ fn raised_last_seq(current: u64, stamp: u64) -> u64 {
 /// A whole MANIFEST describing one version: the stamp, then one frame
 /// holding the file-id counter, the last sequence, the oldest live WAL, the
 /// record that the range deletes were checked when `range_deletes_checked`,
-/// and an `AddFile` per table, level by level in the order given.
+/// an `AddBlobFile` per blob file the version names, and an `AddFile` per
+/// table, level by level in the order given.
+///
+/// The blob files are part of the image because the version keeps them in
+/// its own `blob_files` list and not in its levels: an image that copied only
+/// the levels would drop every `AddBlobFile` record, so the next reopen would
+/// open none of them and the open-time sweep would unlink every file a live
+/// table points into.
 ///
 /// The one encoder of a canonical manifest: the rewrite that bounds the log
 /// and a backup restore both write it, so the two cannot drift apart.
@@ -696,6 +703,7 @@ pub(crate) fn encode_manifest_image(
     min_wal_id: u64,
     range_deletes_checked: bool,
     files: impl IntoIterator<Item = (usize, SsTableMeta)>,
+    blob_files: impl IntoIterator<Item = Arc<BlobReader>>,
     keyring: Option<&Arc<Keyring>>,
 ) -> io::Result<Vec<u8>> {
     let sealing = VersionSet::fresh_sealing(keyring)?;
@@ -705,6 +713,7 @@ pub(crate) fn encode_manifest_image(
         min_wal_id,
         range_deletes_checked,
         files,
+        blob_files,
         sealing.as_ref(),
     )?
     .0)
@@ -719,6 +728,7 @@ fn encode_image(
     min_wal_id: u64,
     range_deletes_checked: bool,
     files: impl IntoIterator<Item = (usize, SsTableMeta)>,
+    blob_files: impl IntoIterator<Item = Arc<BlobReader>>,
     sealing: Option<&ManifestSeal>,
 ) -> io::Result<(Vec<u8>, Option<KeyId>)> {
     let mut records = vec![
@@ -728,6 +738,15 @@ fn encode_image(
     ];
     if range_deletes_checked {
         records.push(ManifestRecord::RangeDeletesChecked);
+    }
+    // The blob files go in before the tables, the order a flush's batch
+    // keeps: a pointer in a table of this image names a file the image has
+    // already named.
+    for file in blob_files {
+        records.push(ManifestRecord::AddBlobFile {
+            file_number: file.file_number(),
+            size: file.len(),
+        });
     }
     for (level, meta) in files {
         validate_level_index(level)?;
@@ -1334,6 +1353,7 @@ impl VersionSet {
                 .flat_map(|(level, files)| {
                     files.iter().map(move |file| (level, file.meta.clone()))
                 }),
+            version.blob_files.iter().map(Arc::clone),
             sealing.as_ref(),
         )?;
 

@@ -148,6 +148,12 @@
 \*   SweepFile     sweep_unreferenced_blob_files, src/engine/orphan_sweep.rs:116,
 \*                 whose removal is sweep's unlink at :170; called from the
 \*                 open at src/engine/manifest.rs:882, which is after replay.
+\*   ManifestRewrite
+\*                 VersionSet::compact_manifest, src/engine/manifest.rs:1318,
+\*                 called from apply at :1301; the image it writes is
+\*                 encode_image (:716), one AddFile per live table and one
+\*                 AddBlobFile per file the version names (blob_files,
+\*                 Version::blob_files, src/engine/manifest.rs:102)
 \*   Replay        VersionSet::open_with_policy, src/engine/manifest.rs:841,
 \*                 opening each named file at :1686 and adding it at :1711
 \*   onDisk        the `.blob` files the blob directory holds
@@ -180,18 +186,41 @@
 \*                 the code, each is the contract the code above must keep.
 \*
 \* PROVED FOR EVERY SIZE in Lean, proofs/lean/Regolith/ValueSeparation.lean:
-\*   pointer_round_trips            the encoding loses nothing, for any file
-\*                                 number, offset and length
-\*   parts_round_trip               and a decoded pointer hands back the
-\*                                 numbers it was given
-\*   live_set_add, live_set_remove  the live set grows by exactly one on an
-\*                                 add and shrinks by exactly one on a remove
-\*   live_set_covers_named          a file any live version names is in the
-\*                                 live set, however many versions there are
+\*   valueType_round_trips,         the type byte a writer writes reads back as
+\*   blobIndex_byte_distinct,       that type, byte 3 is none of 0, 1 or 2, and
+\*   unknown_byte_rejected          no byte above 3 names a type at all, which
+\*                                  `is_known_value_type`
+\*                                  (src/engine/internal_key.rs) refuses in
+\*                                  `validate_restarts_and_entries`
+\*                                  (src/engine/block.rs), the check every
+\*                                  data-block read passes
+\*   encode_length                  a pointer body is 29 bytes: the version at
+\*                                  offset 0, `file` at 1, `offset` at 9 and
+\*                                  `len` at 17 as eight little-endian bytes
+\*                                  each, the u32 checksum at 25
+\*   pointer_round_trips,           a pointer written and read back is the same
+\*   file_round_trip,               pointer, each field is the number that went
+\*   offset_round_trip,             in, and a file number past 32 bits survives
+\*   len_round_trip,                its eight bytes rather than being truncated
+\*   file_round_trips_past_32_bits
+\*   encode_injective               two pointers with the same body are the same
+\*                                  pointer
+\*   takeField_leBytes              reading a field and writing it back is the
+\*                                  identity, which the round trip is built from
+\*   mem_addFile, mem_removeFile,    the live set grows by exactly one on an add,
+\*   mem_union, liveSet_covers_named,
+\*   add_then_remove_other          shrinks by exactly one on a remove, and a
+\*                                  file any live version names is in it
+\*   recordLen_of_fits,             an extent past the record header's 16 bytes
+\*   recordLen_none_of_wrap,        is the length its key and body need, and a
+\*   recordEnd_*,                   walk to the end of a blob file stops at its
+\*   walk_remaining_shrinks         last byte and never wraps
 \*
 \* WHAT THE MODEL LEAVES OUT, and why that loses nothing.
 \*   - Value lengths and offsets: the pointer's fields are opaque here. The
-\*     encoding of them is the Lean module's subject, and a wrong offset is
+\*     byte-level encoding of them is the Lean module's subject (eight
+\*     little-endian bytes each at offsets 1, 9 and 17, a u32 checksum at 25),
+\*     and a wrong offset is
 \*     the record's key check (record.rs), not a lifetime question. Body
 \*     lengths are left out with them: what a body's length must NOT decide is
 \*     whether it is a pointer, which is the type byte's job and is what
@@ -237,6 +266,7 @@
 \*   MC_ValueSeparation_Red_UnpublishedPointer    PointersArePublished fails.
 \*   MC_ValueSeparation_Red_SnapshotFileDropped   SnapshotFilesKept fails.
 \*   MC_ValueSeparation_Red_ReplayForgetsFiles    ReplayKeepsFiles fails.
+\*   MC_ValueSeparation_Red_RewriteDropsBlobs     PointersArePublished fails.
 \*   MC_ValueSeparation_Red_GcDuringCompaction    NoGcDuringCompaction fails.
 \*   MC_ValueSeparation_Red_SweepNamedFile        SweepKeepsNamedFiles fails.
 \*   MC_ValueSeparation_Red_SweepForeignFile      SweepKeepsForeignFiles fails.
@@ -275,7 +305,7 @@ CONSTANTS
   NextFileId
 
 \* TLC refuses a configuration that names no known bug.
-ASSUME Mutant \in {"none", "UntaggedPointer", "TagInline", "PointerBeforeFile", "UnpublishedPointer", "DropUnderSnapshot", "ReplayForgetsFiles", "GcDuringCompaction", "SweepNamedFile", "SweepForeignFile", "UnsyncedDirEntry"}
+ASSUME Mutant \in {"none", "UntaggedPointer", "TagInline", "PointerBeforeFile", "UnpublishedPointer", "DropUnderSnapshot", "ReplayForgetsFiles", "RewriteDropsBlobs", "GcDuringCompaction", "SweepNamedFile", "SweepForeignFile", "UnsyncedDirEntry"}
 
 \* The two value types an entry may carry. In the code: the last byte of an
 \* internal key, VALUE_TYPE_BLOB_INDEX for a pointer and VALUE_TYPE_VALUE or
@@ -635,6 +665,32 @@ SweepFile(f) ==
   \* the reopen stays done.
   /\ UNCHANGED <<pointers, inline, manifest, snapFiles, compacting, replayFiles, swept, replayed, dirDurable>>
 
+\* The manifest is rewritten: the log is bounded by writing a fresh image of
+\* the CURRENT version, one AddFile per live table and one AddBlobFile per
+\* blob file the version names, then renaming it over the log. In the code:
+\* VersionSet::compact_manifest (src/engine/manifest.rs:1318), driven from
+\* apply once the log outgrows compact_threshold (:1301), and the image comes
+\* from encode_image (:716), whose `files` are the version's levels. The blob
+\* files are the second half of that image and it is easy to leave them out:
+\* a version names them in `blob_files` (Version::blob_files,
+\* src/engine/manifest.rs:102) rather than in its levels, so an image built
+\* from the levels alone carries no AddBlobFile record. The mutant
+\* "RewriteDropsBlobs" is that image. The rewrite keeps every live blob file,
+\* so the manifest set does not move in the design: a file the version names
+\* was written to the manifest when it was published and the image writes it
+\* again. What the rewrite must not do is take a name away that a durable
+\* pointer still needs, which is PointersArePublished.
+ManifestRewrite ==
+  \* When: no power cut has happened yet,
+  \/ ~replayed
+  \* Every live table and every blob file its version names is written into
+  \* the new image, so the manifest names the same files afterwards; the
+  \* mutant writes the tables only and so names none.
+  /\ manifest' = (IF Mutant = "RewriteDropsBlobs" THEN {} ELSE manifest)
+  \* Nothing else changes: the same version is current before and after, and
+  \* the rename takes no reader, pointer, snapshot or compaction away.
+  /\ UNCHANGED <<onDisk, pointers, inline, snapFiles, compacting, replayFiles, swept, dirDurable, replayed>>
+
 \* A power cut, then a reopen: the manifest is replayed and the version it
 \* builds is what a reader starts from. The design opens every blob file the
 \* manifest names and adds each to that version; the mutant
@@ -683,6 +739,8 @@ Next ==
   \/ \E f \in Files : CollectFile(f)
   \* or the open's sweep removes a file the replayed version does not name,
   \/ \E f \in Files : SweepFile(f)
+  \* or the manifest log is rewritten from the live version,
+  \/ ManifestRewrite
   \* or the power fails and the database reopens.
   \/ Replay
 
