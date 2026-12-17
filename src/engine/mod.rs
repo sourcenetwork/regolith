@@ -3,6 +3,7 @@ pub(crate) mod background_health;
 mod background_step;
 #[cfg(test)]
 mod background_step_tests;
+pub(crate) mod blob;
 pub(crate) mod block;
 pub(crate) mod block_cache;
 #[cfg(all(test, not(loom)))]
@@ -402,6 +403,27 @@ pub(crate) struct EngineOptions {
     pub(crate) read_only: bool,
     pub(crate) max_key_size: usize,
     pub(crate) max_value_size: usize,
+    // The four value-separation knobs below are carried here so the commit,
+    // read and compaction paths have them in hand the moment they are wired
+    // to `blob`. The flush path reads the first three; the sweeper that reads
+    // the last one is not wired yet, which is why it carries the allow that
+    // says so; delete an allow with the commit that first reads it.
+    /// Whether a large value is written to a blob file and replaced by a
+    /// [`blob::pointer::BlobPointer`] in the tree. Off in every profile
+    /// until a workload measures it on; see [`crate::Options`].
+    pub(crate) value_separation: bool,
+    /// A value at least this many bytes long is separated.
+    ///
+    /// Not consulted unless [`Self::value_separation`] is set, and never
+    /// zero then: a zero threshold lists every value as a candidate.
+    pub(crate) value_separation_threshold: usize,
+    /// Bytes a blob file holds before the writer seals it and starts the
+    /// next one.
+    pub(crate) blob_file_size: u64,
+    /// The share of a blob file's bytes that must be dead before the
+    /// sweeper rewrites it.
+    #[allow(dead_code)]
+    pub(crate) blob_garbage_collection_age_percent: u32,
     /// The host platform this database runs on. Every filesystem,
     /// clock, and thread call the engine makes goes through it.
     pub(crate) env: Arc<dyn Env>,
@@ -510,6 +532,10 @@ impl Default for EngineOptions {
             read_only: false,
             max_key_size: crate::options::DEFAULT_MAX_KEY_SIZE,
             max_value_size: crate::options::DEFAULT_MAX_VALUE_SIZE,
+            value_separation: false,
+            value_separation_threshold: crate::options::DEFAULT_VALUE_SEPARATION_THRESHOLD,
+            blob_file_size: crate::options::DEFAULT_BLOB_FILE_SIZE,
+            blob_garbage_collection_age_percent: crate::options::DEFAULT_BLOB_GC_AGE_PERCENT,
             env: crate::env::std_env(),
         }
     }
@@ -1890,7 +1916,7 @@ impl RegolithEngine {
     /// `self.options.merge_operator.is_some()`; this helper asserts
     /// internally.
     fn get_with_merge(&self, lk: &LookupKey, view: &ReadView) -> std::io::Result<Option<DbSlice>> {
-        use internal_key::{VALUE_TYPE_DELETION, VALUE_TYPE_MERGE, VALUE_TYPE_VALUE};
+        use internal_key::{VALUE_TYPE_DELETION, VALUE_TYPE_MERGE, is_live_value};
 
         let merge_op = self
             .options
@@ -1908,7 +1934,7 @@ impl RegolithEngine {
                 .is_none_or(|version| version.1 != VALUE_TYPE_MERGE)
         {
             return Ok(match chain.pop() {
-                Some((_, VALUE_TYPE_VALUE, value)) => Some(value),
+                Some((_, vt, value)) if is_live_value(vt) => Some(value),
                 _ => None,
             });
         }
@@ -1916,7 +1942,7 @@ impl RegolithEngine {
         // entry (if any) is either a real VALUE / DELETION terminator
         // or (if !terminated) the oldest visible merge operand.
         let (base_slice, has_terminator) = match chain.last() {
-            Some((_, VALUE_TYPE_VALUE, value)) => (Some(value.as_slice()), true),
+            Some((_, vt, value)) if is_live_value(*vt) => (Some(value.as_slice()), true),
             Some((_, VALUE_TYPE_DELETION, _)) => (None, true),
             _ => (None, false),
         };
@@ -1941,7 +1967,7 @@ impl RegolithEngine {
             // Value / Deletion / nothing. Return the base directly.
             drop(operands_owned);
             return Ok(match chain.pop() {
-                Some((_, vt, value)) if vt == VALUE_TYPE_VALUE => Some(value),
+                Some((_, vt, value)) if is_live_value(vt) => Some(value),
                 _ => None,
             });
         }
@@ -3654,5 +3680,7 @@ fn apply_replayed_wal_entry(memtable: &MemTable, entry: WalEntry) -> u64 {
     }
 }
 
+#[cfg(test)]
+mod blob_index_read_tests;
 #[cfg(test)]
 mod recovery_tests;

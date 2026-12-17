@@ -113,6 +113,7 @@ impl<'a> Stripes<'a> {
         let Some(filter) = self.filter else { return };
         let (key, value) = entry;
         let (user_key, seq, value_type) = decode_internal_key(key);
+        // A pointer is not a body: only an inline value is judged until #324 resolves one.
         if value_type != VALUE_TYPE_VALUE {
             return;
         }

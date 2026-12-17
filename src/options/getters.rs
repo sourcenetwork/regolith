@@ -73,6 +73,9 @@ copy_getters! {
     get_max_value_size => max_value_size: usize,
     get_transaction_keys_inline => transaction_keys_inline: usize,
     get_max_open_files => max_open_files: usize,
+    get_value_separation_threshold => value_separation_threshold: usize,
+    get_blob_file_size => blob_file_size: u64,
+    get_blob_garbage_collection_age_percent => blob_garbage_collection_age_percent: u32,
 }
 
 shared_getters! {
@@ -83,6 +86,23 @@ shared_getters! {
     get_key_provider => key_provider: dyn crate::KeyProvider,
     get_statistics => statistics: crate::Statistics,
     get_rate_limiter => rate_limiter: dyn crate::RateLimiter,
+}
+
+impl Options {
+    /// Whether separated values are written to blob files, as the builder's
+    /// separation switch set it.
+    ///
+    /// Crate-private with that switch: nothing outside the crate can turn
+    /// separation on until the read half resolves a pointer back to its
+    /// bytes, so this would answer `false` to every external caller.
+    // Only the `cfg(test)` table below calls this yet, so a non-test build
+    // sees no caller. Delete the allow with the commit that makes the
+    // switch public, which is the one that makes this answer non-trivially.
+    #[allow(dead_code)]
+    #[must_use]
+    pub(crate) fn get_value_separation(&self) -> bool {
+        self.value_separation
+    }
 }
 
 impl Options {
@@ -285,6 +305,12 @@ mod tests {
             env: |o| o.env(Arc::new(crate::MemEnv::new()))
                 => |o| !o.get_env().capabilities().threads,
             max_open_files: |o| o.max_open_files(64) => |o| o.get_max_open_files() == 64,
+            value_separation: |o| o.value_separation(true) => |o| o.get_value_separation(),
+            value_separation_threshold: |o| o.value_separation_threshold(8192)
+                => |o| o.get_value_separation_threshold() == 8192,
+            blob_file_size: |o| o.blob_file_size(1 << 30) => |o| o.get_blob_file_size() == 1 << 30,
+            blob_garbage_collection_age_percent: |o| o.blob_garbage_collection_age_percent(60)
+                => |o| o.get_blob_garbage_collection_age_percent() == 60,
         }
     }
 

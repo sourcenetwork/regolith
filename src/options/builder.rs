@@ -701,6 +701,134 @@ impl Options {
         self.max_open_files = max_open_files;
         self
     }
+
+    /// Keep values of at least [`Options::value_separation_threshold`]
+    /// bytes in append-only blob files and store a 29-byte pointer in
+    /// their place, so compaction rewrites the pointer rather than the
+    /// value.
+    ///
+    /// **Off in every profile.** Separation pays off when values are
+    /// large and the store rewrites them many times over; it costs an
+    /// extra file to keep, an extra read per large value, and (once the
+    /// sweeper is wired) a rewrite of a file's live bytes once they are
+    /// mostly dead. A workload of small values pays all of that and gains
+    /// nothing. It is `false` in [`Options::default`], [`Options::embedded`],
+    /// [`Options::wasm`] and [`Options::memory`], and each of them stays
+    /// that way until a workload measures it on. Turn it on and measure:
+    ///
+    /// - **On, for [`Options::default`],** when the values are at least a
+    ///   few KiB, are mostly overwritten or deleted as whole units, and
+    ///   the store compacts more than once. That is the case the
+    ///   mechanism exists for: on a workload of 64 KiB to 512 KiB pieces
+    ///   written once and deleted whole, every byte of a value is
+    ///   otherwise rewritten on every level it passes.
+    /// - **On, for [`Options::embedded`] and [`Options::memory`],** when
+    ///   the values are large relative to
+    ///   [`Options::write_buffer_size`]. A separated value still enters the
+    ///   memtable and the write-ahead log in full, so it costs the memory
+    ///   and the flush it would cost inline; what it stops paying is the
+    ///   rewrite, because a flush stores the pointer and every compaction
+    ///   after it copies 29 bytes instead of the value.
+    /// - **Off, for [`Options::wasm`],** until measured there: a blob
+    ///   file is a second file to hold open and a second read per large
+    ///   value, and linear memory never gives a page back.
+    ///
+    /// It is transparent when on: a database written with it off is read
+    /// correctly with it on, and every read API returns the same bytes
+    /// either way. A damaged blob file reports
+    /// [`crate::Error::Corruption`]; it never returns another key's
+    /// bytes as a value.
+    ///
+    /// Default: `false`.
+    ///
+    /// Crate-private for this write-only stage: a flush turns a separated
+    /// value into a pointer, but no read API resolves a pointer back to its
+    /// bytes yet, so `get` would hand a caller the 29-byte pointer and
+    /// `get_size` would report 29. Internal flush tests still enable it;
+    /// it becomes public with the commit that wires the read half.
+    // Only the flush tests call this yet, and they are `cfg(test)`, so a
+    // non-test build sees no caller. Delete the allow with the commit that
+    // makes it public.
+    #[allow(dead_code)]
+    #[must_use]
+    pub(crate) fn value_separation(mut self, value_separation: bool) -> Self {
+        self.value_separation = value_separation;
+        self
+    }
+
+    /// Only so tests can write separated values before reads land.
+    ///
+    /// A dependent that enables `unread-value-separation` can call this too, and
+    /// would then get 29-byte pointers back from `get`; the feature is the opt-in
+    /// and it disappears with the read half, when `value_separation` is public.
+    #[cfg(feature = "unread-value-separation")]
+    #[doc(hidden)]
+    #[must_use]
+    pub fn value_separation_for_write_tests(self, value_separation: bool) -> Self {
+        self.value_separation(value_separation)
+    }
+
+    /// Values of at least this many bytes are separated into a blob file
+    /// while value separation is on. Shorter values stay inline.
+    ///
+    /// Must be at least 1: a threshold of zero would separate every value
+    /// there is, empty ones included. [`Options::validate`] rejects zero
+    /// while separation is on.
+    ///
+    /// Set it to the size below which a value is cheaper inline: the
+    /// pointer, the record header in the blob file and the second read
+    /// are a fixed cost the value has to be worth. Below about a block
+    /// ([`Options::block_size`]) it is rarely worth paying.
+    ///
+    /// Default: 4096.
+    #[must_use]
+    pub fn value_separation_threshold(mut self, value_separation_threshold: usize) -> Self {
+        self.value_separation_threshold = value_separation_threshold;
+        self
+    }
+
+    /// How many bytes a blob file holds before the next separated value
+    /// opens a new one, while value separation is on.
+    ///
+    /// A blob file is appended to and never rewritten, so this trades the
+    /// number of files the manifest names and the sweeper keeps against
+    /// the length of a sweep's walk. It does not bound a single write: a
+    /// value larger than this still gets a file of its own rather than
+    /// being split.
+    ///
+    /// Default: 256 MiB.
+    #[must_use]
+    pub fn blob_file_size(mut self, blob_file_size: u64) -> Self {
+        self.blob_file_size = blob_file_size;
+        self
+    }
+
+    /// How large a share of a blob file has to be dead before rewriting
+    /// its live remainder into a new file is worth doing, as a percentage,
+    /// while value separation is on.
+    ///
+    /// Such a rewrite writes the live bytes again, so waiting until the
+    /// dead share is large keeps that cost small compared with what it
+    /// reclaims; at `0` any dead byte justifies it, and at `100` no file
+    /// ever qualifies. [`Options::validate`] rejects anything above 100, and
+    /// only while value separation is on: with separation off this
+    /// percentage is not checked.
+    ///
+    /// **Nothing reads this yet.** The sweeper that would make that
+    /// decision is not wired, so setting this starts no sweep: what runs at
+    /// open is the orphan sweep, which removes blob files no version names
+    /// and rewrites nothing. The value lives in this process's [`Options`]
+    /// only; nothing records it, so a reopen starts from the default again.
+    ///
+    /// Default: 25.
+    #[must_use]
+    pub fn blob_garbage_collection_age_percent(
+        mut self,
+        blob_garbage_collection_age_percent: u32,
+    ) -> Self {
+        self.blob_garbage_collection_age_percent = blob_garbage_collection_age_percent;
+        self
+    }
 }
 
 #[cfg(test)]
@@ -802,6 +930,10 @@ mod tests {
             max_value_size = 2048,
             transaction_keys_inline = 3,
             max_open_files = 64,
+            value_separation = true,
+            value_separation_threshold = 8192,
+            blob_file_size = 1 << 30,
+            blob_garbage_collection_age_percent = 60,
         }
     }
 

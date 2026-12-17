@@ -660,6 +660,9 @@ fn encode_engine_manifest(
                 },
             )
         }),
+        // A backup carries tables only: it records no blob file, so the
+        // restored manifest names none.
+        [],
         keyring,
     )
 }

@@ -11,8 +11,10 @@
 //! compare-and-swap with no lock, and a descriptor is closed only when no
 //! read is using it. Eviction is CLOCK: a read sets the slot's reference
 //! bit, and the sweep that needs a slot skips a set bit (clearing it) and
-//! takes the first slot that has none and no reader. Only SSTables are
-//! managed; every other file passes through.
+//! takes the first slot that has none and no reader. Only SSTables and blob
+//! files are managed; every other file passes through. Both are opened once
+//! per version member and read at offsets for that version's lifetime, so
+//! both are what a version would otherwise hold a descriptor apiece for.
 //!
 //! A table's descriptor is reopened inside a device read, so a `CacheOnly`
 //! handle never reopens one: its miss goes to its I/O queue as a unit, and
@@ -22,13 +24,13 @@
 //! a `Blocking` read, which chose to block, waits for one slot's running
 //! reads to finish.
 //!
-//! # Removed tables
+//! # Removed tables and blob files
 //!
 //! Compaction removes a table as soon as no current version names it, and
 //! older snapshots and iterators keep reading it. A closed descriptor could
-//! not be reopened after an unlink, so [`Env::remove_file`] on a table that
-//! still has a live handle renames the file aside instead, to a name
-//! [`is_removed_table`] recognizes, and the last handle to go unlinks it.
+//! not be reopened after an unlink, so [`Env::remove_file`] on a managed
+//! file that still has a live handle renames it aside instead, to a name
+//! [`is_removed_file`] recognizes, and the last handle to go unlinks it.
 //! Every descriptor therefore stays closable, which is what lets the bound
 //! hold: there is no descriptor a removed table needs pinned open. A crash
 //! leaves the renamed file behind; the next writable open sweeps it with the
@@ -211,19 +213,22 @@ enum Move {
     Busy,
 }
 
-fn is_table(path: &Path) -> bool {
-    path.extension().is_some_and(|ext| ext == "sst")
+/// Whether [`OpenFileLimit`] bounds the descriptors of `path`: a table or a
+/// blob file, the two files a version holds open for its whole lifetime.
+fn is_managed(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|ext| ext == "sst" || ext == "blob")
 }
 
-/// Whether `path` is a table [`OpenFileLimit`] renamed aside on removal.
-/// Such a file is garbage once its handles are gone, so a writable open
-/// removes any it finds.
-pub(crate) fn is_removed_table(path: &Path) -> bool {
+/// Whether `path` is a managed file [`OpenFileLimit`] renamed aside on
+/// removal. Such a file is garbage once its handles are gone, so a writable
+/// open removes any it finds.
+pub(crate) fn is_removed_file(path: &Path) -> bool {
     path.file_name()
         .and_then(|name| name.to_str())
         .and_then(|name| name.split_once(REMOVED_SUFFIX))
-        .is_some_and(|(table, n)| {
-            is_table(Path::new(table)) && !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())
+        .is_some_and(|(file, n)| {
+            is_managed(Path::new(file)) && !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())
         })
 }
 
@@ -447,7 +452,7 @@ impl ReadFile for LimitedFile {
 
 impl Env for OpenFileLimit {
     fn open_read(&self, path: &Path) -> io::Result<Box<dyn ReadFile>> {
-        if !is_table(path) {
+        if !is_managed(path) {
             return self.shared.inner.open_read(path);
         }
         let mut record = Record {
@@ -570,9 +575,9 @@ impl Env for OpenFileLimit {
         self.shared.inner.is_dir(path)
     }
     fn read(&self, path: &Path) -> io::Result<Vec<u8>> {
-        if is_table(path) {
+        if is_managed(path) {
             // Through this environment's own handle, so the read counts
-            // against the bound like any other read of a table.
+            // against the bound like any other read of a managed file.
             return super::read_whole(&*self.open_read(path)?, path);
         }
         self.shared.inner.read(path)

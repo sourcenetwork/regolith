@@ -14,9 +14,9 @@ use std::cmp::Ordering;
 use std::io;
 use std::ops::ControlFlow;
 
-use super::internal_key::INTERNAL_KEY_SUFFIX_LEN;
 #[cfg(test)]
 use super::internal_key::compare_internal_keys;
+use super::internal_key::{INTERNAL_KEY_SUFFIX_LEN, is_known_value_type};
 
 mod stamp;
 
@@ -62,7 +62,9 @@ impl Block {
     /// Rejects any entry whose key is shorter than
     /// [`INTERNAL_KEY_SUFFIX_LEN`], so a truncated, tampered, or
     /// foreign-produced file cannot hand a short key to
-    /// `decode_internal_key`, which indexes the trailer directly.
+    /// `decode_internal_key`, which indexes the trailer directly, and any
+    /// entry whose value-type byte is none of the four a writer builds, so a
+    /// reader never meets a type it has no meaning for.
     pub(crate) fn decode_data_block(data: Vec<u8>) -> io::Result<Self> {
         Self::decode_inner(data, true)
     }
@@ -496,6 +498,15 @@ fn validate_restarts_and_entries(
                 "block entry key is shorter than the internal-key trailer",
             ));
         }
+        // The trailer's last byte is the value type, and a read side decides
+        // whether a body is a separated pointer or the value itself from that
+        // byte alone. A byte no type uses would be read as a plain value, so
+        // the block is refused here rather than handed on.
+        if require_internal_keys && !is_known_value_type(entry.key[entry.key.len() - 1]) {
+            return Err(invalid_data(
+                "block entry names a value type no writer builds",
+            ));
+        }
         pos += entry.consumed;
         prev_key = entry.key;
     }
@@ -691,6 +702,49 @@ mod tests {
             builder.add(k, v);
         }
         Block::decode(builder.finish()).unwrap()
+    }
+
+    /// A data block holding `key` under a value-type byte of `vt`.
+    fn data_block_with_type(key: &[u8], vt: u8) -> Vec<u8> {
+        let mut builder = BlockBuilder::new(4);
+        let ik = super::super::internal_key::encode_internal_key(key, 1, vt);
+        builder.add(&ik, b"body");
+        builder.finish()
+    }
+
+    /// The value-type byte is the only mark a separated entry carries, so an
+    /// SSTable data block whose entry names a type no writer builds is
+    /// refused here rather than handed to a read side that would call it a
+    /// plain value.
+    #[test]
+    fn a_value_separation_data_block_refuses_a_type_byte_no_writer_builds() {
+        for vt in [4u8, 5, 127, 255] {
+            let err = match Block::decode_data_block(data_block_with_type(b"k", vt)) {
+                Err(err) => err,
+                Ok(_) => panic!("a value-type byte no writer builds must be refused"),
+            };
+            assert_eq!(err.kind(), io::ErrorKind::InvalidData, "{err}");
+            assert!(
+                err.to_string().contains("value type"),
+                "the refusal should name the value type: {err}"
+            );
+        }
+    }
+
+    /// The four types a writer builds still decode, the blob pointer's
+    /// included: this check guards the type byte and not the length of a body.
+    #[test]
+    fn a_value_separation_data_block_accepts_every_type_a_writer_builds() {
+        for vt in [
+            super::super::internal_key::VALUE_TYPE_DELETION,
+            super::super::internal_key::VALUE_TYPE_VALUE,
+            super::super::internal_key::VALUE_TYPE_MERGE,
+            super::super::internal_key::VALUE_TYPE_BLOB_INDEX,
+        ] {
+            if let Err(err) = Block::decode_data_block(data_block_with_type(b"k", vt)) {
+                panic!("a value type a writer builds must decode: {vt}: {err}");
+            }
+        }
     }
 
     fn expect_block_decode_err(data: Vec<u8>) -> io::Error {

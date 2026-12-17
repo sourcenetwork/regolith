@@ -70,7 +70,7 @@ pub use types::{Capabilities, DirEntry, DiskSpace, FileMeta, WriteMode};
 pub use wasi::WasiEnv;
 
 pub(crate) use buffered::BufferedWriter;
-pub(crate) use open_file_limit::{OpenFileLimit, is_removed_table};
+pub(crate) use open_file_limit::{OpenFileLimit, is_removed_file};
 
 use std::io;
 use std::path::Path;

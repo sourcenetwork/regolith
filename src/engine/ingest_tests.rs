@@ -14,7 +14,9 @@ use tempfile::TempDir;
 
 use super::while_next_ingest_stages;
 use crate::column_family::{DEFAULT_CF_ID, prefix_key};
-use crate::engine::internal_key::{VALUE_TYPE_VALUE, decode_internal_key, encode_internal_key};
+use crate::engine::internal_key::{
+    VALUE_TYPE_BLOB_INDEX, VALUE_TYPE_VALUE, decode_internal_key, encode_internal_key,
+};
 use crate::engine::manifest::MAX_LEVELS;
 use crate::engine::sstable::SsTableWriter;
 use crate::options::CompressionType;
@@ -536,6 +538,37 @@ fn a_moved_file_is_linked_and_its_source_removed_and_a_copied_one_is_independent
     let db = Db::open(dir.path().join("db"), options()).unwrap();
     assert_eq!(db.get(b"m").unwrap().as_deref(), Some(&b"moved"[..]));
     assert_eq!(db.get(b"c").unwrap().as_deref(), Some(&b"copied"[..]));
+}
+
+#[test]
+fn a_source_holding_a_blob_pointer_is_refused() {
+    let dir = TempDir::new().unwrap();
+    let db = Db::open(dir.path().join("db"), options()).unwrap();
+    let path = dir.path().join("pointing.sst");
+    let mut writer =
+        SsTableWriter::new(&path, 4096, 10, CompressionType::None, None, false, 4096).unwrap();
+    let key = prefix_key(DEFAULT_CF_ID, b"k");
+    // A pointer names a blob file of the database that wrote it, and this
+    // table comes from outside: nothing here can read what it names.
+    writer
+        .add(
+            &encode_internal_key(&key, 5, VALUE_TYPE_BLOB_INDEX),
+            &[0u8; 29],
+        )
+        .unwrap();
+    writer.finish().unwrap().unwrap();
+
+    match db
+        .ingest_external_files(&[path], IngestOptions::default())
+        .wait()
+    {
+        Err(crate::Error::InvalidArgument(message)) => assert!(
+            message.contains("blob pointer"),
+            "the refusal does not say what it refused: {message}"
+        ),
+        other => panic!("a file holding a blob pointer was not refused: {other:?}"),
+    }
+    assert_eq!(db.get(b"k").unwrap(), None);
 }
 
 #[test]
