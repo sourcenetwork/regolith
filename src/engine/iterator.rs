@@ -2450,6 +2450,10 @@ impl RegolithIterator {
             if uk != user_key {
                 break;
             }
+            #[cfg(test)]
+            {
+                self.visited += 1;
+            }
             if seq > self.snapshot_seq {
                 // Invisible: skip without adding to chain.
                 self.inner.advance()?;
@@ -2976,12 +2980,9 @@ mod fold_scan_tests {
         assert!(iter.status().is_ok());
     }
 
-    #[test]
-    fn a_scan_over_a_folded_key_steps_over_its_covered_operands() {
-        let dir = tempfile::tempdir().unwrap();
-        let folded = open(&dir, Some(4));
-        let merges = merged_db(&folded);
-        let mut iter = folded.engine.new_iter_at(folded.engine.snapshot_seq());
+    /// The entries a forward scan of `db` examines up to and including `b`.
+    fn visited_through_b(db: &Db) -> usize {
+        let mut iter = db.engine.new_iter_at(db.engine.snapshot_seq());
         iter.seek_to_first();
         while let Some(k) = iter.key() {
             if k == key(b"b").as_slice() {
@@ -2989,12 +2990,36 @@ mod fold_scan_tests {
             }
             iter.next();
         }
-        // The key's 40 operands must not be walked one by one: the fold and at
-        // most one run above it are, which is a handful of steps.
+        assert!(iter.status().is_ok(), "{:?}", iter.status());
+        iter.visited
+    }
+
+    #[test]
+    fn a_scan_over_a_folded_key_steps_over_its_covered_operands() {
+        // The reference: with no fold, the scan collapses every operand of
+        // the key, and the count sees each one.
+        let plain_dir = tempfile::tempdir().unwrap();
+        let plain = open(&plain_dir, Some(4));
+        let merges = merged_db(&plain);
+        let walked = visited_through_b(&plain);
         assert!(
-            iter.visited <= merges / 2,
-            "a scan walked {} entries over a folded key",
-            iter.visited
+            walked > merges,
+            "with no fold the scan must walk all {merges} operands, counted {walked}"
+        );
+        // Folds are made by reads: a point read of the key records one, and
+        // a scan after it steps over the operands it covers.
+        let dir = tempfile::tempdir().unwrap();
+        let folded = open(&dir, Some(4));
+        assert_eq!(merged_db(&folded), merges);
+        let _ = folded.get(b"b").unwrap().expect("the merged key");
+        assert!(
+            folded.engine.memtable_has_fold(&key(b"b")),
+            "the point read must record a fold"
+        );
+        let visited = visited_through_b(&folded);
+        assert!(
+            visited <= merges / 2,
+            "a scan walked {visited} entries over a folded key"
         );
     }
 

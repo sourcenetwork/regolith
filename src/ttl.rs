@@ -792,24 +792,45 @@ mod fold_tests {
         }
     }
 
+    /// Options that fold every two operands of a key, with `Chain` merging.
+    fn folding_options() -> Options {
+        Options::default()
+            .merge_operator(Some(Arc::new(Chain)))
+            .memtable_merge_fold(std::num::NonZeroUsize::new(2))
+    }
+
+    /// Three operands for `k`, each its own commit, as the wrapper's callers
+    /// write them.
+    fn three_merges(write: impl Fn(WriteBatch) -> Result<()>) {
+        for operand in [b"a", b"b", b"c"] {
+            let mut batch = WriteBatch::new();
+            batch.merge(b"k", operand);
+            write(batch).unwrap();
+        }
+    }
+
     #[test]
     fn a_ttl_database_never_folds_a_merged_key() {
-        let dir = TempDir::new().unwrap();
+        let key = prefix_key(DEFAULT_CF_ID, b"k");
+        // The reference: a plain database opened with the same options folds
+        // the key on the read, so the check below can tell.
+        let plain_dir = TempDir::new().unwrap();
+        let plain = Db::open(plain_dir.path(), folding_options()).unwrap();
+        three_merges(|batch| plain.write(batch));
+        assert!(plain.get(b"k").unwrap().is_some(), "the merged key reads");
+        assert!(
+            plain.engine().memtable_has_fold(&key),
+            "a plain database with folding on must fold the read key"
+        );
         // Folding is on for the options this wrapper is opened with; it must
         // turn it off, because each write of a merged key keeps its own time
         // and only a read may fold them.
-        let db = DbWithTtl::open(
-            dir.path(),
-            Options::default()
-                .merge_operator(Some(Arc::new(Chain)))
-                .memtable_merge_fold(std::num::NonZeroUsize::new(2)),
-            3600,
-        )
-        .unwrap();
-        let key = prefix_key(DEFAULT_CF_ID, b"k");
-        db.inner().merge(b"k", b"a").unwrap();
-        db.inner().merge(b"k", b"b").unwrap();
-        db.inner().merge(b"k", b"c").unwrap();
+        let dir = TempDir::new().unwrap();
+        let db = DbWithTtl::open(dir.path(), folding_options(), 3600).unwrap();
+        three_merges(|batch| db.write(batch));
+        // The read that would fold: through the wrapper, so the operands carry
+        // their times and the operator accepts them.
+        assert!(db.get(b"k").unwrap().is_some(), "the merged key reads");
         assert!(
             !db.inner().engine().memtable_has_fold(&key),
             "a TTL database must never fold a key's operands"
