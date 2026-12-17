@@ -79,6 +79,7 @@ impl BlobWriter {
     }
 
     /// Bytes appended so far.
+    #[cfg(test)]
     pub(crate) fn offset(&self) -> u64 {
         self.offset
     }
@@ -98,7 +99,7 @@ impl BlobWriter {
     pub(crate) fn append(&mut self, key: &[u8], value: &[u8]) -> io::Result<BlobPointer> {
         let record = BlobRecordRef { key, value };
         let mut framed = Vec::with_capacity(record.encoded_len() as usize);
-        record.encode(&mut framed);
+        record.encode(&mut framed)?;
         let pointer = BlobPointer {
             file_number: self.file_number,
             offset: self.offset,

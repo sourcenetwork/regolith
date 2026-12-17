@@ -369,6 +369,7 @@ fn a_listing_whose_sizes_overflow_is_reported_not_summed() {
     let manifest = BackupManifest {
         created_at_unix: 1,
         files: vec![table(1), table(2)],
+        blob_files: Vec::new(),
         next_file_id: 3,
         last_seq: 1,
         sealed_under: None,

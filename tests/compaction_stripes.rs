@@ -520,6 +520,23 @@ fn tables_hold(env: &MemEnv, dir: &Path, needle: &[u8]) -> bool {
     })
 }
 
+/// Whether any blob file under `dir` holds `needle`.
+fn files_hold(env: &MemEnv, dir: &Path, needle: &[u8]) -> bool {
+    env.read_dir(dir).unwrap().any(|entry| {
+        let entry = entry.unwrap();
+        if entry.is_dir {
+            files_hold(env, &entry.path, needle)
+        } else if entry.path.extension().is_some_and(|ext| ext == "blob") {
+            env.read(&entry.path)
+                .unwrap()
+                .windows(needle.len())
+                .any(|window| window == needle)
+        } else {
+            false
+        }
+    })
+}
+
 #[test]
 fn an_expired_value_is_reclaimed_by_compaction_while_a_snapshot_is_live() {
     const TTL: u64 = 60;
@@ -564,6 +581,53 @@ fn an_expired_value_is_reclaimed_by_compaction_while_a_snapshot_is_live() {
     // The filter ran on the stripe the snapshot reads, so the snapshot no
     // longer finds the value either: through the wrapper it was absent already.
     assert_eq!(snapshot.get(b"stale").unwrap(), None);
+}
+
+/// A filter judges the value a pointer names, never the 29 bytes of the
+/// pointer: a TTL filter handed the pointer finds no stamp in it, keeps the
+/// entry, and an expired large value is never reclaimed.
+#[test]
+fn an_expired_large_value_is_reclaimed_although_its_value_lives_in_a_blob_file() {
+    const TTL: u64 = 60;
+    const MARKER: &[u8] = b"expired-large-value-marker";
+    let root = Path::new("/ttl-large");
+    let env = MemEnv::new();
+    env.set_clocks(Some(0), Some(1_000_000));
+    let opts = Options::default()
+        .env(Arc::new(env.clone()))
+        .compression(CompressionType::None)
+        .max_background_compactions(0)
+        .value_separation(true)
+        .value_separation_threshold(64);
+    let db = DbWithTtl::open(root, opts.clone(), TTL).unwrap();
+
+    let mut value = MARKER.to_vec();
+    value.resize(4096, b'x');
+    db.put(b"stale", &value).unwrap();
+    db.inner().flush().unwrap();
+    assert!(
+        !tables_hold(&env, root, MARKER) && files_hold(&env, root, MARKER),
+        "the value was separated: the table holds a pointer, a blob file the value"
+    );
+
+    // Past its TTL, so the filter is the only thing that can drop it.
+    env.advance_micros((TTL + 1) * 1_000_000);
+    assert_eq!(
+        db.get(b"stale").unwrap(),
+        None,
+        "expired values read absent"
+    );
+    db.compact_range(None, None).wait().unwrap();
+    drop(db);
+
+    // Opened without the wrapper: a kept entry would read back as the value
+    // (the pointer resolves, the stamp is only bytes to this database).
+    let plain = Db::open(root, opts).unwrap();
+    assert_eq!(
+        plain.get(b"stale").unwrap(),
+        None,
+        "the filter was shown the pointer instead of the value and kept it"
+    );
 }
 
 /// Keeps every value and removes every range tombstone.

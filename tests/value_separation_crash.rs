@@ -1,7 +1,8 @@
 //! A process kill at every durable step of a flush that separates values (#320, write half).
 //!
-//! No read API resolves a pointer yet, so a recovered value is checked by reading its blob record
-//! directly (`vsep::check_recovered`). Linux only: the fault shim is an `LD_PRELOAD` interposer.
+//! A recovered value is checked through the read path, which resolves a pointer to the bytes it
+//! names (`vsep::check_recovered`), and every blob file left on disk is walked whole. Linux
+//! only: the fault shim is an `LD_PRELOAD` interposer.
 #![cfg(target_os = "linux")]
 
 mod common;
@@ -44,20 +45,17 @@ fn kill_and_reopen(cut: &vsep::Cut) {
         );
         assert!(
             files.contains(&cut.blob),
-            "{}: no live pointer names the published blob file {}",
+            "{}: the published blob file {} was swept",
             cut.name,
             cut.blob
         );
     } else {
-        assert!(
-            !files.contains(&cut.blob),
-            "{}: a pointer names an unpublished blob file",
-            cut.name
-        );
+        // The values themselves are already checked above, through the read path.
         assert!(
             !blob.exists(),
-            "{}: the open-time sweep left the unpublished blob file",
-            cut.name
+            "{}: the open-time sweep left the unpublished blob file {}",
+            cut.name,
+            cut.blob
         );
     }
     db.close().unwrap();
@@ -94,4 +92,11 @@ fn a_clean_run_recovers_every_write_through_its_blob_files() {
         files.len() >= 2,
         "expected values in several blob files, got {files:?}"
     );
+    // Nobody cut this run, so every blob file is one the version names and holds whole records.
+    for file in &files {
+        assert!(
+            vsep::walk_blob_file_exact(&db_dir.join("blobs").join(vsep::blob_name(*file))) > 0,
+            "blob file {file} holds no record"
+        );
+    }
 }

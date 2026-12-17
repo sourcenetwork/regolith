@@ -1866,10 +1866,14 @@ fn stream_compaction_outputs(
         target_level,
         carried_range_tombstones,
     );
+    // The inputs pin their blob files through this version, the same way the
+    // retirement claims do, so a filter's resolve outlives the pass.
+    let pinned = opts.compaction_filter.as_ref().map(|_| versions.current());
     let stripes = Stripes::new(
         live,
         opts.compaction_filter.as_deref(),
         opts.merge_operator.as_deref(),
+        pinned.as_deref(),
         target_level,
     );
     let mut last_internal_key: Option<Vec<u8>> = None;
@@ -1895,7 +1899,7 @@ fn stream_compaction_outputs(
             .as_deref()
             .is_some_and(|current| current != user_key)
         {
-            let mut reduced = stripes.reduce_group(std::mem::take(&mut group));
+            let mut reduced = stripes.reduce_group(std::mem::take(&mut group))?;
             retirement.retire_deletion(&mut reduced);
             writer.add_group(&reduced)?;
         }
@@ -1910,7 +1914,7 @@ fn stream_compaction_outputs(
     }
 
     if current_user_key.is_some() {
-        let mut reduced = stripes.reduce_group(group);
+        let mut reduced = stripes.reduce_group(group)?;
         retirement.retire_deletion(&mut reduced);
         writer.add_group(&reduced)?;
     }

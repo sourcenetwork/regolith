@@ -53,6 +53,12 @@ impl MergeChain {
     pub(crate) fn iter(&self) -> impl Iterator<Item = &KeyVersion> {
         self.first.iter().chain(&self.rest)
     }
+
+    /// Every entry's body, newest first, with each one resolved where it was
+    /// collected so the fold never sees a pointer's bytes.
+    pub(crate) fn iter_mut(&mut self) -> impl Iterator<Item = &mut KeyVersion> {
+        self.first.iter_mut().chain(&mut self.rest)
+    }
 }
 
 /// What the key walks collect a key's versions into, one at a time: a

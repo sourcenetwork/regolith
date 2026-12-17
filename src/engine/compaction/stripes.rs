@@ -15,12 +15,15 @@
 //! operands, since the value they build on is in an older stripe or in a
 //! file outside the compaction.
 
+use std::io;
+
 use crate::engine::internal_key::{
-    VALUE_TYPE_DELETION, VALUE_TYPE_MERGE, VALUE_TYPE_VALUE, decode_internal_key,
-    encode_internal_key,
+    VALUE_TYPE_BLOB_INDEX, VALUE_TYPE_DELETION, VALUE_TYPE_MERGE, VALUE_TYPE_VALUE,
+    decode_internal_key, encode_internal_key,
 };
+use crate::engine::manifest::Version;
 use crate::engine::range_tombstone::RangeTombstoneSet;
-use crate::engine::{filter_call, merge_call};
+use crate::engine::{blob, filter_call, merge_call};
 use crate::options::{CompactionDecision, CompactionFilter, MergeOperator};
 
 /// An internal key and its value.
@@ -33,16 +36,21 @@ pub(super) struct Stripes<'a> {
     live: &'a [u64],
     filter: Option<&'a dyn CompactionFilter>,
     merge: Option<&'a dyn MergeOperator>,
+    /// The version the pass reads: a filter judges the value a pointer names,
+    /// so the blob file it lives in is reached through this and nothing else.
+    version: Option<&'a Version>,
     /// The level the pass writes, as the filter sees it.
     level: usize,
 }
 
 impl<'a> Stripes<'a> {
-    /// Stripes cut at `live`, which must be ascending and distinct.
+    /// Stripes cut at `live`, which must be ascending and distinct, with
+    /// `version` supplying the blob files a filter's values live in.
     pub(super) fn new(
         live: &'a [u64],
         filter: Option<&'a dyn CompactionFilter>,
         merge: Option<&'a dyn MergeOperator>,
+        version: Option<&'a Version>,
         level: usize,
     ) -> Self {
         debug_assert!(live.windows(2).all(|pair| pair[0] < pair[1]));
@@ -50,6 +58,7 @@ impl<'a> Stripes<'a> {
             live,
             filter,
             merge,
+            version,
             level,
         }
     }
@@ -75,21 +84,21 @@ impl<'a> Stripes<'a> {
     }
 
     /// Reduce one user key's versions, newest first, a stripe at a time.
-    pub(super) fn reduce_group(&self, mut group: Vec<Entry>) -> Vec<Entry> {
+    pub(super) fn reduce_group(&self, mut group: Vec<Entry>) -> io::Result<Vec<Entry>> {
         if group.len() < 2 && self.filter.is_none() {
-            return group;
+            return Ok(group);
         }
         let mut reduced = Vec::with_capacity(group.len());
         for stripe in group.chunk_by_mut(|a, b| self.top(seq_of(&a.0)) == self.top(seq_of(&b.0))) {
-            self.reduce_stripe(stripe, &mut reduced);
+            self.reduce_stripe(stripe, &mut reduced)?;
         }
-        reduced
+        Ok(reduced)
     }
 
     /// Reduce one stripe of a key, newest first, appending what survives
     /// to `out`: its newest state, with the filter applied to the value
     /// that ends it and the operands over that value folded into one entry.
-    fn reduce_stripe(&self, stripe: &mut [Entry], out: &mut Vec<Entry>) {
+    fn reduce_stripe(&self, stripe: &mut [Entry], out: &mut Vec<Entry>) -> io::Result<()> {
         // The newest state is the leading operands and the first value or
         // deletion under them. Whatever is older no reader can see.
         let operands = stripe
@@ -98,31 +107,69 @@ impl<'a> Stripes<'a> {
             .count();
         let (kept, _invisible) = stripe.split_at_mut(stripe.len().min(operands + 1));
         if let Some(terminator) = kept.get_mut(operands) {
-            self.filter_value(terminator);
+            self.filter_value(terminator)?;
         }
         match self.merge.and_then(|op| fold(op, kept, operands)) {
             Some(folded) => out.push(folded),
             None => out.extend(kept.iter_mut().map(std::mem::take)),
         }
+        Ok(())
     }
 
     /// Apply the user filter to `entry` if it is a value: keep it, change
     /// it, or replace it with a deletion at the same sequence so an older
     /// version deeper in the tree cannot resurface.
-    fn filter_value(&self, entry: &mut Entry) {
-        let Some(filter) = self.filter else { return };
+    ///
+    /// A blob-index body is a pointer, so the value it names is read first:
+    /// a filter handed 29 pointer bytes would judge those instead of the
+    /// value, and a TTL filter would never drop an expired large one.
+    fn filter_value(&self, entry: &mut Entry) -> io::Result<()> {
+        let Some(filter) = self.filter else {
+            return Ok(());
+        };
         let (key, value) = entry;
         let (user_key, seq, value_type) = decode_internal_key(key);
-        // A pointer is not a body: only an inline value is judged until #324 resolves one.
-        if value_type != VALUE_TYPE_VALUE {
-            return;
-        }
-        match filter_call::filter_value(filter, self.level, user_key, value) {
-            CompactionDecision::Keep => {}
-            CompactionDecision::Change(changed) => *value = changed,
+        let resolved: Vec<u8>;
+        let body: &[u8] = match value_type {
+            VALUE_TYPE_VALUE => value,
+            VALUE_TYPE_BLOB_INDEX => {
+                let Some(version) = self.version else {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "a compaction filter met a blob index with no version to resolve it",
+                    ));
+                };
+                resolved = match blob::resolve::body(
+                    version,
+                    user_key,
+                    value_type,
+                    value,
+                    blob::resolve::Want::Bytes,
+                )? {
+                    blob::resolve::Body::Bytes(bytes) => bytes,
+                    other => {
+                        return Err(blob::corrupt(format!(
+                            "the body for {user_key:?} resolved to {} bytes instead of its bytes",
+                            other.len(value.len())
+                        )));
+                    }
+                };
+                &resolved
+            }
+            _ => return Ok(()),
+        };
+        match filter_call::filter_value(filter, self.level, user_key, body) {
+            CompactionDecision::Keep => Ok(()),
+            // A changed value is the caller's bytes: the entry stops pointing.
+            CompactionDecision::Change(changed) => {
+                *key = encode_internal_key(user_key, seq, VALUE_TYPE_VALUE);
+                *value = changed;
+                Ok(())
+            }
             CompactionDecision::Remove => {
                 *key = encode_internal_key(user_key, seq, VALUE_TYPE_DELETION);
                 value.clear();
+                Ok(())
             }
         }
     }

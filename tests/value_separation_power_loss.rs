@@ -44,7 +44,7 @@ fn power_cut(cut: &vsep::Cut, tear: fault::TearMode, strict_creates: bool) {
         );
         assert!(
             files.contains(&cut.blob),
-            "{}, {tear:?}: the batch was synced, yet no pointer reaches blob file {}\n{}",
+            "{}, {tear:?}: the batch was synced, yet blob file {} was swept\n{}",
             cut.name,
             cut.blob,
             report.summary()

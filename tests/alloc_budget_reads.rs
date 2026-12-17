@@ -122,6 +122,17 @@ fn report(case: &str, counts: Counts, ops: u64, budget: f64) {
     );
 }
 
+/// Report a case whose cost is a fixed number of bytes per op rather than a
+/// count: a blob read allocates its value, so the bytes column is the cost.
+fn report_bytes(case: &str, counts: Counts, ops: u64, budget: f64) {
+    let (allocs, bytes) = counts.per_op(ops);
+    println!("{case:<44} {allocs:>6.2} allocs/op {bytes:>8.1} B/op  (budget <= {budget})");
+    assert!(
+        bytes <= budget,
+        "{case}: {bytes:.1} B/op exceeds the budget of {budget}"
+    );
+}
+
 #[test]
 fn get_from_warm_sstable_is_within_budget() {
     let f = fill(true);
@@ -315,4 +326,237 @@ fn iterator_step_over_memtable_is_within_budget() {
     });
     assert_eq!(steps, OPS as u64);
     report("iterator step, memtable", counts, steps, 1.0);
+}
+
+// ---- separated values -------------------------------------------------------
+//
+// A separated value is read from a blob file rather than from a cached block,
+// so its cost is the blob read: the buffers it allocates and the bytes it
+// copies. Fewer keys than the inline cases, because every one of them is a
+// device read, and the block cache is still large enough that the tables
+// themselves never miss.
+
+const VSEP_OPS: usize = 1_000;
+const VSEP_VALUE_LEN: usize = 4096;
+/// Every value of this length and up goes to a blob file, so every case here
+/// resolves a pointer.
+const VSEP_THRESHOLD: usize = 64;
+
+fn vsep_fill() -> Fixture {
+    let dir = TempDir::new().expect("tempdir");
+    let opts = Options::default()
+        .block_cache_size(256 * 1024 * 1024)
+        .value_separation(true)
+        .value_separation_threshold(VSEP_THRESHOLD);
+    let db = Db::open(dir.path(), opts).expect("open");
+    let value = vec![b'v'; VSEP_VALUE_LEN];
+    for i in 0..VSEP_OPS {
+        db.put(key_at(i).as_bytes(), &value).expect("put");
+    }
+    db.compact_range(None, None).wait().expect("compact");
+    Fixture { db, _dir: dir }
+}
+
+fn vsep_keys() -> Vec<String> {
+    (0..VSEP_OPS).map(key_at).collect()
+}
+
+#[test]
+fn get_of_a_separated_value_is_within_budget() {
+    let f = vsep_fill();
+    let keys = vsep_keys();
+    for k in &keys {
+        assert_eq!(
+            f.db.get(k.as_bytes()).expect("get").expect("present").len(),
+            VSEP_VALUE_LEN
+        );
+    }
+
+    let (_, counts) = measure(|| {
+        for k in &keys {
+            let got = f.db.get(k.as_bytes()).expect("get");
+            assert_eq!(got.expect("present").len(), VSEP_VALUE_LEN);
+        }
+    });
+    report("get, separated value", counts, VSEP_OPS as u64, 2.5);
+    // The value and the `Arc` header that keeps it alive, nothing else.
+    report_bytes("get, separated value", counts, VSEP_OPS as u64, 4500.0);
+}
+
+#[test]
+fn get_slice_of_a_separated_value_is_within_budget() {
+    let f = vsep_fill();
+    let keys = vsep_keys();
+    for k in &keys {
+        assert_eq!(
+            f.db.get_slice(k.as_bytes())
+                .expect("get_slice")
+                .expect("present")
+                .len(),
+            VSEP_VALUE_LEN
+        );
+    }
+
+    let (_, counts) = measure(|| {
+        for k in &keys {
+            let got = f.db.get_slice(k.as_bytes()).expect("get_slice");
+            assert_eq!(got.expect("present").len(), VSEP_VALUE_LEN);
+        }
+    });
+    report("get_slice, separated value", counts, VSEP_OPS as u64, 2.5);
+    report_bytes(
+        "get_slice, separated value",
+        counts,
+        VSEP_OPS as u64,
+        4500.0,
+    );
+}
+
+#[test]
+fn has_and_get_size_of_a_separated_value_are_within_budget() {
+    let f = vsep_fill();
+    let keys = vsep_keys();
+    for k in &keys {
+        assert!(f.db.has(k.as_bytes()).expect("has"));
+    }
+
+    let (_, size) = measure(|| {
+        for k in &keys {
+            assert_eq!(
+                f.db.get_size(k.as_bytes()).expect("get_size"),
+                Some(VSEP_VALUE_LEN)
+            );
+        }
+    });
+    // A length-only read asks the record's header, never its bytes.
+    report("get_size, separated value", size, VSEP_OPS as u64, 0.5);
+    // A length-only read touches the record's header, never its value.
+    report_bytes("get_size, separated value", size, VSEP_OPS as u64, 64.0);
+
+    let (_, has) = measure(|| {
+        for k in &keys {
+            assert!(f.db.has(k.as_bytes()).expect("has"));
+        }
+    });
+    report("has, separated value", has, VSEP_OPS as u64, 0.5);
+}
+
+#[test]
+fn multi_get_of_separated_values_is_within_budget() {
+    let f = vsep_fill();
+    let keys = vsep_keys();
+    let refs: Vec<&[u8]> = keys.iter().map(|k| k.as_bytes()).collect();
+
+    let (_, counts) = measure(|| {
+        let got = f.db.multi_get(&refs).expect("multi_get");
+        assert_eq!(got.len(), VSEP_OPS);
+        for value in &got {
+            assert_eq!(value.as_ref().expect("present").len(), VSEP_VALUE_LEN);
+        }
+    });
+    report("multi_get, separated values", counts, VSEP_OPS as u64, 7.0);
+    report_bytes(
+        "multi_get, separated values",
+        counts,
+        VSEP_OPS as u64,
+        9000.0,
+    );
+}
+
+#[test]
+fn forward_scan_over_separated_values_is_within_budget() {
+    let f = vsep_fill();
+
+    // Warm the block cache with one full pass.
+    let mut warm = f.db.iter();
+    warm.seek_to_first();
+    while warm.valid() {
+        warm.next();
+    }
+    drop(warm);
+
+    let (steps, counts) = measure(|| {
+        let mut it = f.db.iter();
+        it.seek_to_first();
+        let mut steps = 0u64;
+        while it.valid() {
+            assert_eq!(it.value().expect("value").len(), VSEP_VALUE_LEN);
+            steps += 1;
+            it.next();
+        }
+        it.status().expect("scan status");
+        steps
+    });
+    assert_eq!(steps, VSEP_OPS as u64);
+    report("forward scan, separated values", counts, steps, 2.5);
+    report_bytes("forward scan, separated values", counts, steps, 4500.0);
+}
+
+/// A forward scan that never asks for a value still reads every record,
+/// because resolution is eager. This pins that cost so making the read lazy
+/// shows up here, and the budgets drop to zero with it.
+#[test]
+fn key_only_forward_scan_reads_every_record() {
+    let f = vsep_fill();
+
+    let mut warm = f.db.iter();
+    warm.seek_to_first();
+    while warm.valid() {
+        warm.next();
+    }
+    drop(warm);
+
+    let (steps, counts) = measure(|| {
+        let mut it = f.db.iter();
+        it.seek_to_first();
+        let mut steps = 0u64;
+        while it.valid() {
+            assert!(!it.key().expect("key").is_empty());
+            steps += 1;
+            it.next();
+        }
+        it.status().expect("scan status");
+        steps
+    });
+    assert_eq!(steps, VSEP_OPS as u64);
+    report(
+        "forward scan, separated values, keys only",
+        counts,
+        steps,
+        2.5,
+    );
+    report_bytes(
+        "forward scan, separated values, keys only",
+        counts,
+        steps,
+        4500.0,
+    );
+}
+
+#[test]
+fn reverse_scan_over_separated_values_is_within_budget() {
+    let f = vsep_fill();
+
+    let mut warm = f.db.iter();
+    warm.seek_to_last();
+    while warm.valid() {
+        warm.prev();
+    }
+    drop(warm);
+
+    let (steps, counts) = measure(|| {
+        let mut it = f.db.iter();
+        it.seek_to_last();
+        let mut steps = 0u64;
+        while it.valid() {
+            assert_eq!(it.value().expect("value").len(), VSEP_VALUE_LEN);
+            steps += 1;
+            it.prev();
+        }
+        it.status().expect("scan status");
+        steps
+    });
+    assert_eq!(steps, VSEP_OPS as u64);
+    report("reverse scan, separated values", counts, steps, 4.5);
+    report_bytes("reverse scan, separated values", counts, steps, 4600.0);
 }

@@ -48,10 +48,12 @@ use std::path::{Path, PathBuf};
 #[cfg(test)]
 use std::fs::OpenOptions;
 use std::sync::Arc;
+use std::sync::Weak;
 
 use crate::env::{BufferedWriter, Env, WriteMode};
 
 use super::blob::file::BlobReader;
+use super::block_cache::BlockCache;
 use super::checksum;
 use super::seal::Keyring;
 use super::sstable::{
@@ -129,10 +131,6 @@ impl Version {
     /// `None` means no pointer this version can reach may name it: the
     /// file was compacted away or never published, so a pointer to it is
     /// a corruption the read path reports rather than an ordinary miss.
-    // The read path that resolves a pointer through this is not wired yet;
-    // see `engine::blob`'s module comment. Remove this allow with the commit
-    // that calls it from `get`.
-    #[allow(dead_code)]
     pub(crate) fn blob_file(&self, file_number: u64) -> Option<&Arc<BlobReader>> {
         self.blob_files
             .binary_search_by_key(&file_number, |file| file.file_number())
@@ -384,7 +382,6 @@ const TAG_ADD_BLOB_FILE: u8 = 10;
 /// [`ManifestRecord::RemoveBlobFile`]: a blob file's number. A build that
 /// predates the record cannot meet one, since it writes no blob files.
 const TAG_REMOVE_BLOB_FILE: u8 = 11;
-
 impl VersionEdit {
     /// The records this edit is logged as, appended to `records`.
     fn to_records(&self, records: &mut Vec<ManifestRecord>) {
@@ -424,9 +421,9 @@ impl VersionEdit {
     }
 }
 
-/// The records of one table at `level`: its `AddFile`, then its counts when
-/// it has them. The one place a table becomes records, so an edit and a
-/// whole manifest image write a table the same way.
+/// The records of one table at `level`: its `AddFile`, then its counts when it
+/// has them. The one place a table becomes records, so an edit and a whole
+/// manifest image write a table the same way.
 fn push_table(records: &mut Vec<ManifestRecord>, level: usize, meta: SsTableMeta) {
     let counts = meta.deletions.map(|deletions| ManifestRecord::TableCounts {
         file_id: meta.file_id,
@@ -681,17 +678,15 @@ fn raised_last_seq(current: u64, stamp: u64) -> u64 {
 /// A whole MANIFEST describing one version: the stamp, then one frame
 /// holding the file-id counter, the last sequence, the oldest live WAL, the
 /// record that the range deletes were checked when `range_deletes_checked`,
-/// an `AddBlobFile` per blob file the version names, and an `AddFile` per
-/// table, level by level in the order given.
-///
-/// The blob files are part of the image because the version keeps them in
-/// its own `blob_files` list and not in its levels: an image that copied only
-/// the levels would drop every `AddBlobFile` record, so the next reopen would
-/// open none of them and the open-time sweep would unlink every file a live
-/// table points into.
+/// an `AddBlobFile` per blob file the tables may name (before the tables,
+/// because a table's pointer must name a file its own batch publishes), and
+/// an `AddFile` per table, level by level in the order given.
 ///
 /// The one encoder of a canonical manifest: the rewrite that bounds the log
-/// and a backup restore both write it, so the two cannot drift apart.
+/// and a backup restore both write it, so the two cannot drift apart. Both
+/// have to hand it the blob files their tables reach: a manifest written
+/// without them names no file the pointers inside those tables land in, and
+/// the open refuses to read a value whose file it does not name.
 ///
 /// With a `keyring` the image is sealed, under a fresh salt and the
 /// keyring's current key, exactly as the open's rewrite seals one; a
@@ -702,8 +697,8 @@ pub(crate) fn encode_manifest_image(
     last_seq: u64,
     min_wal_id: u64,
     range_deletes_checked: bool,
+    blob_files: impl IntoIterator<Item = (u64, u64)>,
     files: impl IntoIterator<Item = (usize, SsTableMeta)>,
-    blob_files: impl IntoIterator<Item = Arc<BlobReader>>,
     keyring: Option<&Arc<Keyring>>,
 ) -> io::Result<Vec<u8>> {
     let sealing = VersionSet::fresh_sealing(keyring)?;
@@ -712,8 +707,8 @@ pub(crate) fn encode_manifest_image(
         last_seq,
         min_wal_id,
         range_deletes_checked,
-        files,
         blob_files,
+        files,
         sealing.as_ref(),
     )?
     .0)
@@ -727,8 +722,8 @@ fn encode_image(
     last_seq: u64,
     min_wal_id: u64,
     range_deletes_checked: bool,
+    blob_files: impl IntoIterator<Item = (u64, u64)>,
     files: impl IntoIterator<Item = (usize, SsTableMeta)>,
-    blob_files: impl IntoIterator<Item = Arc<BlobReader>>,
     sealing: Option<&ManifestSeal>,
 ) -> io::Result<(Vec<u8>, Option<KeyId>)> {
     let mut records = vec![
@@ -739,14 +734,10 @@ fn encode_image(
     if range_deletes_checked {
         records.push(ManifestRecord::RangeDeletesChecked);
     }
-    // The blob files go in before the tables, the order a flush's batch
-    // keeps: a pointer in a table of this image names a file the image has
-    // already named.
-    for file in blob_files {
-        records.push(ManifestRecord::AddBlobFile {
-            file_number: file.file_number(),
-            size: file.len(),
-        });
+    // Before the tables: a replay that stops between the two must not hold a
+    // table whose pointer names a file the version has not published.
+    for (file_number, size) in blob_files {
+        records.push(ManifestRecord::AddBlobFile { file_number, size });
     }
     for (level, meta) in files {
         validate_level_index(level)?;
@@ -807,6 +798,10 @@ pub(crate) struct VersionSet {
     /// Set when the manifest on disk is sealed: every batch appended to it
     /// is sealed under the keyring's current key and bound to its salt.
     sealing: Option<ManifestSeal>,
+    /// The cache every read under this set carries, so a blob file the set
+    /// publishes can queue a `CacheOnly` read of its records. Held weakly:
+    /// the cache outlives the set on its own.
+    io_cache: Option<Weak<BlockCache>>,
     /// Every key a batch of the manifest on disk is sealed under, so a
     /// rotation can tell whether the file still names a retired key.
     sealed_under: Vec<KeyId>,
@@ -844,6 +839,25 @@ struct ManifestReplay {
 }
 
 impl VersionSet {
+    /// Attach `cache`, which every read under this set carries, so the blob
+    /// files the set publishes serve a `CacheOnly` read through its queues.
+    ///
+    /// Called once, by the engine that owns the set.
+    pub(crate) fn attach_io_cache(&mut self, cache: Weak<BlockCache>) {
+        for file in &self.current.blob_files {
+            file.attach(Weak::clone(&cache));
+        }
+        self.io_cache = Some(cache);
+    }
+
+    /// Let `file` queue its `CacheOnly` reads on the cache this set carries,
+    /// if the engine gave it one.
+    fn attach_blob_io(&self, file: &Arc<BlobReader>) {
+        if let Some(cache) = &self.io_cache {
+            file.attach(Weak::clone(cache));
+        }
+    }
+
     /// Create or recover a VersionSet from the given directory, with an
     /// explicit policy for how the readers it opens hold their index and
     /// filter blocks.
@@ -995,6 +1009,7 @@ impl VersionSet {
             unlogged,
             range_deletes_checked,
             sync_check_record,
+            io_cache: None,
         };
         // The one-time conversion of a database written without encryption
         // and opened with a key provider: its manifest names every table
@@ -1112,6 +1127,7 @@ impl VersionSet {
             unlogged: Vec::new(),
             range_deletes_checked: replay.range_deletes_checked,
             sync_check_record: false,
+            io_cache: None,
         })
     }
 
@@ -1212,6 +1228,7 @@ impl VersionSet {
                     // are equal by construction, and the reader's is the one
                     // that can be read without trusting the log.
                     debug_assert_eq!(file.len(), *size);
+                    self.attach_blob_io(file);
                     version.add_blob_file(Arc::clone(file));
                 }
                 VersionEdit::RemoveBlobFile { file_number } => {
@@ -1346,6 +1363,12 @@ impl VersionSet {
             version.last_seq,
             version.min_wal_id,
             self.range_deletes_checked,
+            // This version's blob files: a rewrite that dropped them would
+            // name no file the pointers in its own tables land in.
+            version
+                .blob_files
+                .iter()
+                .map(|file| (file.file_number(), file.len())),
             version
                 .levels
                 .iter()
@@ -1353,7 +1376,6 @@ impl VersionSet {
                 .flat_map(|(level, files)| {
                     files.iter().map(move |file| (level, file.meta.clone()))
                 }),
-            version.blob_files.iter().map(Arc::clone),
             sealing.as_ref(),
         )?;
 

@@ -65,9 +65,27 @@ impl BlobRecordRef<'_> {
     }
 
     /// Append this record to `out`.
-    pub(crate) fn encode(&self, out: &mut Vec<u8>) {
-        let key_len = u32::try_from(self.key.len()).expect("blob record key fits in u32");
-        let value_len = u64::try_from(self.value.len()).expect("blob record value fits in u64");
+    ///
+    /// The lengths come off a live write rather than the disk, and the tree
+    /// refuses a key or a value past their bounds long before a blob is
+    /// written, so neither failure below is reachable through
+    /// [`crate::Db::put`]. They are reported rather than asserted: this is
+    /// the encode path of an on-disk format, and a wrong length written here
+    /// would be read back as another record's bytes.
+    pub(crate) fn encode(&self, out: &mut Vec<u8>) -> std::io::Result<()> {
+        let key_len = u32::try_from(self.key.len()).map_err(|_| {
+            corrupt(format!(
+                "a {}-byte blob record key is longer than the {MAX_RECORD_KEY_LEN}-byte limit \
+                 a record can carry",
+                self.key.len()
+            ))
+        })?;
+        let value_len = u64::try_from(self.value.len()).map_err(|_| {
+            corrupt(format!(
+                "a {}-byte blob record value does not fit the 64-bit length a record carries",
+                self.value.len()
+            ))
+        })?;
         let sum = crate::engine::checksum::blob_record(self.key, self.value);
         out.reserve(RECORD_HEADER_LEN + self.key.len() + self.value.len());
         out.extend_from_slice(&sum.to_le_bytes());
@@ -75,6 +93,7 @@ impl BlobRecordRef<'_> {
         out.extend_from_slice(&value_len.to_le_bytes());
         out.extend_from_slice(self.key);
         out.extend_from_slice(self.value);
+        Ok(())
     }
 }
 
@@ -196,7 +215,7 @@ mod tests {
         let value = vec![7u8; 4096];
         let record = BlobRecordRef { key, value: &value };
         let mut out = Vec::new();
-        record.encode(&mut out);
+        record.encode(&mut out).unwrap();
         assert_eq!(out.len() as u64, record.encoded_len());
 
         let header = BlobRecordHeader::parse(&out, 0).unwrap();
@@ -218,7 +237,7 @@ mod tests {
             value: &value,
         };
         let mut out = Vec::new();
-        record.encode(&mut out);
+        record.encode(&mut out).unwrap();
 
         let header = BlobRecordHeader::parse(&out, 0).unwrap();
         assert_eq!(header.key_len, key.len() as u32);
@@ -257,7 +276,7 @@ mod tests {
             value: b"",
         };
         let mut out = Vec::new();
-        record.encode(&mut out);
+        record.encode(&mut out).unwrap();
         let header = BlobRecordHeader::parse(&out, 0).unwrap();
         header.verify(&out[RECORD_HEADER_LEN..], b"k", 0).unwrap();
     }
@@ -269,7 +288,7 @@ mod tests {
             value: b"payload",
         };
         let mut out = Vec::new();
-        record.encode(&mut out);
+        record.encode(&mut out).unwrap();
         let header = BlobRecordHeader::parse(&out, 128).unwrap();
         let err = header
             .verify(&out[RECORD_HEADER_LEN..], b"bob", 128)
@@ -284,7 +303,7 @@ mod tests {
             value: b"payload",
         };
         let mut out = Vec::new();
-        record.encode(&mut out);
+        record.encode(&mut out).unwrap();
         let header = BlobRecordHeader::parse(&out, 0).unwrap();
         let last = out.len() - 1;
         out[last] ^= 0xFF;
@@ -301,7 +320,7 @@ mod tests {
             value: b"payload",
         };
         let mut out = Vec::new();
-        record.encode(&mut out);
+        record.encode(&mut out).unwrap();
         let header = BlobRecordHeader::parse(&out, 0).unwrap();
         let short = &out[RECORD_HEADER_LEN..RECORD_HEADER_LEN + 3];
         let err = header.verify(short, b"alice", 0).unwrap_err();

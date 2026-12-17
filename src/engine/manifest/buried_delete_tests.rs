@@ -413,7 +413,7 @@ fn an_open_that_finds_the_record_copies_nothing() {
         &[(b"b", b"t", 20)],
     );
     let image =
-        encode_manifest_image(101, 20, 5, true, [(1, above), (6, ingest)], [], None).unwrap();
+        encode_manifest_image(101, 20, 5, true, [], [(1, above), (6, ingest)], None).unwrap();
     std::fs::write(dir.path().join("MANIFEST"), image).unwrap();
     let vs = VersionSet::open(dir.path(), &sst_dir).unwrap();
     assert!(vs.range_deletes_checked());

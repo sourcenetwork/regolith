@@ -47,6 +47,27 @@ fn first_record(path: &Path) -> (usize, Vec<u8>) {
     (0, bytes[16..16 + key_len].to_vec())
 }
 
+/// The pointer that names the record at `at`, in the layout a `VALUE_TYPE_BLOB_INDEX` entry holds
+/// it: format byte 1, the file number, the offset, the length, and a checksum this test never
+/// reads. On this branch a read resolves a pointer, so the stored bytes cannot be asked for
+/// through the public API; they are the same 29 bytes either way.
+fn pointer_to(path: &Path, at: usize) -> Vec<u8> {
+    let bytes = std::fs::read(path).unwrap();
+    let file_number: u64 = path
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .and_then(|stem| stem.parse().ok())
+        .expect("a blob file is named for its number");
+    let len = u64::from_le_bytes(bytes[at + 8..at + 16].try_into().unwrap());
+    let mut pointer = Vec::with_capacity(29);
+    pointer.push(1);
+    pointer.extend_from_slice(&file_number.to_le_bytes());
+    pointer.extend_from_slice(&(at as u64).to_le_bytes());
+    pointer.extend_from_slice(&len.to_le_bytes());
+    pointer.extend_from_slice(&[0; 4]);
+    pointer
+}
+
 /// The message a check panicked with; a check that did not panic is itself the failure.
 fn panic_message(run: impl FnOnce() + std::panic::UnwindSafe) -> String {
     let payload = match std::panic::catch_unwind(run) {
@@ -90,11 +111,9 @@ fn the_recovery_helper_refuses_a_record_whose_checksum_alone_is_damaged() {
             )
         });
 
-    // The pointer the tree holds for it, so `resolve` is asked for a live value.
-    let db = Db::open(&db_dir, vsep::reopen_options()).unwrap();
-    let body = db.get(&key(live)).unwrap().expect("the key reads back");
-    db.close().unwrap();
-    assert_eq!(body.len(), 29, "the key does not hold a pointer");
+    // The pointer that names the record, so `resolve` is asked for a live value. Built from the
+    // record rather than read back, because a read resolves the pointer it finds.
+    let body = pointer_to(&files[0], at);
     assert!(
         vsep::pointer_file(&body).is_some(),
         "the stored body is not a pointer the helper resolves"

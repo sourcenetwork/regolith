@@ -128,24 +128,8 @@ fn a_manifest_rewrite_keeps_the_blob_files_the_tables_point_into() {
         "the open-time sweep unlinked blob file {} the live table points into",
         named[0]
     );
-    // The stored body is the pointer, and the blob file it names still hands
-    // back the value this test put.
-    let stored = db.get(b"k").unwrap().expect("a flushed key reads back");
-    let pointer = crate::engine::blob::pointer::BlobPointer::decode(&stored)
-        .expect("the stored body is a pointer");
-    assert_eq!(pointer.file_number, named[0]);
     assert_eq!(
-        db.engine()
-            .versions
-            .current()
-            .blob_file(pointer.file_number)
-            .expect("a live pointer names a file the version keeps")
-            .read(
-                &crate::column_family::prefix_key(crate::column_family::DEFAULT_CF_ID, b"k"),
-                pointer.offset,
-                pointer.len,
-            )
-            .unwrap(),
+        db.get(b"k").unwrap().expect("a flushed key reads back"),
         body
     );
 }

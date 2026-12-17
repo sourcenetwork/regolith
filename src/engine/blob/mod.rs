@@ -7,11 +7,9 @@
 //! A `put` whose value is at least [`crate::Options::value_separation_threshold`]
 //! bytes is appended to a blob file and the tree stores a
 //! [`pointer::BlobPointer`] instead of the value. Everything downstream of
-//! that choice sees an ordinary small value: the commit fast paths, the
-//! merge folding, recovery, the transaction conflict rules and the
-//! iterator all carry the pointer through unread. Read paths do not yet
-//! resolve pointers, so a caller reading a separated value receives the
-//! stored pointer bytes rather than the original value.
+//! that choice can carry the pointer through the tree. Read paths resolve
+//! the pointer through its blob file before returning the original value
+//! or passing it to an operation that needs the value bytes.
 //!
 //! Compaction moves pointers, not values. A compaction that rewrites a
 //! table copies the pointer bytes, which is why the bytes written to
@@ -53,21 +51,13 @@
 //! damaged reports [`crate::Error::Corruption`]; it never returns another
 //! key's bytes as a value.
 
-// Part of this module is reachable from the engine and part is not. The
-// flush path appends separated values through `separation`, and `manifest`
-// names the files it finishes, reopens a reader for each on replay, while
-// `orphan_sweep` removes the ones it does not name. No path resolves a
-// pointer back to its bytes yet: the read half, the pointer decoding a `get`
-// goes through, has no caller, which is what the allow says. Delete it with
-// the commit that wires the read half.
-#![allow(dead_code)]
-
 use std::path::{Path, PathBuf};
 
 pub(crate) mod file;
 pub(crate) mod pointer;
 
 pub(crate) mod record;
+pub(crate) mod resolve;
 pub(crate) mod separation;
 pub(crate) mod write;
 
@@ -78,6 +68,8 @@ pub(crate) const BLOB_POINTER_LEN: usize = 29;
 /// Lower bound on a blob file's size. A file smaller than this would be
 /// sealed by nearly every workload before it held enough records to make
 /// a sequential scan worth it.
+// For the blob sweeper, which has no caller yet.
+#[allow(dead_code)]
 pub(crate) const MIN_BLOB_FILE_SIZE: u64 = 1024 * 1024;
 
 /// Name of a blob file inside the database's blob directory.
@@ -99,6 +91,8 @@ pub(crate) fn blob_dir_for(sst_dir: &Path) -> PathBuf {
 }
 
 /// The file number `name` names, or `None` when it is not a blob file.
+// For the blob sweeper, which has no caller yet.
+#[allow(dead_code)]
 pub(crate) fn blob_file_number(name: &str) -> Option<u64> {
     name.strip_suffix(".blob")?.parse().ok()
 }

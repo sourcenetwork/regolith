@@ -14,15 +14,62 @@
 //! cache of them would be a cache of the whole database; the block cache
 //! that serves table reads is sized for blocks, and putting 128 KiB values
 //! in it would evict everything else.
+//!
+//! A read still honours the caller's [`ReadMode`](crate::ReadMode): in a
+//! `CacheOnly` call the record is a miss like any other, so it is queued on
+//! the caller's `IoQueue` as a unit and the call gets `WouldBlock::Io` back.
+//! What landed is kept by that queue for the retry, keyed by this file's
+//! number and the record's offset, so the retried read never touches the
+//! device. The cache the queues live in is attached by whoever publishes the
+//! reader, since only a read path that may queue needs it.
 
+use std::cell::Cell;
 use std::io;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock, Weak};
 
 use crate::env::{Env, ReadFile};
 
-use super::record::BlobRecordHeader;
-use super::{corrupt, record::BlobRecordRef};
+use super::corrupt;
+use super::record::{BlobRecordHeader, RECORD_HEADER_LEN};
+use crate::engine::block_cache::BlockCache;
+use crate::engine::io::Landed;
+use crate::engine::io::scope;
+use crate::engine::io::unit::UnitKey;
+
+/// The unit-key guard of a header-only read.
+///
+/// A header read lands a record's first 16 bytes and a full read lands the
+/// whole record, so the two must never share one unit: the guard is what
+/// tells their keys apart.
+const HEADER_ONLY: usize = usize::MAX;
+
+/// Largest record buffer a thread keeps between reads. A separated value is
+/// large by definition, so a one-off huge one must not stay resident.
+const SCRATCH_KEEP: usize = 1024 * 1024;
+
+thread_local! {
+    /// Per-thread buffer a blocking record read is landed in, so the record's
+    /// key and value cost no allocation and the check that reads them both
+    /// sees them contiguous.
+    static RECORD_SCRATCH: Cell<Vec<u8>> = const { Cell::new(Vec::new()) };
+}
+
+/// Run `f` with this thread's record buffer.
+///
+/// The buffer is taken out of the thread-local rather than borrowed, so a
+/// re-entrant read (a merge operator that calls back into the database)
+/// allocates its own buffer instead of panicking on a double borrow.
+fn with_record_scratch<R>(f: impl FnOnce(&mut Vec<u8>) -> R) -> R {
+    let mut buf = RECORD_SCRATCH.with(|slot| slot.take());
+    let out = f(&mut buf);
+    // Keep the length, so a steady stream of reads never zero-fills again.
+    if buf.capacity() > SCRATCH_KEEP {
+        buf = Vec::new();
+    }
+    RECORD_SCRATCH.with(|slot| slot.set(buf));
+    out
+}
 
 /// One open blob file, read at offsets.
 pub(crate) struct BlobReader {
@@ -37,6 +84,11 @@ pub(crate) struct BlobReader {
     /// past the length it reads.
     len: AtomicU64,
     file_number: u64,
+    /// The cache whose queues a `CacheOnly` read is met on, and this reader
+    /// itself, so the unit a miss queues can run later from them. Both are
+    /// absent until a read path that may queue publishes the reader.
+    cache: OnceLock<Weak<BlockCache>>,
+    me: OnceLock<Weak<BlobReader>>,
 }
 
 impl std::fmt::Debug for BlobReader {
@@ -66,7 +118,33 @@ impl BlobReader {
             file,
             len: AtomicU64::new(len),
             file_number,
+            cache: OnceLock::new(),
+            me: OnceLock::new(),
         }))
+    }
+
+    /// Attach `cache`, which its queues are read through, and keep a weak
+    /// handle on this reader for a unit to run from later.
+    ///
+    /// Called by the publisher of the reader: a version publishing this file
+    /// knows the cache every read under it carries, and a flush sealing it
+    /// knows the cache its install is read through.
+    pub(crate) fn attach(self: &Arc<Self>, cache: Weak<BlockCache>) {
+        let _ = self.cache.set(cache);
+        let _ = self.me.set(Arc::downgrade(self));
+    }
+
+    /// The cache a `CacheOnly` read of this file is met on, or why this
+    /// reader cannot serve one: a reader no engine attached has no queue to
+    /// queue a record on.
+    fn queue_source(&self) -> io::Result<(Arc<BlockCache>, Arc<BlobReader>)> {
+        let cache = self.cache.get().and_then(Weak::upgrade).ok_or_else(|| {
+            io::Error::other("this blob file cannot be read through an I/O queue")
+        })?;
+        let me = self.me.get().and_then(Weak::upgrade).ok_or_else(|| {
+            io::Error::other("this blob file cannot be read through an I/O queue")
+        })?;
+        Ok((cache, me))
     }
 
     /// The blob file's number.
@@ -95,10 +173,57 @@ impl BlobReader {
     /// `expected_len` is the value length the pointer recorded. The
     /// record's own header is checked against it, so a pointer whose
     /// length was damaged is refused before its bytes are returned. The
-    /// whole record must fit in the file, which is what bounds the
-    /// reservation made for it below.
+    /// whole record must fit in the file, which is what bounds the buffer
+    /// it is landed in.
     pub(crate) fn read(&self, key: &[u8], offset: u64, expected_len: u64) -> io::Result<Vec<u8>> {
+        // A queued read lands the whole record as one unit, since a retry has
+        // to find every byte it checks. A blocking read has no retry to serve,
+        // so it lands the record in this thread's buffer and copies out the
+        // value alone: one allocation per resolved value.
+        if scope::current().is_some() {
+            return self.read_queued(key, offset, expected_len);
+        }
+        self.check_header_available(offset)?;
+        let mut header_bytes = [0u8; RECORD_HEADER_LEN];
+        self.file.read_exact_at(offset, &mut header_bytes)?;
+        let header = BlobRecordHeader::parse(&header_bytes, offset)?;
+        let total = self.checked_total(key, offset, expected_len, &header)?;
+        with_record_scratch(|buf| {
+            // The buffer keeps its high-water length, so this fill costs the
+            // thread once rather than once per read.
+            if buf.len() < total {
+                buf.resize(total, 0);
+            }
+            let record = &mut buf[..total];
+            self.file.read_exact_at(offset, record)?;
+            let body = &record[RECORD_HEADER_LEN..];
+            header.verify(body, key, offset)?;
+            Ok(body[header.key_len as usize..].to_vec())
+        })
+    }
+
+    /// [`Self::read`] for a call that may queue: the header and the record are
+    /// each one unit, so the retry of this read never touches the device.
+    fn read_queued(&self, key: &[u8], offset: u64, expected_len: u64) -> io::Result<Vec<u8>> {
         let header = self.read_header(offset)?;
+        // The whole record, header included, so the unit's outcome is
+        // everything the retry of this read checks and needs.
+        let total = self.checked_total(key, offset, expected_len, &header)?;
+        let landed = self.bytes_at(offset, total, total)?;
+        let body = &landed[RECORD_HEADER_LEN..];
+        header.verify(body, key, offset)?;
+        Ok(body[header.key_len as usize..].to_vec())
+    }
+
+    /// Bytes the record at `offset` spans, after checking it is the record the
+    /// pointer named and that it fits in its file.
+    fn checked_total(
+        &self,
+        key: &[u8],
+        offset: u64,
+        expected_len: u64,
+        header: &BlobRecordHeader,
+    ) -> io::Result<usize> {
         if header.value_len != expected_len {
             return Err(corrupt(format!(
                 "blob pointer for {key:?} says {} bytes but the record at {} in blob file {} \
@@ -116,11 +241,7 @@ impl BlobReader {
             )));
         }
         let end = header.end(offset, self.len().saturating_sub(offset))?;
-        let mut body = vec![0u8; (end - offset) as usize - super::record::RECORD_HEADER_LEN];
-        self.file
-            .read_exact_at(offset + super::record::RECORD_HEADER_LEN as u64, &mut body)?;
-        header.verify(&body, key, offset)?;
-        Ok(body.split_off(header.key_len as usize))
+        Ok(usize::try_from(end - offset).unwrap_or(usize::MAX))
     }
 
     /// Length of the value the record at `offset` holds, without reading
@@ -133,30 +254,75 @@ impl BlobReader {
     }
 
     fn read_header(&self, offset: u64) -> io::Result<BlobRecordHeader> {
+        self.check_header_available(offset)?;
+        // The header's fixed prefix only: a record's key and value are read
+        // separately, so a length-only request never touches them. A blocking
+        // read needs no landed buffer to retry from, so its 16 bytes stay on
+        // this frame and a length-only read allocates nothing.
+        if scope::current().is_none() {
+            let mut header_bytes = [0u8; RECORD_HEADER_LEN];
+            self.file.read_exact_at(offset, &mut header_bytes)?;
+            return BlobRecordHeader::parse(&header_bytes, offset);
+        }
+        let buf = self.bytes_at(offset, RECORD_HEADER_LEN, HEADER_ONLY)?;
+        BlobRecordHeader::parse(&buf, offset)
+    }
+
+    /// Refuse an offset with fewer than a header's bytes left in the file.
+    fn check_header_available(&self, offset: u64) -> io::Result<()> {
         let available = self.len().saturating_sub(offset);
-        // Read the header's fixed prefix only: a record's key and value
-        // are read separately, so a length-only request never touches
-        // them and a full read reserves exactly what the header says.
-        let mut buf = [0u8; super::record::RECORD_HEADER_LEN];
-        if available < buf.len() as u64 {
+        if available < RECORD_HEADER_LEN as u64 {
             return Err(corrupt(format!(
-                "blob record at {offset} needs {} header bytes but blob file {} has {available} \
-                 bytes left",
-                buf.len(),
+                "blob record at {offset} needs {RECORD_HEADER_LEN} header bytes but blob file {} \
+                 has {available} bytes left",
                 self.file_number
             )));
         }
+        Ok(())
+    }
+
+    /// The `len` bytes at `offset`.
+    ///
+    /// In a `CacheOnly` call this reads nothing: the read is a miss like a
+    /// table block's, queued on the caller's queue as a unit, and the call is
+    /// handed the `WouldBlock` that records it. The retry runs this again and
+    /// finds what landed for its queue, keyed by this file's number and
+    /// `offset`, so the device is read once. `guard` keeps a header read and
+    /// a whole-record read of one offset apart, since they land different
+    /// lengths under the same offset.
+    fn bytes_at(&self, offset: u64, len: usize, guard: usize) -> io::Result<Arc<[u8]>> {
+        let Some(queue) = scope::current() else {
+            return self.fill(offset, len);
+        };
+        let (cache, me) = self.queue_source()?;
+        let key = UnitKey {
+            file_id: self.file_number,
+            offset,
+            guard: Some(guard),
+        };
+        cache
+            .io()
+            .miss(queue, key, len, || {
+                Ok(Box::new(move |_: &BlockCache| {
+                    me.fill(offset, len).map(Landed::Blob)
+                }))
+            })?
+            .into_blob()
+    }
+
+    /// Read `len` bytes at `offset` from the device: what a `Blocking` read
+    /// does itself, and what a unit queued for a `CacheOnly` read runs later.
+    fn fill(&self, offset: u64, len: usize) -> io::Result<Arc<[u8]>> {
+        let mut buf = vec![0u8; len];
         self.file.read_exact_at(offset, &mut buf)?;
-        BlobRecordHeader::parse(&buf, offset)
+        Ok(Arc::from(buf))
     }
 
     /// Walk every record in the file, handing each one's key and the
     /// offset its value starts at to `visit` in append order.
     ///
-    /// The sweeper uses this to find which records a version's pointers
-    /// still name. A record that fails to parse stops the walk with its
-    /// error: a file whose framing is damaged cannot be swept, because
-    /// the sweeper cannot say which of its records are live.
+    /// A record that fails to parse stops the walk, naming how far it got.
+    #[cfg(test)]
     pub(crate) fn walk<F>(&self, mut visit: F) -> io::Result<()>
     where
         F: FnMut(&[u8], u64, u64),
@@ -182,13 +348,13 @@ impl BlobReader {
     }
 }
 
-/// Encode a record body without copying the value twice.
-///
-/// Exposed so the writer and the tests frame records through one
-/// function: a body the writer produces and a body the reader checks are
-/// produced and verified by the same [`BlobRecordRef`].
-pub(crate) fn encode_record<'a>(key: &'a [u8], value: &'a [u8]) -> BlobRecordRef<'a> {
-    BlobRecordRef { key, value }
+/// The writer's own framing, so a test writes the bytes the reader checks.
+#[cfg(test)]
+pub(crate) fn encode_record<'a>(
+    key: &'a [u8],
+    value: &'a [u8],
+) -> super::record::BlobRecordRef<'a> {
+    super::record::BlobRecordRef { key, value }
 }
 
 #[cfg(test)]
@@ -202,7 +368,7 @@ mod tests {
         let mut file = env.open_write(&path, WriteMode::Truncate).unwrap();
         for (key, value) in records {
             let mut buf = Vec::new();
-            encode_record(key, value).encode(&mut buf);
+            encode_record(key, value).encode(&mut buf).unwrap();
             file.write_all(&buf).unwrap();
         }
         file.sync_all().unwrap();

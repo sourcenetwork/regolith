@@ -626,6 +626,7 @@ impl RegolithEngine {
                     newest_seq: if deletions.points > 0 { seq } else { 0 },
                     ..deletions
                 }),
+                // An ingested table is copied as it came: no blob pointers.
             },
             Arc::new(reader),
             seq,
