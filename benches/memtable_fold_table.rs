@@ -50,13 +50,15 @@ impl MergeOperator for Sum {
     }
 
     fn full_merge(&self, _key: &[u8], base: Option<&[u8]>, operands: &[&[u8]]) -> Option<Vec<u8>> {
-        let mut total = base.map_or(0u64, |base| {
-            u64::from_be_bytes(base[..8].try_into().unwrap())
-        });
+        // The total lives in the first eight bytes and the rest of the base
+        // is kept, so a fold over a 4 KiB base carries 4 KiB.
+        let mut out = base.map_or_else(|| vec![0; 8], <[u8]>::to_vec);
+        let mut total = u64::from_be_bytes(out[..8].try_into().unwrap());
         for operand in operands {
             total = total.wrapping_add(u64::from_be_bytes((*operand).try_into().unwrap()));
         }
-        Some(total.to_be_bytes().to_vec())
+        out[..8].copy_from_slice(&total.to_be_bytes());
+        Some(out)
     }
 
     fn partial_merge(&self, _key: &[u8], left: &[u8], right: &[u8]) -> Option<Vec<u8>> {
@@ -94,6 +96,20 @@ fn fastest(mut body: impl FnMut()) -> f64 {
     best
 }
 
+/// The fastest of [`ROUNDS`] runs of `body`, each on a fresh state from
+/// `setup`, which is not timed: a write workload must not add versions to
+/// the keys an earlier round wrote.
+fn fastest_fresh<S>(mut setup: impl FnMut() -> S, mut body: impl FnMut(&S)) -> f64 {
+    let mut best = f64::INFINITY;
+    for _ in 0..ROUNDS {
+        let state = setup();
+        let started = Instant::now();
+        body(&state);
+        best = best.min(started.elapsed().as_secs_f64() * 1e6);
+    }
+    best
+}
+
 fn scan_plain(fold: bool) -> f64 {
     let (db, _dir) = open(fold, false, 1 << 30);
     for i in 0..SCAN_KEYS {
@@ -114,41 +130,54 @@ fn scan_plain(fold: bool) -> f64 {
 }
 
 fn spread_merges(fold: bool) -> f64 {
-    let (db, _dir) = open(fold, true, 1 << 30);
-    fastest(|| {
-        for i in 0..SPREAD_MERGES {
-            db.merge(&key("spread", i), &1u64.to_be_bytes()).unwrap();
-        }
-    })
+    fastest_fresh(
+        || open(fold, true, 1 << 30),
+        |(db, _dir)| {
+            for i in 0..SPREAD_MERGES {
+                db.merge(&key("spread", i), &1u64.to_be_bytes()).unwrap();
+            }
+        },
+    )
 }
 
 fn hot_merges(fold: bool) -> f64 {
-    let (db, _dir) = open(fold, true, 1 << 30);
-    let base = vec![7u8; BASE_BYTES];
-    for i in 0..HOT_KEYS {
-        db.put(&key("hot", i), &base).unwrap();
-    }
-    fastest(|| {
-        for i in 0..HOT_MERGES {
-            db.merge(&key("hot", i % HOT_KEYS), &1u64.to_be_bytes())
-                .unwrap();
-        }
-    })
+    fastest_fresh(
+        || {
+            let (db, dir) = open(fold, true, 1 << 30);
+            let base = vec![7u8; BASE_BYTES];
+            for i in 0..HOT_KEYS {
+                db.put(&key("hot", i), &base).unwrap();
+            }
+            (db, dir)
+        },
+        |(db, _dir)| {
+            for i in 0..HOT_MERGES {
+                db.merge(&key("hot", i % HOT_KEYS), &1u64.to_be_bytes())
+                    .unwrap();
+            }
+        },
+    )
 }
 
 fn puts_after_fold(fold: bool) -> f64 {
-    let (db, _dir) = open(fold, true, 1 << 30);
-    let base = vec![7u8; BASE_BYTES];
-    db.put(&key("hot", 0), &base).unwrap();
-    for _ in 0..FOLD_OPERANDS * 2 {
-        db.merge(&key("hot", 0), &1u64.to_be_bytes()).unwrap();
-    }
-    let _ = db.get(&key("hot", 0)).unwrap();
-    fastest(|| {
-        for i in 0..PUTS {
-            db.put(&key("cold", i), b"v").unwrap();
-        }
-    })
+    fastest_fresh(
+        || {
+            let (db, dir) = open(fold, true, 1 << 30);
+            let base = vec![7u8; BASE_BYTES];
+            db.put(&key("hot", 0), &base).unwrap();
+            for _ in 0..FOLD_OPERANDS * 2 {
+                db.merge(&key("hot", 0), &1u64.to_be_bytes()).unwrap();
+            }
+            let folded = db.get(&key("hot", 0)).unwrap().expect("the hot key");
+            assert_eq!(folded.len(), BASE_BYTES, "the fold keeps the whole base");
+            (db, dir)
+        },
+        |(db, _dir)| {
+            for i in 0..PUTS {
+                db.put(&key("cold", i), b"v").unwrap();
+            }
+        },
+    )
 }
 
 fn hot_gets(fold: bool) -> f64 {
