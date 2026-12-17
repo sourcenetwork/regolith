@@ -27,9 +27,10 @@
 \*            or below it is applied (read_horizon.rs, H1 and H2), so it is
 \*            always a fully applied prefix, and it only rises.
 \*   Record   a reader that walked K or more operands records their fold
-\*            (MemTable::fold_long_run). It does so only at a snapshot at or
-\*            below the published sequence, and only when no range tombstone
-\*            reaches into the run.
+\*            (MemTable::fold_long_run), over the key's base or over the
+\*            fold an earlier reader recorded (a chained fold). It does so
+\*            only at a snapshot at or below the published sequence, and
+\*            only when no range tombstone reaches into the run.
 \*   Replay   an open rebuilds the memtable from the log with no fold held
 \*            (rewrite_recovered_memtable_to_wal, replay_logs): a folded key
 \*            folds again on its next read.
@@ -84,8 +85,13 @@ VARIABLES folds
 \* applied at.
 VARIABLES published
 
+\* Whether a Record has ever dropped a fold past RETAINED. Nothing in the
+\* program mirrors it: it is there so the eviction witness can tell a drop
+\* from merely holding RETAINED folds.
+VARIABLES dropped
+
 \* Every variable, as the specification's unchanged-tuple.
-vars == <<seqs, applied, folds, published>>
+vars == <<seqs, applied, folds, published, dropped>>
 
 \* The folds held, as a set, for the folds that a read may use.
 Held == {folds[i] : i \in 1..Len(folds)}
@@ -104,6 +110,15 @@ Max(S) == CHOOSE m \in S : \A n \in S : n <= m
 RECURSIVE Concat(_)
 \* Nothing left to join.
 Concat(fs) == IF Len(fs) = 0 THEN <<>> ELSE Head(fs) \o Concat(Tail(fs))
+
+\* Put fold f into fs, which is ascending by sequence, keeping that order.
+RECURSIVE Insert(_, _)
+\* Before the first fold above it, or after every fold.
+Insert(fs, f) == IF Len(fs) = 0 \/ f.at < Head(fs).at
+                 \* It goes before the rest.
+                 THEN <<f>> \o fs
+                 \* It goes somewhere after the head.
+                 ELSE <<Head(fs)>> \o Insert(Tail(fs), f)
 
 \* The applied sequences a read at snapshot n can see.
 Seen(n) == {i \in applied : i <= n}
@@ -331,7 +346,10 @@ RunFold(n) ==
   IN [at |-> ops[Len(ops)],
       low |-> low,
       kind |-> kind,
-      bytes |-> head \o MergesUpTo(Max({fold, base}), n)]
+      bytes |-> head \o MergesUpTo(Max({fold, base}), n),
+      \* Whether it continues an older fold, rather than a base or the
+      \* bottom of the key's entries.
+      chained |-> (fold > 0 /\ base = 0)]
 
 \* Nothing decided, nothing applied, no fold and nothing published.
 Init ==
@@ -343,6 +361,8 @@ Init ==
   /\ folds = <<>>
   \* Nothing published.
   /\ published = 0
+  \* No fold dropped yet.
+  /\ dropped = FALSE
 
 \* Decide one write.
 Commit ==
@@ -361,7 +381,7 @@ Commit ==
                               val |-> <<>>,
                               parts |-> {}])
   \* Nothing else moves.
-  /\ UNCHANGED <<applied, folds, published>>
+  /\ UNCHANGED <<applied, folds, published, dropped>>
 
 \* Apply one decided write, in any order: whichever thread reaches the slot.
 Apply ==
@@ -370,7 +390,7 @@ Apply ==
        \* It is applied now.
        applied' = applied \cup {i}
   \* Nothing else moves: an apply inserts its entry and returns.
-  /\ UNCHANGED <<seqs, folds, published>>
+  /\ UNCHANGED <<seqs, folds, published, dropped>>
 
 \* The longest prefix of decided sequences that are all applied.
 AppliedPrefix ==
@@ -380,8 +400,11 @@ AppliedPrefix ==
         IF \A i \in 1..Len(seqs) : i \in applied
         \* One past the newest decided write.
         THEN Len(seqs) + 1
-        \* Otherwise the first sequence that has not applied.
-        ELSE CHOOSE i \in 1..Len(seqs) : i \notin applied
+        \* Otherwise the least sequence that has not applied: every one
+        \* below it has, which is what makes the prefix fully applied.
+        ELSE CHOOSE i \in 1..Len(seqs) :
+               \* It has not applied, and every sequence below it has.
+               i \notin applied /\ \A j \in 1..(i - 1) : j \in applied
   \* Everything below it applied.
   IN first - 1
 
@@ -392,7 +415,7 @@ Publish ==
        \* Publishing rises and never outruns the applied prefix.
        published' = p
   \* No entry and no fold changes.
-  /\ UNCHANGED <<seqs, applied, folds>>
+  /\ UNCHANGED <<seqs, applied, folds, dropped>>
 
 \* A reader records the fold over the run it walked.
 Record ==
@@ -400,8 +423,9 @@ Record ==
   /\ \E n \in 0..Len(seqs) :
        \* The run holds K operands, so it is worth a fold.
        /\ Len(RunOps(n)) >= K
-       \* No usable fold answered this read, which is why it walked.
-       /\ TopFold(n) = 0
+       \* The run is counted above the newest fold at or below n, so a read
+       \* that a fold answered still records one when K or more operands sit
+       \* above it: the chained fold fold_long_run builds on `previous`.
        \* Above the published sequence a write can still land under the fold:
        \* the AbovePublished mutant records there anyway.
        /\ (n <= published \/ Bug = "AbovePublished")
@@ -412,16 +436,19 @@ Record ==
        \* read time by the same comparison (Red_LowTooHigh is the fold that
        \* claims not to hold the entry the tombstone hides).
        /\ Hidden(n) < RunFold(n).low
-       \* The fold is appended, and the oldest beyond RETAINED are dropped.
-       /\ LET held == Append(folds, RunFold(n))
+       \* The fold goes in by sequence, as FoldIndex::record sorts it, and
+       \* past RETAINED the lowest-sequence folds are dropped.
+       /\ LET held == Insert(folds, RunFold(n))
               \* How many folds over RETAINED the list now holds.
               excess == Len(held) - RETAINED
           \* The newest RETAINED, or all of them when none is over.
-          IN folds' = IF excess > 0
-                      \* Drop the oldest `excess`.
-                      THEN SubSeq(held, excess + 1, Len(held))
-                      \* Nothing to drop.
-                      ELSE held
+          IN /\ folds' = IF excess > 0
+                         \* Drop the `excess` lowest.
+                         THEN SubSeq(held, excess + 1, Len(held))
+                         \* Nothing to drop.
+                         ELSE held
+             \* Remember a drop, for the eviction witness.
+             /\ dropped' = (dropped \/ excess > 0)
   \* No write and no publication changes.
   /\ UNCHANGED <<seqs, applied, published>>
 
@@ -434,7 +461,7 @@ Replay ==
   \* The open's horizon is the newest recovered sequence, which it publishes.
   /\ published' = Len(seqs)
   \* No write is decided by an open.
-  /\ UNCHANGED seqs
+  /\ UNCHANGED <<seqs, dropped>>
 
 \* One actor moves the state, or nothing does.
 Next == Commit \/ Apply \/ Publish \/ Record \/ Replay
@@ -474,10 +501,16 @@ InOrderApplies ==
   applied = 1..AppliedPrefix
 
 \* The witness that a GREEN run evicts: "no fold was ever dropped". It must
-\* break, or a run short enough never reached RETAINED folds.
+\* break, or the run never recorded more than RETAINED folds of one key.
 Evicted ==
-  \* Every fold a read recorded is still held.
-  Len(folds) < RETAINED
+  \* No Record ever dropped a fold.
+  ~dropped
+
+\* The witness that a GREEN run chains folds: "no fold continues an older
+\* one". It must break, or the run never folded a run above a fold.
+NeverChains ==
+  \* Every fold held was built on a base or on the bottom of the key.
+  \A f \in Held : ~f.chained
 
 \* The whole history: the actors above, with the reads and checks in the
 \* invariants.

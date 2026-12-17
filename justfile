@@ -571,6 +571,7 @@ tla:
     check MC_MemTableFold_Green_ReachesOperandFold    RED NeverFolds
     check MC_MemTableFold_Green_ReachesLateApply      RED InOrderApplies
     check MC_MemTableFold_Green_ReachesEviction       RED Evicted
+    check MC_MemTableFold_Green_ReachesChainedFold    RED NeverChains
     check MC_MemTableFold_Red_Below                   RED INV_Reads
     check MC_MemTableFold_Red_Double                  RED INV_Reads
     check MC_MemTableFold_Red_Operand                 RED INV_Reads
