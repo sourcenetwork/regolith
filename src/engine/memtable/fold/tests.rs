@@ -902,6 +902,8 @@ fn review_a_late_range_delete_under_a_fold_resurrects_on_a_point_get() {
         mt.merge(key, &List::of(seq as u8), seq);
     }
     // The range delete committed at seq 3 is applied after the fold at 6.
+    // Under the publish gate the engine cannot apply it this late; the read
+    // must refuse the fold all the same.
     mt.delete_range(b"a", b"z", 3);
     let snapshot = 6;
     // What merge_chain_in_view does with one memtable source.
@@ -961,22 +963,40 @@ fn readers_folding_one_run_at_once_all_get_the_operands_answer() {
         unfolded.merge(key, &List::of(seq as u8), seq);
     }
     let expected = read_with_range_delete(&unfolded, key, u64::MAX);
-    // Every reader folds the whole run at once, the way two threads reaching
-    // `fold_long_run` for one key do: they publish folds by compare-and-swap,
-    // so one replaces the other, and no reader may lose an operand to it.
+    // Every reader walks the whole run and folds it, the way two threads
+    // reaching `fold_long_run` for one key do: they publish folds by
+    // compare-and-swap, so one replaces the other, and no reader may lose an
+    // operand to it. Each then reads again through whatever fold is held.
     let readers: Vec<_> = (0..8)
         .map(|_| {
             let mt = Arc::clone(&mt);
-            std::thread::spawn(move || read_with_range_delete(&mt, b"hot", u64::MAX))
+            std::thread::spawn(move || {
+                let lk = LookupKey::from_prefixed(b"hot", u64::MAX);
+                let hidden = mt.covering_range_tombstone_seq(b"hot", u64::MAX);
+                let made = mt.fold_long_run(&lk, hidden, u64::MAX).map(|fold| fold.seq);
+                (made, read_with_range_delete(&mt, b"hot", u64::MAX))
+            })
         })
         .collect();
+    let mut made = Vec::new();
     for reader in readers {
+        let (fold, answer) = reader.join().expect("reader");
+        made.extend(fold);
         assert_eq!(
-            reader.join().expect("reader"),
-            expected,
+            answer, expected,
             "a concurrent reader answered differently from the unfolded memtable"
         );
     }
+    assert!(!made.is_empty(), "no reader recorded a fold");
+    assert!(
+        made.iter().all(|seq| *seq == 64),
+        "every reader folds the run up to its newest operand, got {made:?}"
+    );
+    assert_eq!(
+        mt.folds.at_or_below(key, u64::MAX).map(|fold| fold.seq),
+        Some(64),
+        "the readers must leave the fold over the whole run"
+    );
     assert_eq!(
         read_with_range_delete(&mt, key, u64::MAX),
         expected,
