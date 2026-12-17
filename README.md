@@ -476,9 +476,11 @@ reasoning behind it is documented on the profile itself.
 
 Two knobs deserve a warning:
 
-- **Value size.** `max_value_size` defaults to 64 MiB. Values are stored inline, with no
-  key-value separation, so a large value is rewritten in full by every compaction that
-  touches its key. A 1 GiB value peaked at 3719 MiB RSS.
+- **Value size.** `max_value_size` defaults to 64 MiB. By default values are stored inline,
+  so a large value is rewritten in full by every compaction that touches its key. A 1 GiB
+  value peaked at 3719 MiB RSS. With `value_separation(true)`, values at or above
+  `value_separation_threshold` go to blob files instead, and reads resolve them back from
+  the blob file.
 - **Back-pressure under FIFO and universal compaction.** `level0_stop_writes_trigger`
   counts L0 files, and only `CompactionStyle::Level` reduces that count. Under the other
   styles the trigger can be reached and never relieved, and writes then fail with

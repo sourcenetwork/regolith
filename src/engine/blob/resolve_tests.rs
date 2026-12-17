@@ -731,6 +731,15 @@ fn a_29_byte_inline_value_still_reads_as_itself_after_a_reopen_with_separation_o
     assert_eq!(backward, forward, "the two directions disagree");
     status.unwrap();
     rstatus.unwrap();
+    // Mirror apply_mixed: 239 is written but its delete (i = 242) is past the range.
+    let mut expected: Vec<_> = (0..240)
+        .filter(|i| i % 9 != 8)
+        .map(|i| (mixed_key(i), mixed_value(i)))
+        .collect();
+    for i in (0..240).filter(|i| i % 9 == 8) {
+        expected.retain(|(k, _)| k != &mixed_key(i - 3));
+    }
+    assert_eq!(forward, expected);
     for (k, v) in &forward {
         assert_eq!(db.get(k).unwrap().as_deref(), Some(v.as_slice()));
         assert_eq!(db.get_size(k).unwrap(), Some(v.len()));

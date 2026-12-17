@@ -7,11 +7,9 @@
 //! A `put` whose value is at least [`crate::Options::value_separation_threshold`]
 //! bytes is appended to a blob file and the tree stores a
 //! [`pointer::BlobPointer`] instead of the value. Everything downstream of
-//! that choice sees an ordinary small value: the commit fast paths, the
-//! merge folding, recovery, the transaction conflict rules and the
-//! iterator all carry the pointer through unread. Read paths do not yet
-//! resolve pointers, so a caller reading a separated value receives the
-//! stored pointer bytes rather than the original value.
+//! that choice can carry the pointer through the tree. Read paths resolve
+//! the pointer through its blob file before returning the original value
+//! or passing it to an operation that needs the value bytes.
 //!
 //! Compaction moves pointers, not values. A compaction that rewrites a
 //! table copies the pointer bytes, which is why the bytes written to

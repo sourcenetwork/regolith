@@ -183,7 +183,7 @@ fn a_checkpoints_blob_entries_are_durable_before_its_manifest_names_them() {
     let blobs = tgt_dir.path().join("blobs");
     let linked = steps
         .iter()
-        .position(|step| matches!(step, Step::Linked(path) if path.starts_with(&blobs)))
+        .rposition(|step| matches!(step, Step::Linked(path) if path.starts_with(&blobs)))
         .unwrap_or_else(|| panic!("the checkpoint linked no blob file: {steps:?}"));
     let synced = steps
         .iter()

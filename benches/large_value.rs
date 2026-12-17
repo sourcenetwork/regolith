@@ -135,8 +135,8 @@ fn report(result: &mut SizeResult) -> String {
 /// still fits in one blob file.
 const SEPARATED_KIB: [usize; 3] = [4, 64, 1024];
 /// Bytes of value one separated case writes, split into as many keys as that
-/// takes. Each get of one of them is a device read: a separated value is never
-/// in the block cache.
+/// takes. Separated values are not in the block cache, but their blob file
+/// pages may be in the OS page cache.
 const SEPARATED_BYTES: usize = 16 * MIB;
 
 struct SeparatedResult {
@@ -170,7 +170,7 @@ impl SeparatedResult {
 }
 
 /// Fill, compact, then read back: every value of `kib` KiB is separated, so
-/// each point read and each scan step is a blob read from the device.
+/// each point read and each scan step reads from a blob file.
 fn run_separated(kib: usize, reps: usize) -> SeparatedResult {
     let len = kib * 1024;
     let keys = (SEPARATED_BYTES / len).max(8);
