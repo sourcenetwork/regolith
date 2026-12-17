@@ -901,6 +901,17 @@ fn review_a_late_range_delete_under_a_fold_resurrects_on_a_point_get() {
     for seq in [2u64, 4, 5, 6] {
         mt.merge(key, &List::of(seq as u8), seq);
     }
+    // A read records the fold over the run first, so the tombstone has a
+    // fold to reach into: without one the chain is the raw operands and the
+    // check below would pass with the read-side tombstone check removed.
+    let _ = read_chain(&mt, key, 6);
+    assert_eq!(
+        mt.folds
+            .at_or_below(key, 6)
+            .map(|fold| (fold.seq, fold.low)),
+        Some((6, 1)),
+        "the read must record a fold holding the base"
+    );
     // The range delete committed at seq 3 is applied after the fold at 6.
     // Under the publish gate the engine cannot apply it this late; the read
     // must refuse the fold all the same.
