@@ -297,18 +297,41 @@
 \*                 the code, each is the contract the code above must keep.
 \*
 \* PROVED FOR EVERY SIZE in Lean, proofs/lean/Regolith/ValueSeparation.lean:
-\*   pointer_round_trips            the encoding loses nothing, for any file
-\*                                 number, offset and length
-\*   parts_round_trip               and a decoded pointer hands back the
-\*                                 numbers it was given
-\*   live_set_add, live_set_remove  the live set grows by exactly one on an
-\*                                 add and shrinks by exactly one on a remove
-\*   live_set_covers_named          a file any live version names is in the
-\*                                 live set, however many versions there are
+\*   valueType_round_trips,         the type byte a writer writes reads back as
+\*   blobIndex_byte_distinct,       that type, byte 3 is none of 0, 1 or 2, and
+\*   unknown_byte_rejected          no byte above 3 names a type at all, which
+\*                                  `is_known_value_type`
+\*                                  (src/engine/internal_key.rs) refuses in
+\*                                  `validate_restarts_and_entries`
+\*                                  (src/engine/block.rs), the check every
+\*                                  data-block read passes
+\*   encode_length                  a pointer body is 29 bytes: the version at
+\*                                  offset 0, `file` at 1, `offset` at 9 and
+\*                                  `len` at 17 as eight little-endian bytes
+\*                                  each, the u32 checksum at 25
+\*   pointer_round_trips,           a pointer written and read back is the same
+\*   file_round_trip,               pointer, each field is the number that went
+\*   offset_round_trip,             in, and a file number past 32 bits survives
+\*   len_round_trip,                its eight bytes rather than being truncated
+\*   file_round_trips_past_32_bits
+\*   encode_injective               two pointers with the same body are the same
+\*                                  pointer
+\*   takeField_leBytes              reading a field and writing it back is the
+\*                                  identity, which the round trip is built from
+\*   mem_addFile, mem_removeFile,    the live set grows by exactly one on an add,
+\*   mem_union, liveSet_covers_named,
+\*   add_then_remove_other          shrinks by exactly one on a remove, and a
+\*                                  file any live version names is in it
+\*   recordLen_of_fits,             an extent past the record header's 16 bytes
+\*   recordLen_none_of_wrap,        is the length its key and body need, and a
+\*   recordEnd_*,                   walk to the end of a blob file stops at its
+\*   walk_remaining_shrinks         last byte and never wraps
 \*
 \* WHAT THE MODEL LEAVES OUT, and why that loses nothing.
 \*   - Value lengths and offsets: the pointer's fields are opaque here. The
-\*     encoding of them is the Lean module's subject, and a wrong offset is
+\*     byte-level encoding of them is the Lean module's subject (eight
+\*     little-endian bytes each at offsets 1, 9 and 17, a u32 checksum at 25),
+\*     and a wrong offset is
 \*     the record's key check (record.rs), not a lifetime question. Body
 \*     lengths are left out with them: what a body's length must NOT decide is
 \*     whether it is a pointer, which is the type byte's job and is what

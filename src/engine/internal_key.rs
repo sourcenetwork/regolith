@@ -43,6 +43,16 @@ pub(crate) fn is_live_value(value_type: u8) -> bool {
 /// Size of the trailing `(seq, value_type)` suffix in an internal key.
 pub(crate) const INTERNAL_KEY_SUFFIX_LEN: usize = 9;
 
+/// Whether `value_type` is one of the four bytes a writer builds. A byte no
+/// type uses is a damaged entry or one a newer build wrote, and since every
+/// read side decides what a body is from that byte alone it is refused.
+pub(crate) fn is_known_value_type(value_type: u8) -> bool {
+    matches!(
+        value_type,
+        VALUE_TYPE_DELETION | VALUE_TYPE_VALUE | VALUE_TYPE_MERGE | VALUE_TYPE_BLOB_INDEX
+    )
+}
+
 /// The kind of write an entry of `value_type` records. A conflict names the
 /// newer write by it.
 pub(crate) fn write_kind(value_type: u8) -> crate::WriteKind {
@@ -61,6 +71,10 @@ pub(crate) fn encode_internal_key(user_key: &[u8], seq: u64, value_type: u8) -> 
     key
 }
 
+/// Splits an internal key into its parts. The trailing byte is returned as
+/// it stands: every read of a durable key goes through a data block, and
+/// `Block::decode_data_block` has already refused a byte no type uses
+/// (`is_known_value_type`), so a caller here never meets one.
 pub(crate) fn decode_internal_key(internal_key: &[u8]) -> (&[u8], u64, u8) {
     let len = internal_key.len();
     let value_type = internal_key[len - 1];
@@ -154,6 +168,27 @@ mod tests {
         assert_eq!(write_kind(VALUE_TYPE_BLOB_INDEX), WriteKind::Put);
         assert_eq!(write_kind(VALUE_TYPE_DELETION), WriteKind::Delete);
         assert_eq!(write_kind(VALUE_TYPE_MERGE), WriteKind::Merge);
+    }
+
+    /// The four bytes a writer builds are the four a reader knows, the blob
+    /// pointer's among them; any other byte is a damaged entry or one a newer
+    /// build wrote, and nothing may read it as a type.
+    #[test]
+    fn value_separation_knows_only_the_four_types_a_writer_builds() {
+        for vt in [
+            VALUE_TYPE_DELETION,
+            VALUE_TYPE_VALUE,
+            VALUE_TYPE_MERGE,
+            VALUE_TYPE_BLOB_INDEX,
+        ] {
+            assert!(is_known_value_type(vt), "type {vt} is not known");
+        }
+        for vt in 4u8..=u8::MAX {
+            assert!(
+                !is_known_value_type(vt),
+                "byte {vt} names no type and must be refused at the blob read boundary"
+            );
+        }
     }
 
     #[test]

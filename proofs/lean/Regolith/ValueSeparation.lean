@@ -5,7 +5,8 @@ This file backs the TLA+ model `proofs/tla/ValueSeparation.tla`, its invariants
 `PointerIsTagged`, `InlineNeverTagged`, `PointerHasBytes`, `SnapshotFilesKept`
 and `ReplayKeepsFiles` (configurations `MC_ValueSeparation_Green` and the
 `MC_ValueSeparation_Red_*`), and the Rust handling in `src/engine/internal_key.rs`,
-`src/engine/blob/` and `src/engine/manifest.rs`. The model checks two blob files
+`src/engine/block.rs`, `src/engine/blob/` and `src/engine/manifest.rs`. The model
+checks two blob files
 and one snapshot; this file proves the same laws for any number of fields,
 files, versions and snapshots.
 
@@ -48,30 +49,44 @@ where a pointer is.
 2. `blobIndex_byte_distinct`: the pointer's byte 3 is none of the other three,
    so a reader that sees 3 knows the entry is a pointer.
 3. `unknown_byte_rejected`: a byte above 3 decodes to no type at all, rather
-   than to a default that would be read as something it is not.
+   than to a default that would be read as something it is not. The reading is
+   Rust's: `decode_internal_key` (`src/engine/internal_key.rs`) hands the byte
+   back and `is_known_value_type` there judges it, and
+   `Block::decode_data_block` (`src/engine/block.rs`,
+   `validate_restarts_and_entries`) refuses a block carrying one, which every
+   table's data block passes through, so a read side never sees such a byte.
 4. `separated_entry_is_blob_index`: a value at or above the threshold is
    written under the pointer's type, a value below it keeps the value type,
    and a merge operand keeps the merge type however long it is. This is
    `Separation::separates` and the flush's two arms
    (`src/engine/blob/separation.rs`, `src/engine/flush.rs`), stated for every
    length and every threshold.
-5. `pointer_round_trips`: a pointer written and read back is the same pointer.
-6. `file_round_trip`, `offset_round_trip` and `len_round_trip`: and each of
+5. `takeField_leBytes`: a run of bytes read back as a little-endian number is
+   the number written into it, within the bytes the field has. This is the
+   byte arithmetic the real encode and decode use.
+6. `pointer_round_trips`: a pointer written and read back is the same pointer,
+   with the fields at the byte offsets `BlobPointer::encode` writes them at:
+   the version at 0, then 64-bit little-endian fields at 1, 9 and 17 and the
+   checksum at 25. So a field truncated to 32 bits breaks the proof.
+7. `file_round_trip`, `offset_round_trip` and `len_round_trip`: and each of
    its three numbers is the one that went in, tested one at a time.
-7. `encode_injective`: two pointers that write the same body are the same
+8. `file_round_trips_past_32_bits`: a file number of 2^32 reads back as
+   itself, which a four-byte field would report as 0 - the wrong blob file.
+9. `encode_injective`: two pointers that write the same body are the same
    pointer, so a pointer cannot be confused with another by its encoding.
-8. `encode_length`: a pointer never writes a body of any other width.
-9. `mem_addFile` and `mem_removeFile`: the live set names `f` after an add
+10. `encode_length`: a pointer never writes a body of any other width: 29
+    bytes, `BLOB_POINTER_LEN`.
+11. `mem_addFile` and `mem_removeFile`: the live set names `f` after an add
    exactly when it named `f` before or `f` is the file added, and after a
    remove exactly when it named `f` before and `f` is not the file removed.
    These are the two edits `Version::add_blob_file` and
    `Version::remove_blob_file` make (`src/engine/manifest.rs`).
-10. `mem_union`: a file is in the live set of a list of versions exactly when
+12. `mem_union`: a file is in the live set of a list of versions exactly when
     some version in the list names it.
-11. `liveSet_covers_named`: so if every version a reader can hold names `f`,
+13. `liveSet_covers_named`: so if every version a reader can hold names `f`,
     the live set names `f`, however many versions there are. That is the rule
     the collector must respect before it removes a file.
-12. `add_then_remove_other`: an add followed by a remove of a different file
+14. `add_then_remove_other`: an add followed by a remove of a different file
     keeps the added one, so publishing and collecting cannot cancel out.
 -/
 
@@ -276,10 +291,12 @@ The section above is the tag. This one follows a tagged pointer into its file
 and then follows the files themselves.
 -/
 
+/-- The largest number one of the pointer's three eight-byte fields holds:
+64 bits' worth. -/
+def maxU64 : Nat := 2 ^ 64 - 1
+
 /-- One blob file: its number, the offset of a value's bytes in it, and the
-value's length. The fields are the three numbers a pointer carries; the format
-version and the checksum are the framing, and their structure is proved in
-items 1 to 4 above. -/
+value's length. -/
 structure Pointer where
   /-- The number of the blob file the value lives in. -/
   file : Nat
@@ -290,79 +307,315 @@ structure Pointer where
   -- Two pointers can be compared, so a small example can be computed by `decide`.
   deriving DecidableEq, Repr
 
-/-- The format version written into byte 0. A single number here stands for
-the one byte `POINTER_VERSION` occupies in the real body. -/
+/-- The format version written into byte 0 (`POINTER_VERSION`). -/
 def pointerVersion : Nat := 1
 
-/-- The checksum written into the last four bytes. The real one is
-`checksum::blob_pointer` over bytes 0 to 25; here it is any number that
-depends on the body, which is all the round trip needs. -/
-def checksumOf (p : Pointer) : Nat := p.file + p.offset + p.len
+/-- The width of `file`, `offset` and `len`: eight bytes each. -/
+def fieldWidth : Nat := 8
 
-/-- Write a pointer as the body it occupies: version, file number, offset,
-length, checksum. This is `BlobPointer::encode` with each field standing for
-its fixed-width byte run. -/
+/-- The width of the checksum: four bytes. -/
+def sumWidth : Nat := 4
+
+/-- The checksum written into the last four bytes, standing for
+`checksum::blob_pointer` over bytes 0..25: below 2^32, and a number the
+fields decide. -/
+def checksumOf (p : Pointer) : Nat :=
+  -- The three fields and the version, taken within the four bytes it has.
+  (pointerVersion + p.file + p.offset + p.len) % 2 ^ 32
+
+/-- The `width` bytes of `v`, least significant first: what the encoder in
+`src/engine/blob/pointer.rs` copies out of `v.to_le_bytes()`. A value wider
+than its width keeps only its low bytes here, which is why the round trip
+below carries the field bounds. -/
+def leBytes : Nat → Nat → List Nat
+  -- No bytes at all.
+  | 0, _ => []
+  -- The low byte, then the bytes of what is left.
+  | w + 1, v => v % 256 :: leBytes w (v / 256)
+
+/-- Take `width` bytes off the front of a body and read them little endian:
+the number and the bytes left. `none` when the body is too short, which is
+the rejection of a body of the wrong width. -/
+def takeField : Nat → List Nat → Option (Nat × List Nat)
+  -- Nothing asked for leaves the body as it was.
+  | 0, rest => some (0, rest)
+  -- A byte asked for past the end is not a body of that width.
+  | _ + 1, [] => none
+  -- The low byte read, then the rest of the run, scaled up by 256.
+  | w + 1, b :: rest =>
+    -- Read the narrower run that follows the low byte,
+    match takeField w rest with
+    -- and if it came back, scale it up and put the low byte under it.
+    | some (more, left) => some (b + 256 * more, left)
+    -- or keep the refusal.
+    | none => none
+
+/-- Write a pointer as the body it occupies (`BlobPointer::encode`): the
+version byte at offset 0, `file` at 1, `offset` at 9, `len` at 17 and the
+checksum at 25, each field little endian, 29 bytes in all. -/
 def encode (p : Pointer) : List Nat :=
-  -- The five fields, in the order the real body writes them.
-  [pointerVersion, p.file, p.offset, p.len, checksumOf p]
+  -- The version byte, then the three fields, the checksum last.
+  pointerVersion :: (leBytes fieldWidth p.file ++ (leBytes fieldWidth p.offset ++
+    (leBytes fieldWidth p.len ++ leBytes sumWidth (checksumOf p))))
 
-/-- Read a pointer back out of a body. A body of the wrong width is an error,
-which is `BlobPointer::decode` returning `None`. -/
-def decode : List Nat → Option Pointer
-  -- A body of exactly the five fields reads back as a pointer.
-  | [_version, file, offset, len, _sum] => some ⟨file, offset, len⟩
-  -- A body of any other width is not a pointer at all.
-  | _ => none
+/-- Read a pointer out of a body (`BlobPointer::decode`): the version byte,
+then the three fields at their offsets, then the checksum over them, and
+nothing after. Anything else is `none`, so a damaged body is refused rather
+than read as some other pointer. -/
+def decode (body : List Nat) : Option Pointer :=
+  -- A body is the version byte and everything after it.
+  match body with
+  -- The version byte must be the one this build writes,
+  | v :: rest =>
+    -- only the version this build writes names a pointer,
+    if v = pointerVersion then
+      -- then the file number comes off the front of the rest,
+      (takeField fieldWidth rest).bind fun file =>
+      -- then the offset, at byte 9,
+      (takeField fieldWidth file.2).bind fun offset =>
+      -- then the length, at byte 17,
+      (takeField fieldWidth offset.2).bind fun len =>
+      -- then the checksum, at byte 25,
+      (takeField sumWidth len.2).bind fun sum =>
+        -- which must cover the three fields with no byte left in the body.
+        if sum.2 = [] ∧ sum.1 = checksumOf ⟨file.1, offset.1, len.1⟩ then
+          -- So the three numbers are the pointer.
+          some ⟨file.1, offset.1, len.1⟩
+        -- and otherwise the body is no pointer at all.
+        else none
+    -- and a body that names another format version is no pointer.
+    else none
+  -- An empty body names no pointer at all.
+  | [] => none
 
-/-- **A pointer written and read back is the same pointer.** The body has
-exactly five numbers, so writing always lands on the shape reading expects,
-and the three numbers reading takes out are the ones writing put in. -/
-theorem pointer_round_trips (p : Pointer) : decode (encode p) = some p := by
-  -- Writing gives the five-number body and reading takes its middle three back.
-  rfl
+/-- **A number taken modulo `m * n` is its low part modulo `m` plus what is
+left modulo `n`, scaled back up.** This is the arithmetic that reading a
+byte run one byte at a time rests on. -/
+theorem mod_mul_decomp (m n v : Nat)
+    -- Both widths are more than nothing,
+    (hm : 0 < m) (hn : 0 < n) :
+    -- so the whole is the low part plus the rest, scaled.
+    v % (m * n) = v % m + m * (v / m % n) := by
+  -- `v` is its quotient times `m` plus its low part.
+  have hv : m * (v / m) + v % m = v := Nat.div_add_mod v m
+  -- The quotient is its own quotient times `n` plus its low part.
+  have hq : n * (v / m / n) + v / m % n = v / m := Nat.div_add_mod (v / m) n
+  -- So the quotient times `m` is a multiple of `m * n` plus the scaled low part.
+  have h1 : m * (v / m) = (m * n) * (v / m / n) + m * (v / m % n) := by
+    -- Hand the quotient its two parts,
+    calc m * (v / m) = m * (n * (v / m / n) + v / m % n) := by rw [hq]
+      -- multiply the sum out,
+      _ = m * (n * (v / m / n)) + m * (v / m % n) := Nat.mul_add _ _ _
+      -- and group the two widths together.
+      _ = (m * n) * (v / m / n) + m * (v / m % n) := by rw [Nat.mul_assoc]
+  -- So `v` is a multiple of `m * n` plus a remainder.
+  have hdecomp : v = v % m + m * (v / m % n) + (m * n) * (v / m / n) := by
+    -- `v` is that quotient times `m` plus its low part,
+    calc v = m * (v / m) + v % m := by rw [hv]
+      -- and the quotient times `m` is the multiple plus the scaled low part.
+      _ = (m * n) * (v / m / n) + m * (v / m % n) + v % m := by rw [h1]
+      -- Adding the three terms up is the sum.
+      _ = v % m + m * (v / m % n) + (m * n) * (v / m / n) := by omega
+  -- The remainder is below `m * n`.
+  have hlt : v % m + m * (v / m % n) < m * n := by
+    -- The low part of `v` is under `m`,
+    have hr : v % m < m := Nat.mod_lt v hm
+    -- One more than the low part of the quotient is at most the second modulus,
+    have hstep : v / m % n + 1 ≤ n := by
+      -- because the low part of the quotient is under that modulus.
+      have := Nat.mod_lt (v / m) hn
+      -- So one more of it is at most the modulus.
+      omega
+    -- so `m` times it is at most `m * n`,
+    have h4 : m * (v / m % n + 1) ≤ m * n := Nat.mul_le_mul_left m hstep
+    -- and multiplying that out gives those same two terms.
+    rw [Nat.mul_add, Nat.mul_one] at h4
+    -- So the low part of `v` plus the scaled one is under `m * n`.
+    omega
+  -- The modulus leaves the remainder when the multiple of `m * n` goes,
+  have hstep : v % (m * n) = (v % m + m * (v / m % n) + (m * n) * (v / m / n)) % (m * n) :=
+    -- which is just the decomposition again inside the modulus.
+    congrArg (fun x => x % (m * n)) hdecomp
+  -- and dropping that multiple,
+  rw [hstep, Nat.add_mul_mod_self_left]
+  -- a remainder already below the modulus comes back unchanged.
+  exact Nat.mod_eq_of_lt hlt
 
-/-- **A decoded pointer's file number is the one that went in.** Reading the
-body back hands over the file number the writer was given. -/
-theorem file_round_trip (p : Pointer) :
-    -- The decoded pointer's file number is the one written.
+/-- **A run of `w` bytes reads back as the number written into it**, within
+the `w` bytes it has, leaving the bytes after it untouched. -/
+theorem takeField_leBytes (w v : Nat) (rest : List Nat) :
+    -- Reading `w` bytes off the written run gives `v` within those bytes.
+    takeField w (leBytes w v ++ rest) = some (v % 256 ^ w, rest) := by
+  -- By induction on the width of the run.
+  induction w generalizing v rest with
+  -- No bytes: the run is empty and nothing is read.
+  | zero => simp [takeField, leBytes, Nat.mod_one]
+  -- One byte more: the low byte, then a run one byte narrower.
+  | succ w ih =>
+    -- What is read is the low part of `v` plus the rest scaled up,
+    have hsplit : 256 ^ (w + 1) = 256 * 256 ^ w := by
+      -- A power one higher is 256 times the one below it.
+      rw [Nat.pow_succ, Nat.mul_comm]
+    -- which is `v` within one byte more than the narrower run is.
+    rw [hsplit, mod_mul_decomp 256 (256 ^ w) v (by decide) (Nat.pow_pos (by decide))]
+    -- So the low byte and the bytes of the quotient are the run.
+    simp [leBytes, takeField, ih (v / 256) rest]
+
+/-- **A written pointer's body is 29 bytes long**, whatever the pointer:
+`BLOB_POINTER_LEN`, one version byte, three fields of eight and a checksum
+of four. -/
+theorem encode_length (p : Pointer) :
+    -- The body holds exactly that many bytes.
+    (encode p).length = 29 := by
+  -- Each run has exactly the width it was asked for.
+  have hlen : ∀ (w v : Nat), (leBytes w v).length = w := by
+    -- Each byte written adds one to the length.
+    intro w
+    -- By induction on the width,
+    induction w with
+    -- no bytes written are no bytes long,
+    | zero => intro v; rfl
+    -- and one byte more writes one byte more.
+    | succ w ih => intro v; simp [leBytes, ih]
+  -- Count the byte, the three fields and the checksum.
+  simp [encode, fieldWidth, sumWidth, hlen]
+
+/-- **A pointer written and read back is the same pointer.** The three
+numbers are read off the bytes at offsets 1, 9 and 17, as 64-bit little
+endian fields, so each is the number that went in and no field is truncated
+on the way. -/
+theorem pointer_round_trips (p : Pointer)
+    -- The file number fits the eight bytes it is written into,
+    (hfile : p.file ≤ maxU64)
+    -- the offset fits its eight,
+    (hoffset : p.offset ≤ maxU64)
+    -- and the length fits its eight.
+    (hlen : p.len ≤ maxU64) :
+    -- So the body reads back as the pointer written.
+    decode (encode p) = some p := by
+  -- Eight bytes hold 64 bits, so any field under `maxU64` survives them.
+  have hf : p.file % 256 ^ fieldWidth = p.file := by
+    -- A number under the modulus comes back unchanged.
+    apply Nat.mod_eq_of_lt
+    -- `256 ^ 8` is one past the largest field value.
+    have hw : 256 ^ fieldWidth = maxU64 + 1 := by decide
+    -- Which is what the bound says the field is under.
+    rw [hw]; omega
+  -- The same for the offset.
+  have ho : p.offset % 256 ^ fieldWidth = p.offset := by
+    -- A number under the modulus comes back unchanged.
+    apply Nat.mod_eq_of_lt
+    -- `256 ^ 8` is one past the largest field value.
+    have hw : 256 ^ fieldWidth = maxU64 + 1 := by decide
+    -- Which is what the bound says the field is under.
+    rw [hw]; omega
+  -- The same for the length.
+  have hl : p.len % 256 ^ fieldWidth = p.len := by
+    -- A number under the modulus comes back unchanged.
+    apply Nat.mod_eq_of_lt
+    -- `256 ^ 8` is one past the largest field value.
+    have hw : 256 ^ fieldWidth = maxU64 + 1 := by decide
+    -- Which is what the bound says the field is under.
+    rw [hw]; omega
+  -- The checksum is under its four bytes by construction.
+  have hsum : checksumOf p % 256 ^ sumWidth = checksumOf p := by
+    -- A number under the modulus comes back unchanged.
+    apply Nat.mod_eq_of_lt
+    -- Four bytes hold 2^32,
+    have hw : 256 ^ sumWidth = 2 ^ 32 := by decide
+    -- and the checksum is taken within exactly that.
+    rw [hw]
+    -- and the checksum is under it.
+    exact Nat.mod_lt _ (by decide)
+  -- Reading the body takes the file number off the front of the written run,
+  have hf1 : takeField fieldWidth
+      -- the written run of the file number and the three runs after it,
+      (leBytes fieldWidth p.file ++ (leBytes fieldWidth p.offset ++
+        (leBytes fieldWidth p.len ++ leBytes sumWidth (checksumOf p))))
+      = some (p.file, leBytes fieldWidth p.offset ++ (leBytes fieldWidth p.len ++
+        leBytes sumWidth (checksumOf p))) := by
+    -- which is the run lemma, with the field within its eight bytes.
+    rw [takeField_leBytes fieldWidth p.file _, hf]
+  -- then the offset,
+  have ho1 : takeField fieldWidth (leBytes fieldWidth p.offset ++
+      (leBytes fieldWidth p.len ++ leBytes sumWidth (checksumOf p)))
+      = some (p.offset, leBytes fieldWidth p.len ++ leBytes sumWidth (checksumOf p)) := by
+    -- which is the run lemma again.
+    rw [takeField_leBytes fieldWidth p.offset _, ho]
+  -- then the length,
+  have hl1 : takeField fieldWidth (leBytes fieldWidth p.len ++ leBytes sumWidth (checksumOf p))
+      = some (p.len, leBytes sumWidth (checksumOf p)) := by
+    -- which is the run lemma once more.
+    rw [takeField_leBytes fieldWidth p.len _, hl]
+  -- and finally the checksum, with no byte left over.
+  have hs1 : takeField sumWidth (leBytes sumWidth (checksumOf p)) = some (checksumOf p, []) := by
+    -- which is the run lemma on the last four bytes.
+    simpa [hsum] using takeField_leBytes sumWidth (checksumOf p) []
+  -- The body is the version byte and the written run,
+  rw [encode]
+  -- the version byte is the one decode reads,
+  rw [decode]
+  -- so the version test passes,
+  simp only [↓reduceIte]
+  -- and the four runs come off at offsets 1, 9, 17 and 25 in that order.
+  simp only [hf1, ho1, hl1, hs1, Option.bind_some]
+  -- The checksum agrees and nothing is left over, so the pointer read back is
+  -- the pointer written.
+  simp
+
+/-- **A decoded pointer's file number is the one that went in.** -/
+theorem file_round_trip (p : Pointer)
+    -- The fields fit the eight bytes each is written into.
+    (hfile : p.file ≤ maxU64) (hoffset : p.offset ≤ maxU64) (hlen : p.len ≤ maxU64) :
+    -- So the file number read back is the one written.
     (decode (encode p)).map Pointer.file = some p.file := by
   -- `decode` of a written body is `some p`, so the map is `some p.file`.
-  simp [pointer_round_trips]
+  simp [pointer_round_trips p hfile hoffset hlen]
 
 /-- **A decoded pointer's offset is the one that went in.** -/
-theorem offset_round_trip (p : Pointer) :
-    -- The decoded pointer's offset is the one written.
+theorem offset_round_trip (p : Pointer)
+    -- The fields fit the eight bytes each is written into.
+    (hfile : p.file ≤ maxU64) (hoffset : p.offset ≤ maxU64) (hlen : p.len ≤ maxU64) :
+    -- So the offset read back is the one written.
     (decode (encode p)).map Pointer.offset = some p.offset := by
   -- `decode` of a written body is `some p`, so the map is `some p.offset`.
-  simp [pointer_round_trips]
+  simp [pointer_round_trips p hfile hoffset hlen]
 
 /-- **A decoded pointer's length is the one that went in.** -/
-theorem len_round_trip (p : Pointer) :
-    -- The decoded pointer's length is the one written.
+theorem len_round_trip (p : Pointer)
+    -- The fields fit the eight bytes each is written into.
+    (hfile : p.file ≤ maxU64) (hoffset : p.offset ≤ maxU64) (hlen : p.len ≤ maxU64) :
+    -- So the length read back is the one written.
     (decode (encode p)).map Pointer.len = some p.len := by
   -- `decode` of a written body is `some p`, so the map is `some p.len`.
-  simp [pointer_round_trips]
+  simp [pointer_round_trips p hfile hoffset hlen]
 
-/-- **The body always has the five fields.** A pointer never writes a body of
-any other width, which is what makes a width test exact. -/
-theorem encode_length (p : Pointer) :
-    -- The written body holds five numbers.
-    (encode p).length = 5 := by
-  -- The body is that list literal, whose length is five.
-  rfl
+/-- **A file number past 32 bits round-trips.** A field that kept only four
+of its eight bytes would read 0 back here, which names another blob file. -/
+theorem file_round_trips_past_32_bits :
+    -- The file number of 2^32 reads back as itself.
+    (decode (encode ⟨2 ^ 32, 0, 0⟩)).map Pointer.file = some (2 ^ 32) := by
+  -- It is a pointer whose fields all fit their eight bytes.
+  exact file_round_trip ⟨2 ^ 32, 0, 0⟩ (by decide) (by decide) (by decide)
 
 /-- **Two pointers with the same body are the same pointer.** Nothing a
 pointer carries is lost on the way out, so no two different pointers write the
 same bytes and a reader cannot be handed the wrong one. -/
 theorem encode_injective {p q : Pointer}
-    -- The two pointers wrote the same body.
-    (h : encode p = encode q) : p = q := by
+    -- The two pointers wrote the same body,
+    (h : encode p = encode q)
+    -- and both fit the widths their fields are written into.
+    (hf : p.file ≤ maxU64) (ho : p.offset ≤ maxU64) (hl : p.len ≤ maxU64)
+    -- and so do `q`'s.
+    (gf : q.file ≤ maxU64) (go : q.offset ≤ maxU64) (gl : q.len ≤ maxU64) :
+    -- so they are the same pointer.
+    p = q := by
   -- Reading `p`'s written body back gives `p`,
-  have hp : decode (encode p) = some p := pointer_round_trips p
+  have hp : decode (encode p) = some p := pointer_round_trips p hf ho hl
   -- and the two bodies are the same one, so reading it as `p` gives `q`,
   rw [h] at hp
   -- and reading `q`'s written body gives `q`.
-  have hq : decode (encode q) = some q := pointer_round_trips q
+  have hq : decode (encode q) = some q := pointer_round_trips q gf go gl
   -- Substituting that in turns the hypothesis into `q = p`.
   rw [hq] at hp
   -- Two `some`s that are equal carry equal pointers, which is the claim.
@@ -544,10 +797,6 @@ moves its offset to the end the record is given. The two lemmas
 
 /-- Bytes of a record header before its key: `RECORD_HEADER_LEN`, 16. -/
 def recordHeaderLen : Nat := 16
-
-/-- The largest number a `u64` holds, which is the bound the real sum is
-checked against. Here it is a plain bound, because a `Nat` never wraps. -/
-def maxU64 : Nat := 2 ^ 64 - 1
 
 /-- The two lengths a record header declares, and the only numbers `end`
 reads: `BlobRecordHeader`'s `key_len` and `value_len`. -/

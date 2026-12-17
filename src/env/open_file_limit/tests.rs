@@ -206,7 +206,9 @@ fn files_that_are_not_managed_pass_through_unmanaged() {
 
 /// A blob file is the other file a version holds a reader for, so the bound
 /// covers it too: a database with more blob files than slots reopens them on
-/// read rather than holding one descriptor apiece.
+/// read rather than holding one descriptor apiece. The count sits at the
+/// limit after the opens and during every read: a blob file that stopped
+/// being managed would leave the six readers readable with the count at zero.
 #[test]
 fn blob_files_are_counted_and_reopened_like_tables() {
     let dir = tempfile::tempdir().unwrap();
@@ -219,12 +221,12 @@ fn blob_files_are_counted_and_reopened_like_tables() {
         .collect();
     let env = OpenFileLimit::new(std_env(), 2);
     let files: Vec<_> = paths.iter().map(|p| env.open_read(p).unwrap()).collect();
-    assert!(env.open_count() <= 2, "{} open", env.open_count());
+    assert_eq!(env.open_count(), 2, "blob files are managed by the bound");
 
     for _ in 0..2 {
         for (i, file) in files.iter().enumerate() {
             assert_eq!(read_all(&**file), contents(i));
-            assert!(env.open_count() <= 2, "{} open", env.open_count());
+            assert_eq!(env.open_count(), 2, "a read reopens into the slots");
         }
     }
     drop(files);

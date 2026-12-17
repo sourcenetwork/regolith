@@ -66,3 +66,70 @@ fn a_flush_names_its_blob_file_before_the_table_that_points_into_it() {
         "the manifest names a blob file the flush did not write"
     );
 }
+
+/// A manifest rewrite rebuilds the image from the live version, so it must
+/// carry the blob files that version names: the open-time sweep judges a
+/// blob file by the version replay builds, and a rewrite that dropped the
+/// `AddBlobFile` records makes every separated value's file look
+/// unreferenced and it is unlinked.
+#[test]
+fn a_manifest_rewrite_keeps_the_blob_files_the_tables_point_into() {
+    let dir = tempfile::tempdir().unwrap();
+    let options = crate::Options::default()
+        .max_background_compactions(0)
+        .value_separation(true)
+        .value_separation_threshold(64);
+    let db = Db::open(dir.path(), options.clone()).unwrap();
+    let body = vec![7u8; 512];
+    db.put(b"k", &body).unwrap();
+    db.flush().unwrap();
+    let named: Vec<u64> = db
+        .engine()
+        .versions
+        .current()
+        .blob_files
+        .iter()
+        .map(|file| file.file_number())
+        .collect();
+    assert_eq!(named.len(), 1, "the flush named {named:?}");
+    let blobs = dir.path().join("blobs");
+    let path = blobs.join(crate::engine::blob::blob_filename(named[0]));
+    assert!(path.exists(), "the flush wrote no blob file");
+
+    // Rewrite the manifest, as a flush past the threshold does.
+    db.engine()
+        .versions
+        .run(|guard| guard.compact_manifest())
+        .unwrap();
+    let image = std::fs::read(dir.path().join("MANIFEST")).unwrap();
+    let mut offset = MANIFEST_STAMP_LEN;
+    let mut rewritten = Vec::new();
+    while let Some(batch) = tail::batch_at(&image, offset) {
+        let mut pos = 0;
+        while let Some(record) = ManifestRecord::decode(batch.records, &mut pos).unwrap() {
+            if let ManifestRecord::AddBlobFile { file_number, .. } = record {
+                rewritten.push(file_number);
+            }
+        }
+        offset = batch.end;
+    }
+    assert_eq!(
+        rewritten, named,
+        "the rewritten manifest does not name the blob files the version does"
+    );
+    drop(db);
+
+    // The reopen sweeps the blob directory against the version replay
+    // built, so a rewrite that lost the file costs the separated value its
+    // bytes.
+    let db = Db::open(dir.path(), options).unwrap();
+    assert!(
+        path.exists(),
+        "the open-time sweep unlinked blob file {} the live table points into",
+        named[0]
+    );
+    assert_eq!(
+        db.get(b"k").unwrap().expect("a flushed key reads back"),
+        body
+    );
+}
