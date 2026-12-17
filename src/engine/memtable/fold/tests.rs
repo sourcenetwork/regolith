@@ -983,3 +983,40 @@ fn readers_folding_one_run_at_once_all_get_the_operands_answer() {
         "the folds the readers left answer as the operands do"
     );
 }
+
+#[test]
+fn the_fold_index_holds_no_fold_past_its_budget() {
+    // Reads make folds and never reach a write's rotation check, so the
+    // budget is what bounds them: folds of many keys recorded with no write
+    // between must stay within it, and a fold past it is not held.
+    const BUDGET: usize = 16 * 1024;
+    let index = super::FoldIndex::new(BUDGET);
+    let fold = |seq: u64| super::Fold {
+        seq,
+        low: 1,
+        kind: VALUE_TYPE_VALUE,
+        bytes: Arc::new(vec![7; 1000]),
+        internal: Arc::new(vec![0; 16]),
+    };
+    let mut held = 0;
+    for i in 0..64u64 {
+        let key = format!("hot{i:04}").into_bytes();
+        let kept = index.record(&key, fold(i + 1));
+        assert_eq!(
+            kept,
+            index.at_or_below(&key, u64::MAX).is_some(),
+            "record must say whether it held the fold"
+        );
+        held += usize::from(kept);
+        assert!(
+            index.bytes() <= BUDGET,
+            "the folds hold {} bytes, past the budget of {BUDGET}",
+            index.bytes()
+        );
+    }
+    assert!(held > 0, "no fold was held");
+    assert!(
+        held < 64,
+        "every fold was held, so the budget was never reached"
+    );
+}
