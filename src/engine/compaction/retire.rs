@@ -254,6 +254,7 @@ mod tests {
         let new = table_with_id(&dir, 3, b"x", b"z");
         version.levels[0] = vec![Arc::clone(&old), Arc::clone(&mid), Arc::clone(&new)];
         version.levels[MAX_LEVELS - 1].push(table_with_id(&dir, 4, b"q", b"r"));
+        version.rebuild_plan();
         let merged = set(&[
             (b"a", b"b", 10),
             (b"k", b"l", 10),

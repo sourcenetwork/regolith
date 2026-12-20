@@ -58,6 +58,7 @@ fn ids(files: &[Arc<LiveSst>]) -> Vec<u64> {
 fn version_with(level: usize, files: Vec<Arc<LiveSst>>) -> Version {
     let mut version = Version::new();
     version.levels[level] = files;
+    version.rebuild_plan();
     version
 }
 

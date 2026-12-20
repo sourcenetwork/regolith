@@ -86,6 +86,10 @@ What is proved, in plain words:
    keeps the sources ordered and changes no read;
    `merge_gapped_breaks_reads` is the RED case (defect E38) of a merge that
    leaves out a file lying between the files it takes.
+11. `plan_sorted` and `plan_read_eq`: a level's cached read plan (its tables
+   with the tombstone-only ones dropped, as `Version::plan` in
+   src/engine/manifest.rs computes once per version) is still a sorted level
+   and reads what the whole level reads.
 
 How to read the Lean: `def` defines a function or a property, `theorem`
 states a fact and its proof follows `:= by`. Lines starting with `--` are
@@ -2389,6 +2393,68 @@ theorem level_read_bsearch {T : List Table} (hT : SortedLevel T) (k snap : Nat) 
         simp only at this
         -- but it starts above k: arithmetic says no.
         omega).symm
+
+/-- `readPlan T`: the tables a level's iterator reads for point
+entries: `T` with the tables holding no versions left out (`Version::plan`
+in src/engine/manifest.rs drops `meta.num_entries = 0` tables; they still
+contribute their range tombstones, which the cached tombstone set holds). -/
+def readPlan (T : List Table) : List Table :=
+  -- Keep the tables whose source holds at least one version.
+  T.filter (fun t => !t.src.isEmpty)
+
+/-- The read plan of a sorted level is itself a sorted level: dropping
+tables keeps the range rule and the pairwise order. -/
+theorem plan_sorted {T : List Table} (hT : SortedLevel T) :
+    -- The statement: the read plan of `T` is a sorted level.
+    SortedLevel (readPlan T) := by
+  -- Take the two parts of "sorted level".
+  obtain ⟨hrange, hpair⟩ := hT
+  -- A table of the plan is a table of the level...
+  have hmem : ∀ t ∈ readPlan T, t ∈ T := fun t ht =>
+    -- ...by the filter's membership lemma.
+    (List.mem_filter.mp ht).1
+  -- So the range rule still holds,...
+  refine ⟨fun t ht => hrange t (hmem t ht), ?_⟩
+  -- and the pairwise order is preserved by filtering.
+  exact hpair.filter (fun t => !t.src.isEmpty)
+
+/-- Dropping the empty-source tables changes no read: a source holding no
+version answers nothing, so the read skips it either way. -/
+theorem plan_read_eq (T : List Table) (k snap : Nat) :
+    -- The statement: reading the plan's sources answers what reading all of them does.
+    read ((readPlan T).map Table.src) k snap = read (T.map Table.src) k snap := by
+  -- Induction on the level.
+  induction T with
+  -- No tables: both sides are empty.
+  | nil => rfl
+  -- First table `t`, then `rest`:
+  | cons t rest ih =>
+    -- Split on whether `t` holds any version.
+    by_cases h : t.src.isEmpty
+    -- It holds none: a source with no version answers nothing, so the read moves on;
+    ·
+      -- name `t.src` as the empty source,
+      have ht : t.src = [] := List.isEmpty_iff.mp h
+      -- the empty-source table drops out of the plan,
+      have hplan : readPlan (t :: rest) = readPlan rest := by
+        simp [readPlan, ht]
+      rw [hplan]
+      -- and a read over no source is a read over the rest.
+      simpa [List.map_cons, ht, read, newestIn] using ih
+    -- It holds some: it is kept, and both sides start with the same source.
+    ·
+      -- name the kept head of the filtered list,
+      have hp : t.src.isEmpty = false := by simpa using h
+      have hcons :
+          (t :: rest).filter (fun t => !List.isEmpty t.src) = t :: readPlan rest := by
+        simp [readPlan, hp]
+      -- then both sides begin with `t.src` and continue with the plan's read,
+      rw [readPlan, hcons, List.map_cons, List.map_cons]
+      simp only [read]
+      -- which by induction answers the same as the rest of the level.
+      cases newestIn t.src k snap with
+      | some v => rfl
+      | none => exact ih
 
 -- The end of this file's names.
 end Regolith.LsmOrder

@@ -284,11 +284,13 @@ VARIABLES
   imm,
   \* The L0 files, newest first, each a set of versions. L0 files may overlap each other in keys
   \* (Version::levels[0], src/engine/manifest.rs; the engine stores them oldest first and reads from
-  \* the back).
+  \* the back). Version::plan caches a read copy of this level, mirroring the list.
   l0,
   \* The deeper levels: lv[j] is level j's tables in key order, each a record [v |-> its versions,
   \* lo |-> its least key, hi |-> its greatest key], where lo and hi are the range the manifest
-  \* records for the table (SsTableMeta::smallest_key and largest_key).
+  \* records for the table (SsTableMeta::smallest_key and largest_key). Version::plan caches a
+  \* read copy of each level, mirroring these lists in the same order with tombstone-only tables
+  \* left out.
   lv,
   \* Whether the open that deals with overlapping levels has run. FALSE only while a legacy (0.1.x)
   \* database is being built.

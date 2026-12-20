@@ -72,7 +72,7 @@ use super::manifest::Version;
 use super::memtable::MemTable;
 use super::merge_call::apply_merge;
 use super::prefix_call::PrefixProbe;
-use super::range_tombstone::{RangeTombstone, RangeTombstoneSet};
+use super::range_tombstone::RangeTombstoneSet;
 use super::sstable::{LiveSst, SsTableBlockCursor, SsTableReader};
 use crate::DbSlice;
 use crate::options::MergeOperator;
@@ -798,7 +798,7 @@ impl SsTableLevelIter {
 /// time, skipping RT-only files whose metadata can overlap point files at
 /// range boundaries.
 struct LevelConcatIter {
-    files: Vec<Arc<LiveSst>>,
+    files: Arc<[Arc<LiveSst>]>,
     cache: Arc<BlockCache>,
     file_idx: usize,
     current: Option<SsTableLevelIter>,
@@ -806,7 +806,7 @@ struct LevelConcatIter {
 }
 
 impl LevelConcatIter {
-    fn new(files: Vec<Arc<LiveSst>>, cache: Arc<BlockCache>, span_cap: u64) -> Self {
+    fn new(files: Arc<[Arc<LiveSst>]>, cache: Arc<BlockCache>, span_cap: u64) -> Self {
         Self {
             files,
             cache,
@@ -1194,7 +1194,7 @@ pub(crate) struct RegolithIterator {
     /// Snapshot of every range tombstone the iterator must honor, indexed
     /// once at construction so per-key visibility checks do not re-lock
     /// memtables or scan unrelated ranges.
-    range_tombstones: RangeTombstoneSet,
+    range_tombstones: Arc<RangeTombstoneSet>,
     /// Pinning handle - keeping this alive guarantees compaction cannot
     /// drop SSTable metadata out from under us. The SsTableReaders owned
     /// by the level iterators similarly keep file handles live.
@@ -1312,7 +1312,6 @@ impl RegolithIterator {
         merge_operator: Option<Arc<dyn MergeOperator>>,
     ) -> Self {
         let mut levels: Vec<LevelIter> = Vec::new();
-        let mut range_tombstones: Vec<RangeTombstone> = Vec::new();
 
         // Split the readahead budget before building anything. L0 gets one
         // iterator per file and every level below it gets one, so a fixed
@@ -1325,15 +1324,25 @@ impl RegolithIterator {
             version.levels[0].len() + version.levels[1..].iter().filter(|l| !l.is_empty()).count();
         let span_cap = SCAN_SPAN_MAX / (sstable_sources.max(1) as u64);
 
-        range_tombstones.extend(active.clone_range_tombstones());
+        let memtable_has_tombstones =
+            active.has_range_tombstones() || frozen.iter().any(|mt| mt.has_range_tombstones());
+        let range_tombstones = if memtable_has_tombstones {
+            let mut all = version.sst_tombstones.as_slice().to_vec();
+            all.extend(active.clone_range_tombstones());
+            for mt in frozen.iter().rev() {
+                all.extend(mt.clone_range_tombstones());
+            }
+            Arc::new(RangeTombstoneSet::from_vec(all))
+        } else {
+            Arc::clone(&version.sst_tombstones)
+        };
+
         levels.push(LevelIter::Memtable(MemtableLevelIter::new(active)));
         for mt in frozen.iter().rev() {
-            range_tombstones.extend(mt.clone_range_tombstones());
             levels.push(LevelIter::Memtable(MemtableLevelIter::new(Arc::clone(mt))));
         }
         // L0: newest first.
         for file in version.levels[0].iter().rev() {
-            range_tombstones.extend(file.reader.range_tombstones().iter().cloned());
             levels.push(LevelIter::SsTable(SsTableLevelIter::new(
                 Arc::clone(&file.reader),
                 Arc::clone(&cache),
@@ -1342,35 +1351,23 @@ impl RegolithIterator {
         }
         // L1+: one concatenation iterator per level rather than one
         // LevelIter per file, which `LevelConcatIter` may do only because
-        // the files it is handed are sorted and non-overlapping.
+        // the files it is handed are sorted and non-overlapping. The plan
+        // is built in the Version, so it is already filtered and sorted:
         //
         // Compaction also emits range-tombstone-only files, whose key
         // range is the tombstone's and so can end on the first key of the
         // data file after it: the two overlap at that boundary key. They
-        // carry zero point entries, and their tombstones are collected
-        // below for every file in the level regardless, so they are
-        // dropped from the concat list: leaving one in place lets
-        // `seek_for_prev` bisect onto an empty file and report "no key <=
-        // target" while a live key sits in the data file that sorts after
-        // it.
-        for files in version.levels.iter().skip(1) {
+        // carry zero point entries and are not in the plan (their
+        // tombstones are in the cached set), so they are dropped from the
+        // concat list: leaving one in place lets `seek_for_prev` bisect
+        // onto an empty file and report "no key <= target" while a live
+        // key sits in the data file that sorts after it.
+        for files in version.plan.iter().skip(1) {
             if files.is_empty() {
                 continue;
             }
-            for file in files {
-                range_tombstones.extend(file.reader.range_tombstones().iter().cloned());
-            }
-            let mut sorted: Vec<Arc<LiveSst>> = files
-                .iter()
-                .filter(|f| f.meta.num_entries > 0)
-                .map(Arc::clone)
-                .collect();
-            if sorted.is_empty() {
-                continue;
-            }
-            sorted.sort_by(|a, b| a.meta.smallest_key.cmp(&b.meta.smallest_key));
             levels.push(LevelIter::LevelConcat(LevelConcatIter::new(
-                sorted,
+                Arc::clone(files),
                 Arc::clone(&cache),
                 span_cap,
             )));
@@ -1385,7 +1382,7 @@ impl RegolithIterator {
             curr_user_key: Vec::new(),
             reverse_curr: None,
             merge_result: None,
-            range_tombstones: RangeTombstoneSet::from_vec(range_tombstones),
+            range_tombstones,
             _version: version,
             error: None,
             terminal_error: false,
