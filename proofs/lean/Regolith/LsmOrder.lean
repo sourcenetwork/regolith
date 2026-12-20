@@ -2437,7 +2437,9 @@ theorem plan_read_eq (T : List Table) (k snap : Nat) :
       have ht : t.src = [] := List.isEmpty_iff.mp h
       -- the empty-source table drops out of the plan,
       have hplan : readPlan (t :: rest) = readPlan rest := by
+        -- the filter drops a table whose source is the empty list,
         simp [readPlan, ht]
+      -- so the plan's read is the read of the rest's plan,
       rw [hplan]
       -- and a read over no source is a read over the rest.
       simpa [List.map_cons, ht, read, newestIn] using ih
@@ -2445,15 +2447,21 @@ theorem plan_read_eq (T : List Table) (k snap : Nat) :
     ·
       -- name the kept head of the filtered list,
       have hp : t.src.isEmpty = false := by simpa using h
+      -- the filter keeps `t` in front of the rest's plan,
       have hcons :
+          -- stated on the filter itself, since `readPlan` unfolds to it:
           (t :: rest).filter (fun t => !List.isEmpty t.src) = t :: readPlan rest := by
+        -- the filter's test passes for `t`, so it stays.
         simp [readPlan, hp]
       -- then both sides begin with `t.src` and continue with the plan's read,
       rw [readPlan, hcons, List.map_cons, List.map_cons]
+      -- unfold one step of the read on both sides,
       simp only [read]
       -- which by induction answers the same as the rest of the level.
       cases newestIn t.src k snap with
+      -- `t.src` answers: both sides return that answer,
       | some v => rfl
+      -- `t.src` answers nothing: both read on, and the rest agrees by induction.
       | none => exact ih
 
 -- The end of this file's names.
