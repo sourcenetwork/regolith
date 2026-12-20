@@ -196,13 +196,18 @@ fn main() -> ExitCode {
     for _ in 0..32 {
         one_open(&db);
     }
+    let snap = db.snapshot();
+    let mut it = snap.iter();
     for k in &read_keys {
-        assert!(
-            db.get(k).unwrap().is_some(),
-            "missing {}",
+        it.seek(k);
+        assert_eq!(
+            it.key(),
+            Some(k.as_slice()),
+            "seek did not land on {}",
             String::from_utf8_lossy(k)
         );
     }
+    assert!(it.status().is_ok(), "the iterator reported an error");
 
     let mut samples = Vec::with_capacity(reps);
     for _ in 0..reps {
