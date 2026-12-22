@@ -465,7 +465,24 @@ fn get_of_a_folded_key_is_within_budget() {
 #[test]
 fn iterator_step_over_a_folded_memtable_is_within_budget() {
     let f = fill_folded();
-    // Warm the fold: the first full pass walks every run and records it.
+    let hot: Vec<String> = (0..OPS).step_by(64).map(key_at).collect();
+    // Scans never record folds: only a point read of a long run does. Fold
+    // every hot key before measuring, and check the memtable really holds
+    // folds, so an unfolded cursor cannot pass this test by walking operands.
+    assert_eq!(
+        f.db.get_int_property("regolith.memtable-folds"),
+        Some(0),
+        "the fixture must start with no fold recorded"
+    );
+    for k in &hot {
+        assert!(f.db.get(k.as_bytes()).expect("get").is_some());
+    }
+    let folds = f.db.get_int_property("regolith.memtable-folds").unwrap();
+    assert!(
+        folds >= hot.len() as u64,
+        "only {folds} folds were recorded for {} hot keys",
+        hot.len()
+    );
     let scan = || {
         let mut it = f.db.iter();
         it.seek_to_first();
@@ -483,10 +500,14 @@ fn iterator_step_over_a_folded_memtable_is_within_budget() {
     assert_eq!(keys, OPS as u64);
     let (steps, counts) = measure(scan);
     assert_eq!(steps, OPS as u64);
+    // A served fold is stepped over with no allocation at all; walking the
+    // 20 entries under each hot key instead costs about 0.45 allocs/op, so
+    // the one-alloc budget the plain scan uses would let a broken cursor
+    // pass. Keep this tight enough to require the folded path.
     report(
         "iterator step, memtable, folded hot keys",
         counts,
         steps,
-        1.0,
+        0.01,
     );
 }

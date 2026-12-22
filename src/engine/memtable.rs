@@ -470,6 +470,11 @@ impl MemTable {
         !self.folds.is_empty()
     }
 
+    /// Number of folds this memtable's fold index holds across all keys.
+    pub(crate) fn fold_count(&self) -> usize {
+        self.folds.count()
+    }
+
     /// Whether this memtable holds any range tombstone. One acquire load.
     pub(crate) fn has_range_tombstones(&self) -> bool {
         self.range_tombstones.len() != 0

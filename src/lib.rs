@@ -1574,6 +1574,8 @@ impl Db {
     ///
     /// `regolith.num-uncounted-tables` is the number of tables whose
     /// deletions have not been counted yet (see [`CompactionStyle`]).
+    /// `regolith.memtable-folds` is the number of folds the active
+    /// memtable's fold index holds across all keys.
     pub fn get_int_property(&self, name: &str) -> Option<u64> {
         if let Some(level_str) = name.strip_prefix("regolith.num-files-at-level") {
             let level: usize = level_str.parse().ok()?;
@@ -1586,6 +1588,7 @@ impl Db {
             }
             "regolith.total-sst-files-size" => Some(self.engine.total_sst_size()),
             "regolith.cur-size-active-mem-table" => Some(self.engine.active_memtable_size()),
+            "regolith.memtable-folds" => Some(self.engine.active_memtable_fold_count()),
             "regolith.memtable-reserved-bytes" => Some(self.engine.memtables_reserved_size()),
             "regolith.arena-pool-bytes" => Some(self.engine.arena_pool_size()),
             "regolith.cur-size-all-mem-tables" => {

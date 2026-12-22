@@ -3174,6 +3174,11 @@ impl RegolithEngine {
         self.view.load().active.approximate_size() as u64
     }
 
+    /// Number of folds the active memtable holds across all keys.
+    pub(crate) fn active_memtable_fold_count(&self) -> u64 {
+        self.view.load().active.fold_count() as u64
+    }
+
     /// Bytes every in-memory memtable actually reserved from the global
     /// allocator: the sum of their arena chunk sizes plus the heap their
     /// range tombstones own.
