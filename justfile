@@ -579,6 +579,14 @@ tla:
     check MC_MemTableFold_Red_LowTooHigh              RED INV_Reads
     check MC_MemTableFold_Red_AbovePublished          RED INV_Reads
     check MC_MemTableFold_Red_NoValidation            RED INV_Validation
+    # The iterator's own guards and the fold budget guard: separate scan
+    # model (from filter, sticky plan, served skip) and budget guard, each
+    # RED breaking its named invariant.
+    check MC_MemTableFold_Green_BudgetRefused         GREEN
+    check MC_MemTableFold_Red_From                    RED INV_Scan
+    check MC_MemTableFold_Red_Sticky                  RED INV_Scan
+    check MC_MemTableFold_Red_Served                  RED INV_Scan
+    check MC_MemTableFold_Red_Budget                  RED INV_Budget
     spec=RepeatableRead
     check MC_DefraLevel_Green_Heads                    GREEN
     check MC_DefraLevel_Green_Counters                 GREEN

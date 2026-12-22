@@ -10,8 +10,10 @@
 \* sequence of the lowest entry its bytes hold. A read at or above that
 \* sequence takes the fold and skips the operands under it; a read below sees
 \* them. That is a pure cost bound, so no read and no check may answer
-\* differently from the unfolded memtable: INV_Reads covers every snapshot on
-\* both read paths, INV_Validation every commit check.
+\* differently from the unfolded memtable: INV_Reads covers every snapshot
+\* on the point read, INV_Scan every bounded and unbounded scan, and
+\* INV_Validation every commit check. The fold byte budget is a cost guard
+\* too, and INV_Budget holds it at every state.
 \*
 \* # The actors, and why they are actors
 \*
@@ -29,8 +31,9 @@
 \*   Record   a reader that walked K or more operands records their fold
 \*            (MemTable::fold_long_run), over the key's base or over the
 \*            fold an earlier reader recorded (a chained fold). It does so
-\*            only at a snapshot at or below the published sequence, and
-\*            only when no range tombstone reaches into the run.
+\*            only at a snapshot at or below the published sequence, only
+\*            when no range tombstone reaches into the run, and only when
+\*            its bytes fit the fold budget (FoldBudget::reserve).
 \*   Replay   an open rebuilds the memtable from the log with no fold held
 \*            (rewrite_recovered_memtable_to_wal, replay_logs): a folded key
 \*            folds again on its next read.
@@ -48,24 +51,58 @@
 \* fold a tombstone reaches into (the Tombstone mutant skips that check).
 \*
 \* Correspondence (source lines at this change):
-\* seqs: MemTable::put and MemTable::merge insert; MemTable::delete_range
-\*   appends the range delete (src/engine/memtable.rs).
-\* folds: the index beside the skip list, src/engine/memtable/fold.rs.
-\*   MemTable::fold_long_run records one, FoldIndex::record keeps the newest
-\*   RETAINED, and MemTable::fold_at_or_below applies the tombstone check.
-\* RefRead: the unfolded read, get_with_merge over collect_merge_chain.
-\* ReadPoint: collect_merge_chain, the merge-chain point read.
-\* ReadScan: MemtableLevelIter, the iterator's memtable cursor.
-\* Stale: commit/read_rules.rs, ReadRule::Parts and its touches call.
-\* INV_Reads: src/engine/memtable/fold/tests.rs, the differential tests.
+\* seqs: MemTable::put (src/engine/memtable.rs:230), MemTable::merge
+\*   (src/engine/memtable.rs:243) and MemTable::delete_range
+\*   (src/engine/memtable.rs:449) insert the decided writes.
+\* applied: Ordered::commit_alone and pipeline.rs::settle apply decided
+\*   slots out of order (src/engine/commit/ordered.rs, pipeline.rs);
+\*   Ordered::roll_back rebuilds the memtable and resets `mem_used`
+\*   (src/engine/commit/ordered.rs:759).
+\* folds: FoldIndex in src/engine/memtable/fold.rs. MemTable::fold_long_run
+\*   (src/engine/memtable.rs:328) records one, FoldIndex::record
+\*   (src/engine/memtable/fold.rs:386) keeps RETAINED and charges FoldBudget,
+\*   FoldBudget::reserve (src/engine/memtable/fold.rs:484) and adjust
+\*   (src/engine/memtable/fold.rs:501) cap the fold bytes, and
+\*   MemTable::fold_at_or_below_hidden (src/engine/memtable.rs:296) applies
+\*   the tombstone check via Fold::survives (src/engine/memtable/fold.rs:166).
+\* published: ReadHorizon::publish (src/engine/read_horizon.rs:59), called
+\*   by visible_seq.publish(last) after a settle
+\*   (src/engine/commit/ordered.rs:368, ordered.rs:689, pipeline.rs:921).
+\* dropped: FoldIndex::record's RETAINED trim (src/engine/memtable/fold.rs:431).
+\* Init: RegolithEngine::open (src/engine/mod.rs:682).
+\* Commit: commit/pipeline.rs::decide (pipeline.rs:471) and descriptor.rs.
+\* Apply: Ordered::commit_alone (ordered.rs:302) and pipeline.rs::settle
+\*   (pipeline.rs:724).
+\* Publish: visible_seq.publish (ordered.rs:368, ordered.rs:689,
+\*   pipeline.rs:921) calling ReadHorizon::publish (read_horizon.rs:59).
+\* Record: MemTable::fold_long_run (src/engine/memtable.rs:328) and
+\*   FoldIndex::record (src/engine/memtable/fold.rs:386).
+\* Replay: replay_logs (src/engine/recovery.rs:37) and
+\*   rewrite_recovered_memtable_to_wal (src/engine/recovery.rs:268).
+\* RefRead: RegolithEngine::get_with_merge (src/engine/mod.rs:1935) over
+\*   MemTable::collect_merge_chain (src/engine/memtable/key_walk.rs:79).
+\* ReadPoint: same collect_merge_chain walk.
+\* ReadScan: MemtableLevelIter (src/engine/iterator.rs:270), its fold_of
+\*   (src/engine/iterator.rs:469), step_forward (iterator.rs:509) and
+\*   step_backward (iterator.rs:559) handling the from filter, the sticky
+\*   plan (planned/plan_key), served, and the skip past covered entries.
+\* FoldKind/FoldStale: commit/read_rules.rs:534, ReadRule::Parts and touches.
+\* INV_Reads: every_snapshot_reads_as_the_unfolded_memtable_does
+\*   (src/engine/memtable/fold/tests.rs:256).
+\* INV_Scan: fold_scan_tests (src/engine/iterator.rs:2989) and
+\*   fold_cursor_tests (src/engine/iterator.rs:3342).
+\* INV_Validation: read_rules.rs:379 fold_validation_tests.
+\* INV_Budget: the_fold_index_holds_no_fold_past_its_budget
+\*   (src/engine/memtable/fold/tests.rs:1019).
 EXTENDS Naturals, Sequences, FiniteSets, TLC
 
 \* Bug names the mistake a configuration plants: None, Below, Double, Operand,
-\* Tombstone, LowTooHigh, AbovePublished or NoValidation. K is the operands one
-\* fold covers. Cap bounds the writes decided, so the model stays finite.
-\* OutsideBase is the value an older source holds under a key this memtable
-\* has no base for.
-CONSTANTS Bug, K, Cap, OutsideBase
+\* Tombstone, LowTooHigh, AbovePublished, NoValidation, From, Sticky, Served
+\* or Budget. K is the operands one fold covers. Cap bounds the writes
+\* decided, so the model stays finite. OutsideBase is the value an older
+\* source holds under a key this memtable has no base for. Budget is the
+\* fold byte budget FoldIndex charges against.
+CONSTANTS Bug, K, Cap, OutsideBase, Budget
 
 \* The writes decided so far, oldest first: each with its kind, the bytes it
 \* writes and the parts it touches. A "rt" write is a range delete covering
@@ -98,6 +135,17 @@ Held == {folds[i] : i \in 1..Len(folds)}
 
 \* The sequences of the folds held.
 HeldSeqs == {folds[i].at : i \in 1..Len(folds)}
+
+\* The heap bytes one fold is charged: the length of its folded bytes.
+FoldCharge(f) == Len(f.bytes)
+
+\* Add a list of naturals.
+RECURSIVE SeqSum(_)
+\* Empty list sums to zero.
+SeqSum(xs) == IF Len(xs) = 0 THEN 0 ELSE Head(xs) + SeqSum(Tail(xs))
+
+\* Bytes all held folds are charged against FoldBudget::bytes.
+HeldBytes == SeqSum([i \in 1..Len(folds) |-> FoldCharge(folds[i])])
 
 \* The folds one key keeps, as FoldIndex's RETAINED has it: a dropped fold
 \* only costs a snapshot the operands under it, never an answer.
@@ -251,11 +299,113 @@ ReadPoint(n) ==
   \* The read above already takes the checked fold.
   Read(n)
 
-\* A scan at n: the iterator's memtable cursor, which takes the same checked
-\* fold, so both read paths honour a range delete.
-ReadScan(n) ==
-  \* The same walk, over the same checks.
-  Read(n)
+\* The highest visible sequence a scan from bound `from` at snapshot n reads:
+\* min(from, n), with 0 meaning an unbounded seek.
+ScanUpper(from, n) ==
+  \* Unbounded reads to the snapshot.
+  IF from = 0 THEN n
+  \* A bounded seek reads no newer than its bound.
+  ELSE IF from < n THEN from ELSE n
+
+\* The newest visible put in a scan's window (Hidden(n), upper], or 0.
+ScanPut(upper, n) ==
+  \* The newest put above the visible range delete, at the window's bound.
+  BaseAt(Hidden(n), upper)
+
+\* The visible merge operands in (a, upper], joined oldest first.
+ScanMerges(a, upper) ==
+  \* The point read's operand join at the scan's upper bound.
+  MergesUpTo(a, upper)
+
+\* The value an unfolded scan reading entries up to `upper` at snapshot n
+\* returns: the same walk as RefRead, confined to entries at or below upper.
+RefScanUpper(upper, n) ==
+  \* The newest put inside the window, and the bytes it or the older source
+  \* gives the scan.
+  LET p == ScanPut(upper, n)
+      \* The bytes the scan starts from.
+      head == IF p > 0 THEN seqs[p].val
+              \* A visible range delete hides this and every older entry.
+              ELSE IF Hidden(n) > 0 THEN <<>>
+              \* No base here: the older source supplies it.
+              ELSE <<OutsideBase>>
+  \* The head under the operands above the newest put or tombstone.
+  IN head \o ScanMerges(Max({p, Hidden(n)}), upper)
+
+\* The value an unfolded scan from bound `from` at snapshot n returns.
+RefScan(from, n) ==
+  \* The scan reads only entries at or below its bound, and never past the
+  \* snapshot. Because the model holds one key's run, `from` is the highest
+  \* sequence a seek at or below that internal key can read.
+  RefScanUpper(ScanUpper(from, n), n)
+
+\* The newest visible point entry of a scan window (Hidden(n), upper], or 0.
+NewestScanPoint(upper, n) ==
+  \* The applied point entries inside the window.
+  LET points == {i \in applied : i <= upper /\ i > Hidden(n) /\ seqs[i].kind /= "rt"}
+  \* No point entry means the scan reads the tombstone or older source.
+  IN IF points = {} THEN 0 ELSE Max(points)
+
+\* The fold a scan from upper plans at its first entry: the newest usable
+\* fold at or below the seek bound `upper` (the from filter in fold_of).
+ScanFoldPlan(upper, n) ==
+  \* The usable folds inside the bound.
+  LET usable == Usable(n) \cap 0..upper
+  \* None means the scan walks the operands itself.
+  IN IF usable = {} THEN 0 ELSE Max(usable)
+
+\* The value a scan returns once it has planned the fold at `fold`, walking
+\* entries up to `upper` and serving the fold in place of the entries below it.
+\* The from filter in fold_of is that plan: a fold above the seek bound is
+\* not planned, and the scan walks the operands instead.
+ScanAtFold(fold, upper, n) ==
+  \* The newest put in the window, which may sit above the fold.
+  LET p == ScanPut(upper, n)
+      \* The fold's own bytes.
+      bytes == FoldAt(fold).bytes
+      \* The operands above it inside the scan window.
+      above == ScanMerges(fold, upper)
+  \* A put above the fold ends the scan before the fold is reached.
+  IN IF p > fold THEN seqs[p].val \o ScanMerges(p, upper)
+  \* Otherwise the fold's bytes stand in for the covered entries, with the
+  \* operands above it applied on top of its head.
+     ELSE FoldHead(fold, n) \o bytes \o above
+
+\* A scan of one key at snapshot n from bound `from` (0 unbounded): the
+\* iterator's MemtableLevelIter cursor with its fold guards.
+ReadScan(from, n) ==
+  \* The scan window, its planned fold and the From mutant's unfiltered plan.
+  LET upper == ScanUpper(from, n)
+      \* The fold the scan's from filter permits.
+      planned == ScanFoldPlan(upper, n)
+      \* The From mutant ignores the from filter and may plan a fold above
+      \* the seek bound.
+      plan == IF Bug = "From" THEN TopFold(n) ELSE planned
+  \* The Sticky mutant lets a fold recorded after the first entry was walked
+  \* replace the plan and be served on a later entry, applying the first
+  \* operand twice.
+  IN IF Bug = "Sticky"
+     \* The newest point entry the scan meets first.
+     THEN LET first == NewestScanPoint(upper, n)
+          \* The first entry is a merge operand and also has a usable fold.
+          IN IF first > 0 /\ seqs[first].kind = "merge"
+                \* The fold's sequence is at or below the snapshot.
+                /\ first \in Usable(n)
+             \* The operand at first was already yielded; the late fold is
+             \* then served too, duplicating it.
+             THEN seqs[first].val \o ScanAtFold(first, upper, n)
+             \* No late fold at the first entry: the scan plans normally.
+             ELSE IF planned > 0 THEN ScanAtFold(planned, upper, n)
+                  \* No fold planned: walk the operands.
+                  ELSE RefScan(from, n)
+  \* The Served mutant serves the fold and then reads the covered entries
+     \* again instead of skipping them.
+     ELSE IF Bug = "Served" /\ plan > 0
+     \* The served fold and the entries it already covered below it.
+     THEN ScanAtFold(plan, upper, n) \o RefScanUpper(plan - 1, n)
+  \* Correct scan: serve the planned fold once and skip its covered entries,
+  \* or walk the operands when none is planned.
+     ELSE IF plan > 0 THEN ScanAtFold(plan, upper, n) ELSE RefScan(from, n)
 
 \* The kind of the newest applied point write above sequence floor, or "none".
 RefKind(floor) ==
@@ -436,6 +586,9 @@ Record ==
        \* read time by the same comparison (Red_LowTooHigh is the fold that
        \* claims not to hold the entry the tombstone hides).
        /\ Hidden(n) < RunFold(n).low
+       \* The fold's bytes must fit in the remaining fold budget: the Budget
+       \* mutant records past it, like a reserve that skips its limit check.
+       /\ (HeldBytes + FoldCharge(RunFold(n)) <= Budget \/ Bug = "Budget")
        \* The fold goes in by sequence, as FoldIndex::record sorts it, and
        \* past RETAINED the lowest-sequence folds are dropped.
        /\ LET held == Insert(folds, RunFold(n))
@@ -468,15 +621,29 @@ Next == Commit \/ Apply \/ Publish \/ Record \/ Replay
      \* Or no actor moves.
      \/ UNCHANGED vars
 
-\* Every snapshot, the point read and the scan read as the unfolded memtable
-\* reads the operands the fold covers.
+\* Every snapshot, the point read reads as the unfolded memtable does.
 INV_Reads ==
   \* Every snapshot of the decided history.
   \A n \in 0..Len(seqs) :
     \* The merge-chain point read.
-    /\ ReadPoint(n) = RefRead(n)
-    \* The iterator's memtable cursor.
-    /\ ReadScan(n) = RefRead(n)
+    ReadPoint(n) = RefRead(n)
+
+\* Every snapshot and seek bound, the iterator's memtable cursor reads as the
+\* unfolded scan of the same window does.
+INV_Scan ==
+  \* With no fold held every scan walks the operands, for every bug.
+  HeldSeqs = {} \/
+  \* Every snapshot of the decided history.
+  \A n \in 0..Len(seqs) :
+    \* Every seek bound from unbounded (0) through the snapshot.
+    \A from \in 0..n :
+      \* The scan read equals the unfolded scan read of its window.
+      ReadScan(from, n) = RefScan(from, n)
+
+\* The folds charged against FoldBudget never exceed its budget.
+INV_Budget ==
+  \* The budget guard holds at every reachable state.
+  HeldBytes <= Budget
 
 \* A commit check sees every operand, not the fold over it.
 INV_Validation ==
