@@ -173,8 +173,8 @@ pub mod loom_exports {
     pub use crate::engine::commit::loom_turn_wait as turn_wait;
     pub use crate::engine::commit::loom_write_unit as write_unit;
     pub use crate::engine::loom_model::{
-        arena, families, gate, handoff, io_queue, jobs, park, skiplist, slice, snapshots, step,
-        tombstones, version,
+        arena, families, folds, gate, handoff, io_queue, jobs, park, skiplist, slice, snapshots,
+        step, tombstones, version,
     };
     pub use crate::engine::open_transactions::loom_model as claim_slots;
     pub use crate::env::open_file_limit::loom_model as open_files;

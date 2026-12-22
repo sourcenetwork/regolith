@@ -278,8 +278,8 @@ stress secs="600":
 #
 # | recipe        | models | profile | measured |
 # |---------------|--------|---------|----------|
-# | `loom`        | 16     | release | 21.6s    |
-# | `loom-debug`  | 17     | debug   | 16.0s    |
+# | `loom`        | 21     | release | 21.6s    |
+# | `loom-debug`  | 21     | debug   | 16.0s    |
 # | `loom-all`    | both   | both    | ~38s     |
 #
 # Re-measured on a host at load average 105-140 on 36 threads (a shared,
@@ -287,9 +287,9 @@ stress secs="600":
 # baseline; they are the wall time `cargo test`'s own summary line
 # reported for the test binary, excluding compilation.
 #
-# Both profiles run the same nineteen models: the memtable takes writes
+# Both profiles run the same twenty-one models: the memtable takes writes
 # from any thread, so there is no single-writer guard left for a debug
-# build to trip. Seven of the models are `should_panic` calibrations that
+# build to trip. Eight of the models are `should_panic` calibrations that
 # deliberately get the ordering wrong; they are what make the passes mean
 # anything.
 

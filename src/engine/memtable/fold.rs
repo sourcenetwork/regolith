@@ -115,8 +115,8 @@ use std::sync::Arc;
 use super::super::internal_key::{VALUE_TYPE_MERGE, VALUE_TYPE_VALUE, encode_internal_key};
 use crate::engine::merge_call;
 use crate::options::MergeOperator;
-use crate::portability::{AtomicUsize, Ordering};
 use crate::sync::OnceCell;
+use crate::sync::internal::{AtomicUsize, Ordering};
 
 /// The operands one fold covers, when the caller does not choose.
 ///
@@ -329,9 +329,10 @@ pub(crate) struct FoldIndex {
     /// readers that fold their first keys at once each build a map, one is
     /// published, and neither waits for the other.
     keys: OnceCell<kovan_map::HashMap<Vec<u8>, Arc<KeyFolds>>>,
-    /// The most heap bytes the folds may hold: the memtable's write buffer
-    /// size. See the module docs' Cost section.
-    budget: usize,
+    /// The byte budget the folds are charged against, and the bytes they
+    /// currently hold: the memtable's write buffer size at most. See the
+    /// module docs' Cost section.
+    budget: FoldBudget,
     /// Folds held, across every key. Zero is the fast path of a memtable that
     /// never folded: a read costs one load and no lookup.
     ///
@@ -343,9 +344,6 @@ pub(crate) struct FoldIndex {
     /// takes no ordering with the folds themselves and is
     /// [`Relaxed`](Ordering::Relaxed) in both directions.
     held: AtomicUsize,
-    /// Heap bytes the folds hold, kept as a count so the memtable's own size
-    /// is a load rather than a walk of every folded key.
-    bytes: AtomicUsize,
 }
 
 impl FoldIndex {
@@ -356,9 +354,8 @@ impl FoldIndex {
     pub(crate) fn new(budget: usize) -> Self {
         Self {
             keys: OnceCell::new(),
-            budget,
+            budget: FoldBudget::new(budget),
             held: AtomicUsize::new(0),
-            bytes: AtomicUsize::new(0),
         }
     }
 
@@ -390,7 +387,7 @@ impl FoldIndex {
         // Charged before it is held, with the key's own bytes in case the
         // key is new; what turns out not to be held is given back below.
         let charge = heap_bytes(std::slice::from_ref(&fold)) + key.len() + size_of::<KeyFolds>();
-        if !self.reserve(charge) {
+        if !self.budget.reserve(charge) {
             return false;
         }
         let keys = self
@@ -440,16 +437,54 @@ impl FoldIndex {
             kept = next.iter().any(|held| held.seq == fold.seq);
             next
         });
-        adjust(&self.bytes, landed + key_bytes - charge as isize);
+        self.budget.adjust(landed + key_bytes - charge as isize);
         adjust(&self.held, folds);
         kept
     }
 
+    /// Bytes the folds hold on the heap, for the memtable's own size.
+    pub(crate) fn bytes(&self) -> usize {
+        self.budget.bytes()
+    }
+
+    /// Number of folds held across all keys, as one load.
+    pub(crate) fn count(&self) -> usize {
+        self.held.load(Ordering::Relaxed)
+    }
+}
+
+/// The fold byte budget: the bytes the folds hold, charged before a fold is
+/// built into the index and given back when entries are evicted. The memtable
+/// checks it with one atomic count so reads of many hot keys cannot pile
+/// folds onto a memtable no write rotates.
+///
+/// Under `--cfg loom` its atomics are loom's, so
+/// `src/engine/loom_model/folds.rs` checks that racing reservations never
+/// take the count past the budget and that every admitted fold's bytes are
+/// returned.
+pub(crate) struct FoldBudget {
+    /// The most heap bytes the folds may hold.
+    limit: usize,
+    /// Heap bytes currently charged, kept as a count so the memtable's own
+    /// size is a load rather than a walk of every folded key.
+    bytes: AtomicUsize,
+}
+
+impl FoldBudget {
+    /// A budget whose folds may hold at most `limit` heap bytes, none held
+    /// yet.
+    pub(crate) fn new(limit: usize) -> Self {
+        Self {
+            limit,
+            bytes: AtomicUsize::new(0),
+        }
+    }
+
     /// Take `bytes` of the budget, or nothing when it has no room for them.
-    fn reserve(&self, bytes: usize) -> bool {
+    pub(crate) fn reserve(&self, bytes: usize) -> bool {
         let mut held = self.bytes.load(Ordering::Relaxed);
         loop {
-            let Some(next) = held.checked_add(bytes).filter(|next| *next <= self.budget) else {
+            let Some(next) = held.checked_add(bytes).filter(|next| *next <= self.limit) else {
                 return false;
             };
             match self
@@ -462,31 +497,28 @@ impl FoldIndex {
         }
     }
 
-    /// Bytes the folds hold on the heap, for the memtable's own size.
+    /// Move the charged count by `delta`, never below zero.
+    pub(crate) fn adjust(&self, delta: isize) {
+        adjust(&self.bytes, delta);
+    }
+
+    /// Bytes currently charged.
     pub(crate) fn bytes(&self) -> usize {
         self.bytes.load(Ordering::Relaxed)
     }
 }
 
 /// Move a count by `delta`, never below zero.
-#[cfg(not(loom))]
+///
+/// The saturating subtraction is a compare-and-swap loop rather than
+/// `fetch_update`: it works the same on loom's mock, which has no
+/// `fetch_update`, and on a target without a 64-bit compare-and-swap.
 fn adjust(count: &AtomicUsize, delta: isize) {
     if delta > 0 {
         count.fetch_add(delta as usize, Ordering::Relaxed);
-    } else if delta < 0 {
-        // A count of memory held is an estimate, never a debt.
-        let _ = count.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |held| {
-            Some(held.saturating_sub((-delta) as usize))
-        });
+        return;
     }
-}
-
-#[cfg(loom)]
-fn adjust(count: &AtomicUsize, delta: isize) {
-    // loom's mock has no `fetch_update`: the same saturating move, by
-    // compare-and-swap.
-    if delta > 0 {
-        count.fetch_add(delta as usize, Ordering::Relaxed);
+    if delta == 0 {
         return;
     }
     let mut held = count.load(Ordering::Relaxed);
