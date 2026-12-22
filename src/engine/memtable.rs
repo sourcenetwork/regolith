@@ -253,6 +253,15 @@ impl MemTable {
         self.folds.bytes()
     }
 
+    /// Bytes of the entries this memtable holds, counted as the arena bytes
+    /// handed out (node header, tower, internal key and value, rounded to
+    /// alignment) plus the heap the range tombstones own. Folds are not
+    /// entries and count only through [`MemTable::fold_bytes`], so a caller
+    /// that tracks both never counts the same bytes twice.
+    pub(crate) fn entries_bytes(&self) -> usize {
+        self.list.arena().used_bytes() + self.range_tombstones.bytes()
+    }
+
     /// The newest fold this memtable holds for `user_key` at or below
     /// `snapshot_seq`, if a range tombstone this memtable holds does not
     /// reach into it. See [`Self::fold_at_or_below_hidden`].
@@ -709,7 +718,7 @@ impl MemTable {
     /// memtable's true resident cost only by the unused tail of the
     /// newest chunk; [`MemTable::reserved_size`] is that exact figure.
     pub(crate) fn approximate_size(&self) -> usize {
-        self.list.arena().used_bytes() + self.range_tombstones.bytes() + self.folds.bytes()
+        self.entries_bytes() + self.folds.bytes()
     }
 
     /// Most arena bytes one `(key, value)` entry can add to a memtable.

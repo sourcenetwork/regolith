@@ -655,6 +655,9 @@ pub(crate) struct RegolithEngine {
     /// Steps in a row that found nothing to do while a stop held: past
     /// [`Self::MAX_IDLE_PASSES`] the stop is one no step relieves.
     stall_steps_idle: std::sync::atomic::AtomicUsize,
+    /// Test-only: how many rotation checks this engine's writes ran.
+    #[cfg(test)]
+    rotation_checks: std::sync::atomic::AtomicUsize,
     /// The tables compaction passes are working on, shared with every
     /// background worker and with [`RegolithEngine::run_one_compaction_pass`].
     /// One record for the whole engine is what stops a pass on a caller's
@@ -900,6 +903,8 @@ impl RegolithEngine {
             range_deletes_copied_at_open: copied,
             stall_step_queued: AtomicBool::new(false),
             stall_steps_idle: std::sync::atomic::AtomicUsize::new(0),
+            #[cfg(test)]
+            rotation_checks: std::sync::atomic::AtomicUsize::new(0),
             options,
             pipeline: Some(Pipeline::new(
                 commit::commit_ring_capacity(),
@@ -907,7 +912,7 @@ impl RegolithEngine {
                     next_seq: latest_seq + 1,
                     log: Arc::new(log.with_early_writeback(early)),
                     next_off: log_end,
-                    mem_used: memtable.approximate_size(),
+                    mem_used: memtable.entries_bytes(),
                     memtable,
                     closed: false,
                     epoch: 0,
@@ -1089,6 +1094,8 @@ impl RegolithEngine {
             range_deletes_copied_at_open: copied,
             stall_step_queued: AtomicBool::new(false),
             stall_steps_idle: std::sync::atomic::AtomicUsize::new(0),
+            #[cfg(test)]
+            rotation_checks: std::sync::atomic::AtomicUsize::new(0),
             options,
             pipeline: None,
             flusher,

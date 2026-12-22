@@ -87,13 +87,20 @@ impl Rotation {
 }
 
 impl RegolithEngine {
+    /// Test-only: how many rotation checks this engine's writes ran.
+    #[cfg(test)]
+    pub(crate) fn rotation_checks(&self) -> usize {
+        self.rotation_checks
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     /// Whether the rotation check is due at the turn of `desc`, decided
     /// from `after`: the memtable's counted bytes reached the write buffer
     /// size, and the slot may write.
     pub(super) fn turn_is_due(&self, desc: &Descriptor, after: &After) -> bool {
-        // `mem_used` bounds the entries the applied operations added; the
-        // folds they made are separate buffers it never counted, so they are
-        // added here. A memtable with no fold reads one count and adds zero.
+        // `mem_used` bounds the entries the applied operations added; folds
+        // are separate heap buffers it excludes, so they are added here once.
+        // A memtable with no fold reads one count and adds zero.
         let used = after.mem_used.saturating_add(after.memtable.fold_bytes());
         used >= self.options.write_buffer_size
             && !after.closed
@@ -152,6 +159,9 @@ impl RegolithEngine {
         // Decided once, with the round held: the frozen list only shrinks
         // under a unit, so what the check needs now is all it will need.
         let rotation = self.rotation_due(&state);
+        #[cfg(test)]
+        self.rotation_checks
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let Some(kept) = self.keep(rotation.needs(), help) else {
             return false;
         };
@@ -203,9 +213,13 @@ impl RegolithEngine {
     /// written out first: memory stays within the cap, and the commit path
     /// waits only when the background has fallen a whole memtable behind.
     fn rotation_due(&self, state: &After) -> Rotation {
-        let used = state.memtable.approximate_size();
+        // Entries and folds are measured once each: `mem_used` stores the
+        // entry side alone so `turn_is_due` can add the fold side back
+        // without counting these bytes a second time.
+        let entries = state.memtable.entries_bytes();
+        let used = entries.saturating_add(state.memtable.fold_bytes());
         if used < self.options.write_buffer_size {
-            return Rotation::NotDue(used);
+            return Rotation::NotDue(entries);
         }
         match self.options.max_write_buffer_number.checked_sub(1) {
             Some(0) => Rotation::FlushSealed,
