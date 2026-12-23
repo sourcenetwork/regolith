@@ -577,11 +577,23 @@ impl FoldIndex {
             // Only snapshots below the folds dropped here lose them, and a
             // snapshot that finds none reads the operands and folds them
             // again. A dropped fold's bytes stay charged until the retired
-            // list and every reader holding them let go.
+            // list and every reader holding them let go; a published list
+            // that dropped one is submitted to the reclaimer below.
             let excess = next.len().saturating_sub(RETAINED);
             next.drain(..excess);
             let kept = at >= excess;
-            if entry.folds.compare_and_swap(&held, next).is_ok() {
+            let published = entry.folds.compare_and_swap(&held, next).is_ok();
+            // The retired list may hold an evicted fold's buffer: release
+            // this thread's list guard before asking the reclaimer to place
+            // the batch, so the buffer's budget charge comes back now rather
+            // than whenever this thread next retires something. A fold is
+            // published inside a read, which may hold a read-view guard; the
+            // quiesce path records the flush owed when that guard drops.
+            drop(held);
+            if published {
+                if excess > 0 {
+                    crate::engine::read_view::quiesce();
+                }
                 adjust(&self.held, 1 - excess as isize);
                 if kept {
                     self.tick(Ticker::FoldRecorded);
