@@ -104,15 +104,23 @@
 //! Folds are made by reads, and a read never reaches the rotation check a
 //! write runs, so the count alone would not stop reads of many hot keys
 //! from piling folds onto a memtable no write rotates. A fold is therefore
-//! charged against the memtable's write buffer size before it is held: a
-//! read whose fold would take the folds past it records nothing and reads
-//! the operands, as a memtable without folding does.
+//! charged against the memtable's write buffer size before it is computed
+//! ([`FoldIndex::admit`]): a read whose fold has no room records nothing and
+//! reads the operands, as a memtable without folding does. The charge
+//! belongs to the fold's buffer ([`FoldBuf`]) and is given back when that
+//! buffer is freed, so an evicted fold a retired list or a reader still
+//! holds stays counted until it is really gone.
 
-use std::mem::{size_of, size_of_val};
+use std::mem::size_of;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 
-use super::super::internal_key::{VALUE_TYPE_MERGE, VALUE_TYPE_VALUE, encode_internal_key};
+use kovan_map::HopscotchMap;
+
+use super::super::internal_key::{
+    INTERNAL_KEY_SUFFIX_LEN, VALUE_TYPE_MERGE, VALUE_TYPE_VALUE, encode_internal_key,
+};
+use crate::DbSlice;
 use crate::engine::merge_call;
 use crate::options::MergeOperator;
 use crate::sync::OnceCell;
@@ -144,12 +152,9 @@ pub(crate) struct Fold {
     /// `seq`, and [`VALUE_TYPE_MERGE`] when they hold the operands alone,
     /// which a read applies onto the base an older source holds.
     pub(crate) kind: u8,
-    /// The folded bytes.
-    pub(crate) bytes: Arc<Vec<u8>>,
-    /// The internal key the fold stands at, built once when it is recorded: a
-    /// reader that serves the fold hands this out as its key instead of
-    /// building one per step.
-    pub(crate) internal: Arc<Vec<u8>>,
+    /// The folded bytes and the internal key, one shared buffer, so taking a
+    /// fold costs one reference count.
+    buf: Arc<FoldBuf>,
 }
 
 impl Fold {
@@ -165,6 +170,57 @@ impl Fold {
     /// an entry at a real sequence, so zero always survives.
     pub(crate) fn survives(&self, covered: u64) -> bool {
         covered < self.low
+    }
+
+    /// The folded bytes.
+    pub(crate) fn bytes(&self) -> &[u8] {
+        &self.buf.bytes
+    }
+
+    /// The internal key the fold stands at, built once when it was made.
+    pub(crate) fn internal(&self) -> &[u8] {
+        &self.buf.internal
+    }
+
+    /// The folded bytes as a slice sharing the fold's buffer.
+    pub(crate) fn value_slice(&self) -> DbSlice {
+        DbSlice::from_fold(Arc::clone(&self.buf), false)
+    }
+
+    /// The folded bytes as a slice, handing over this fold's reference.
+    pub(crate) fn into_value_slice(self) -> DbSlice {
+        DbSlice::from_fold(self.buf, false)
+    }
+
+    /// The internal key as a slice sharing the fold's buffer.
+    pub(crate) fn internal_slice(&self) -> DbSlice {
+        DbSlice::from_fold(Arc::clone(&self.buf), true)
+    }
+}
+
+/// The heap a fold owns: its bytes, its internal key, and their charge
+/// against the memtable's fold budget, given back when the buffer is freed.
+pub(crate) struct FoldBuf {
+    bytes: Vec<u8>,
+    internal: Vec<u8>,
+    /// Held for its `Drop`, which returns the bytes to the budget.
+    _charge: Charge,
+}
+
+impl FoldBuf {
+    /// The folded bytes.
+    pub(crate) fn bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+
+    /// The internal key.
+    pub(crate) fn internal(&self) -> &[u8] {
+        &self.internal
+    }
+
+    /// Heap bytes a buffer of `bytes` and `internal` holds.
+    fn size(bytes: usize, internal: usize) -> usize {
+        size_of::<FoldBuf>() + bytes + internal
     }
 }
 
@@ -182,7 +238,7 @@ struct KeyFolds {
 impl KeyFolds {
     fn new() -> Self {
         Self {
-            folds: kovan::Atom::new(Vec::new()),
+            folds: kovan::Atom::new(Vec::with_capacity(RETAINED + 1)),
         }
     }
 
@@ -196,14 +252,11 @@ impl KeyFolds {
     }
 }
 
-/// Heap bytes a key's folds hold: the list holding them, their bytes and
-/// their internal keys.
-fn heap_bytes(folds: &[Fold]) -> usize {
-    size_of_val(folds)
-        + folds
-            .iter()
-            .map(|fold| fold.bytes.len() + fold.internal.len())
-            .sum::<usize>()
+/// Heap bytes one folded key holds besides its folds: its map key, its
+/// [`KeyFolds`] and a full list. Charged once, when the key first folds, and
+/// held until the memtable goes.
+fn key_overhead(key: &[u8]) -> usize {
+    key.len() + size_of::<KeyFolds>() + (RETAINED + 1) * size_of::<Fold>()
 }
 
 /// What a fold's run builds on: the entry a reader's walk stopped at.
@@ -254,7 +307,13 @@ impl Run<'_> {
     /// `prefixed` is the key as the engine stores it, which the operator is
     /// handed without the column family. A declined fold changes nothing: the
     /// operands stay, and the key folds again on a later read.
-    pub(super) fn fold(&self, op: &dyn MergeOperator, prefixed: &[u8], seq: u64) -> Option<Fold> {
+    pub(super) fn fold(
+        &self,
+        op: &dyn MergeOperator,
+        prefixed: &[u8],
+        seq: u64,
+        charge: &mut Reservation,
+    ) -> Option<Fold> {
         let (newest, _) = *self.operands.first()?;
         debug_assert_eq!(newest, seq);
         // Oldest first, the order both operator methods take.
@@ -284,13 +343,13 @@ impl Run<'_> {
                 let operands: Vec<&[u8]> = oldest_first.collect();
                 (
                     VALUE_TYPE_VALUE,
-                    merge_call::full_merge(op, prefixed, Some(&previous.bytes), &operands)?,
+                    merge_call::full_merge(op, prefixed, Some(previous.bytes()), &operands)?,
                 )
             }
             RunBase::Fold(previous) => {
                 // The run continues an operand fold: it holds operands alone,
                 // and a read applies the result onto the older source's base.
-                let folded = oldest_first.try_fold((*previous.bytes).clone(), |folded, next| {
+                let folded = oldest_first.try_fold(previous.bytes().to_vec(), |folded, next| {
                     merge_call::partial_merge(op, prefixed, &folded, next)
                 })?;
                 (VALUE_TYPE_MERGE, folded)
@@ -306,13 +365,36 @@ impl Run<'_> {
                 (VALUE_TYPE_MERGE, folded)
             }
         };
+        let internal = encode_internal_key(prefixed, seq, kind);
+        // The estimate the read reserved settles to the buffer's real size,
+        // taking more of the budget if the operator grew it past the
+        // estimate; no room for that, and the fold is not kept.
+        let charge = charge.split(FoldBuf::size(bytes.len(), internal.len()))?;
         Some(Fold {
             seq,
             low,
             kind,
-            internal: Arc::new(encode_internal_key(prefixed, seq, kind)),
-            bytes: Arc::new(bytes),
+            buf: Arc::new(FoldBuf {
+                bytes,
+                internal,
+                _charge: charge,
+            }),
         })
+    }
+
+    /// The bytes this run's fold is expected to hold, before the operator
+    /// runs: every operand and what the run builds on, plus its internal key.
+    pub(super) fn estimate(&self, prefixed: &[u8]) -> usize {
+        let under = match &self.base {
+            RunBase::Value { bytes, .. } => bytes.len(),
+            RunBase::Fold(previous) => previous.bytes().len(),
+            RunBase::Deleted { .. } | RunBase::End => 0,
+        };
+        let operands: usize = self.operands.iter().map(|(_, bytes)| bytes.len()).sum();
+        FoldBuf::size(
+            under.saturating_add(operands),
+            prefixed.len() + INTERNAL_KEY_SUFFIX_LEN,
+        )
     }
 }
 
@@ -328,11 +410,12 @@ pub(crate) struct FoldIndex {
     /// memtable's allocations to its head sentinel. Filled racily: two
     /// readers that fold their first keys at once each build a map, one is
     /// published, and neither waits for the other.
-    keys: OnceCell<kovan_map::HashMap<Vec<u8>, Arc<KeyFolds>>>,
+    keys: OnceCell<HopscotchMap<Vec<u8>, Arc<KeyFolds>>>,
     /// The byte budget the folds are charged against, and the bytes they
-    /// currently hold: the memtable's write buffer size at most. See the
-    /// module docs' Cost section.
-    budget: FoldBudget,
+    /// currently hold: the memtable's write buffer size at most. Shared with
+    /// every fold buffer, which gives its charge back when it is freed. See
+    /// the module docs' Cost section.
+    budget: Arc<FoldBudget>,
     /// Folds held, across every key. Zero is the fast path of a memtable that
     /// never folded: a read costs one load and no lookup.
     ///
@@ -354,7 +437,7 @@ impl FoldIndex {
     pub(crate) fn new(budget: usize) -> Self {
         Self {
             keys: OnceCell::new(),
-            budget: FoldBudget::new(budget),
+            budget: Arc::new(FoldBudget::new(budget)),
             held: AtomicUsize::new(0),
         }
     }
@@ -375,68 +458,127 @@ impl FoldIndex {
         self.keys.get()?.get(key)?.at_or_below(snapshot_seq)
     }
 
-    /// Record `fold` as the key's newest. A fold already held at the same
-    /// sequence stands: its bytes are decided by the entries under it, which
-    /// no write at or below the published sequence may change, so two readers
-    /// that fold one run compute the same fold.
+    /// Decide, before a fold of `key` at `seq` is computed, whether it is
+    /// worth computing, and reserve its bytes when it is.
     ///
-    /// Returns whether the fold is held. A fold the budget has no room for
-    /// is not: the read that made it still has its answer, and later reads
-    /// walk the operands.
-    pub(super) fn record(&self, key: &[u8], fold: Fold) -> bool {
-        // Charged before it is held, with the key's own bytes in case the
-        // key is new; what turns out not to be held is given back below.
-        let charge = heap_bytes(std::slice::from_ref(&fold)) + key.len() + size_of::<KeyFolds>();
-        if !self.budget.reserve(charge) {
-            return false;
+    /// A fold already held at `seq` comes back as [`Admit::Held`] with
+    /// nothing computed or published. A fold that would land below every
+    /// fold of a key already holding [`RETAINED`], and so be dropped as it
+    /// landed, is [`Admit::Refused`], as is one the budget has no room for.
+    /// Otherwise `estimate` (from [`Run::estimate`]), plus the key's own
+    /// bytes when it holds no fold yet, is taken from the budget before any
+    /// of those bytes exist.
+    pub(super) fn admit(&self, key: &[u8], seq: u64, estimate: usize) -> Admit {
+        let entry = self.keys.get().and_then(|keys| keys.get(key));
+        if let Some(entry) = &entry {
+            let early = entry.folds.peek(|held| {
+                if let Some(existing) = held.iter().find(|fold| fold.seq == seq) {
+                    return Some(Admit::Held(existing.clone()));
+                }
+                (held.len() >= RETAINED && held.first().is_some_and(|lowest| seq < lowest.seq))
+                    .then_some(Admit::Refused)
+            });
+            if let Some(early) = early {
+                return early;
+            }
         }
+        let wanted = if entry.is_some() {
+            estimate
+        } else {
+            estimate.saturating_add(key_overhead(key))
+        };
+        match Reservation::take(&self.budget, wanted) {
+            Some(reservation) => Admit::Room(reservation),
+            None => Admit::Refused,
+        }
+    }
+
+    /// Publish `fold` as one of the key's folds, with what is left of the
+    /// reservation [`Self::admit`] took for it.
+    ///
+    /// A fold already held at the same sequence stands: its bytes are decided
+    /// by the entries under it, which no write at or below the published
+    /// sequence may change, so two readers that fold one run compute the
+    /// same fold. That fold comes back and no list is published. Returns
+    /// `None` when the fold is not held: another recorder's folds pushed it
+    /// past [`RETAINED`], or the budget had no room for a new key.
+    pub(super) fn publish(
+        &self,
+        key: &[u8],
+        fold: Fold,
+        mut reservation: Reservation,
+    ) -> Option<Fold> {
         let keys = self
             .keys
-            .get_or_init_racy(|| kovan_map::HashMap::with_capacity(8));
-        let mut key_bytes = 0isize;
+            .get_or_init_racy(|| HopscotchMap::with_capacity(8));
         let entry = match keys.get(key) {
             Some(entry) => entry,
             None => {
+                let overhead = key_overhead(key);
+                // A key that was absent at admit already reserved its bytes;
+                // one that appeared since takes them now.
+                let charge = reservation.split(overhead)?;
                 let fresh = Arc::new(KeyFolds::new());
                 match keys.insert_if_absent(key.to_vec(), Arc::clone(&fresh)) {
                     None => {
-                        // The key's own bytes: taken once, given back with the
-                        // memtable.
-                        key_bytes = (key.len() + size_of::<KeyFolds>()) as isize;
+                        // The key's own bytes stay charged until the memtable
+                        // goes, which frees them with the map.
+                        charge.keep();
                         fresh
                     }
                     Some(existing) => existing,
                 }
             }
         };
-        let mut landed = 0isize;
-        let mut folds = 0isize;
-        let mut kept = false;
-        entry.folds.rcu(|held| {
-            if held.iter().any(|existing| existing.seq == fold.seq) {
-                landed = 0;
-                folds = 0;
-                kept = true;
-                return held.to_vec();
+        loop {
+            let held = entry.folds.load();
+            if let Some(existing) = held.iter().find(|held| held.seq == fold.seq) {
+                return Some(existing.clone());
             }
-            let mut next = held.to_vec();
-            next.push(fold.clone());
-            next.sort_unstable_by_key(|held| held.seq);
+            let mut next = Vec::with_capacity(RETAINED + 1);
+            next.extend(held.iter().cloned());
+            let at = next.partition_point(|held| held.seq < fold.seq);
+            next.insert(at, fold.clone());
             // Only snapshots below the folds dropped here lose them, and a
             // snapshot that finds none reads the operands and folds them
-            // again.
+            // again. A dropped fold's bytes stay charged until the retired
+            // list and every reader holding them let go.
             let excess = next.len().saturating_sub(RETAINED);
-            if excess > 0 {
-                next.drain(..excess);
+            next.drain(..excess);
+            let kept = at >= excess;
+            if entry.folds.compare_and_swap(&held, next).is_ok() {
+                adjust(&self.held, 1 - excess as isize);
+                return kept.then_some(fold);
             }
-            landed = heap_bytes(&next) as isize - heap_bytes(held) as isize;
-            folds = 1 - excess as isize;
-            kept = next.iter().any(|held| held.seq == fold.seq);
-            next
-        });
-        self.budget.adjust(landed + key_bytes - charge as isize);
-        adjust(&self.held, folds);
-        kept
+        }
+    }
+
+    /// Admit and publish a value fold of `bytes` at `seq` for `key`, the way
+    /// [`MemTable::fold_long_run`](super::MemTable::fold_long_run) does
+    /// around the operator call. Returns whether the fold is held.
+    #[cfg(test)]
+    pub(super) fn record(&self, key: &[u8], seq: u64, bytes: Vec<u8>) -> bool {
+        let internal = encode_internal_key(key, seq, VALUE_TYPE_VALUE);
+        let mut reservation = match self.admit(key, seq, FoldBuf::size(bytes.len(), internal.len()))
+        {
+            Admit::Held(_) => return true,
+            Admit::Refused => return false,
+            Admit::Room(reservation) => reservation,
+        };
+        let Some(charge) = reservation.split(FoldBuf::size(bytes.len(), internal.len())) else {
+            return false;
+        };
+        let fold = Fold {
+            seq,
+            low: 1,
+            kind: VALUE_TYPE_VALUE,
+            buf: Arc::new(FoldBuf {
+                bytes,
+                internal,
+                _charge: charge,
+            }),
+        };
+        self.publish(key, fold, reservation).is_some()
     }
 
     /// Bytes the folds hold on the heap, for the memtable's own size.
@@ -447,6 +589,80 @@ impl FoldIndex {
     /// Number of folds held across all keys, as one load.
     pub(crate) fn count(&self) -> usize {
         self.held.load(Ordering::Relaxed)
+    }
+}
+
+/// What [`FoldIndex::admit`] decided about a fold not computed yet.
+pub(super) enum Admit {
+    /// The key already holds this fold: here it is, nothing to compute.
+    Held(Fold),
+    /// Not worth computing: no room in the budget, or it would be dropped as
+    /// it landed. The read keeps its answer and later reads walk the
+    /// operands.
+    Refused,
+    /// Room taken for the fold, to be settled to its real size.
+    Room(Reservation),
+}
+
+/// Budget taken for a fold before its bytes exist. What is not split off
+/// into a [`Charge`] goes back to the budget when this drops.
+pub(super) struct Reservation {
+    budget: Arc<FoldBudget>,
+    bytes: usize,
+}
+
+impl Reservation {
+    /// Take `bytes` of `budget`, or `None` when it has no room.
+    fn take(budget: &Arc<FoldBudget>, bytes: usize) -> Option<Self> {
+        budget.reserve(bytes).then(|| Self {
+            budget: Arc::clone(budget),
+            bytes,
+        })
+    }
+
+    /// Hand `bytes` of this reservation to a [`Charge`], taking more of the
+    /// budget when the reservation is short. `None`, with nothing taken, when
+    /// the budget has no room for the shortfall.
+    pub(super) fn split(&mut self, bytes: usize) -> Option<Charge> {
+        match self.bytes.checked_sub(bytes) {
+            Some(left) => self.bytes = left,
+            None => {
+                if !self.budget.reserve(bytes - self.bytes) {
+                    return None;
+                }
+                self.bytes = 0;
+            }
+        }
+        Some(Charge {
+            budget: Arc::clone(&self.budget),
+            bytes,
+        })
+    }
+}
+
+impl Drop for Reservation {
+    fn drop(&mut self) {
+        self.budget.adjust(-(self.bytes as isize));
+    }
+}
+
+/// Bytes charged to the budget for one allocation, given back when it drops.
+pub(crate) struct Charge {
+    budget: Arc<FoldBudget>,
+    bytes: usize,
+}
+
+impl Charge {
+    /// Keep the bytes charged for as long as the budget lives: for an
+    /// allocation freed only with the memtable.
+    fn keep(mut self) {
+        self.bytes = 0;
+    }
+}
+
+impl Drop for Charge {
+    fn drop(&mut self) {
+        self.budget.adjust(-(self.bytes as isize));
     }
 }
 

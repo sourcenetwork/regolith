@@ -59,24 +59,28 @@
 \*   Ordered::roll_back rebuilds the memtable and resets `mem_used`
 \*   (src/engine/commit/ordered.rs:759).
 \* folds: FoldIndex in src/engine/memtable/fold.rs. MemTable::fold_long_run
-\*   (src/engine/memtable.rs:328) records one, FoldIndex::record
-\*   (src/engine/memtable/fold.rs:386) keeps RETAINED and charges FoldBudget,
-\*   FoldBudget::reserve (src/engine/memtable/fold.rs:484) and adjust
-\*   (src/engine/memtable/fold.rs:501) cap the fold bytes, and
-\*   MemTable::fold_at_or_below_hidden (src/engine/memtable.rs:296) applies
-\*   the tombstone check via Fold::survives (src/engine/memtable/fold.rs:166).
+\*   (src/engine/memtable.rs:324) records one: FoldIndex::admit
+\*   (src/engine/memtable/fold.rs:471) reserves its bytes before the operator
+\*   runs and FoldIndex::publish (src/engine/memtable/fold.rs:505) keeps
+\*   RETAINED. FoldBudget::reserve (src/engine/memtable/fold.rs:697) and adjust
+\*   (src/engine/memtable/fold.rs:714) cap the fold bytes; a fold buffer's
+\*   Charge gives them back when it is freed (fold.rs:663), so the real count
+\*   is at least HeldBytes and the code refuses at least where the model does.
+\*   MemTable::fold_at_or_below_hidden (src/engine/memtable.rs:293) applies
+\*   the tombstone check via Fold::survives (src/engine/memtable/fold.rs:171).
 \* published: ReadHorizon::publish (src/engine/read_horizon.rs:59), called
 \*   by visible_seq.publish(last) after a settle
 \*   (src/engine/commit/ordered.rs:368, ordered.rs:689, pipeline.rs:921).
-\* dropped: FoldIndex::record's RETAINED trim (src/engine/memtable/fold.rs:431).
+\* dropped: FoldIndex::publish's RETAINED trim (src/engine/memtable/fold.rs:547).
 \* Init: RegolithEngine::open (src/engine/mod.rs:682).
 \* Commit: commit/pipeline.rs::decide (pipeline.rs:471) and descriptor.rs.
 \* Apply: Ordered::commit_alone (ordered.rs:302) and pipeline.rs::settle
 \*   (pipeline.rs:724).
 \* Publish: visible_seq.publish (ordered.rs:368, ordered.rs:689,
 \*   pipeline.rs:921) calling ReadHorizon::publish (read_horizon.rs:59).
-\* Record: MemTable::fold_long_run (src/engine/memtable.rs:328) and
-\*   FoldIndex::record (src/engine/memtable/fold.rs:386).
+\* Record: MemTable::fold_long_run (src/engine/memtable.rs:324),
+\*   FoldIndex::admit (src/engine/memtable/fold.rs:471) and
+\*   FoldIndex::publish (src/engine/memtable/fold.rs:505).
 \* Replay: replay_logs (src/engine/recovery.rs:37) and
 \*   rewrite_recovered_memtable_to_wal (src/engine/recovery.rs:268).
 \* RefRead: RegolithEngine::get_with_merge (src/engine/mod.rs:1935) over
@@ -89,8 +93,8 @@
 \* FoldKind/FoldStale: commit/read_rules.rs:534, ReadRule::Parts and touches.
 \* INV_Reads: every_snapshot_reads_as_the_unfolded_memtable_does
 \*   (src/engine/memtable/fold/tests.rs:256).
-\* INV_Scan: fold_scan_tests (src/engine/iterator.rs:2989) and
-\*   fold_cursor_tests (src/engine/iterator.rs:3342).
+\* INV_Scan: fold_scan_tests (src/engine/iterator.rs:2992) and
+\*   fold_cursor_tests (src/engine/iterator.rs:3345).
 \* INV_Validation: read_rules.rs:379 fold_validation_tests.
 \* INV_Budget: the_fold_index_holds_no_fold_past_its_budget
 \*   (src/engine/memtable/fold/tests.rs:1019).
@@ -589,7 +593,7 @@ Record ==
        \* The fold's bytes must fit in the remaining fold budget: the Budget
        \* mutant records past it, like a reserve that skips its limit check.
        /\ (HeldBytes + FoldCharge(RunFold(n)) <= Budget \/ Bug = "Budget")
-       \* The fold goes in by sequence, as FoldIndex::record sorts it, and
+       \* The fold goes in by sequence, as FoldIndex::publish places it, and
        \* past RETAINED the lowest-sequence folds are dropped.
        /\ LET held == Insert(folds, RunFold(n))
               \* How many folds over RETAINED the list now holds.

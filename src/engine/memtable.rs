@@ -280,13 +280,15 @@ impl MemTable {
     /// entries at or below its sequence.
     ///
     /// `hidden` is the newest sequence of a range tombstone covering the key
-    /// that the read can see, across every source; this memtable's own is
-    /// added here. A tombstone hides entries at or below its sequence, so it
-    /// reaches into a fold whose bytes hold one, and a snapshot it reaches
-    /// into takes no fold: the read walks the operands instead, which hide
-    /// exactly what the tombstone hides. That covers a tombstone recorded
-    /// after the fold was, which is why the check is here and not only where
-    /// a fold is made.
+    /// that the read can see, across every source, this memtable's own
+    /// included: the point read's newest-first walk and the iterator's
+    /// tombstone set both gather this memtable's before they ask, so it is
+    /// not looked up a second time here. A tombstone hides entries at or
+    /// below its sequence, so it reaches into a fold whose bytes hold one,
+    /// and a snapshot it reaches into takes no fold: the read walks the
+    /// operands instead, which hide exactly what the tombstone hides. That
+    /// covers a tombstone recorded after the fold was, which is why the
+    /// check is here and not only where a fold is made.
     #[inline]
     pub(crate) fn fold_at_or_below_hidden(
         &self,
@@ -300,8 +302,7 @@ impl MemTable {
             return None;
         }
         let fold = self.folds.at_or_below(user_key, snapshot_seq)?;
-        let covered = hidden.max(self.covering_range_tombstone_seq(user_key, snapshot_seq));
-        fold.survives(covered).then_some(fold)
+        fold.survives(hidden).then_some(fold)
     }
 
     /// Fold `lk`'s run of merge operands above the key's newest fold here, if
@@ -365,8 +366,8 @@ impl MemTable {
         // A tombstone reaching into the run hides an entry the fold's bytes
         // would hold, so no read at a snapshot it is visible at could serve
         // it. Recording it would spend an operator call and a buffer on bytes
-        // no read may use.
-        let covered = hidden.max(self.covering_range_tombstone_seq(key, snapshot));
+        // no read may use. `hidden` already holds this memtable's own.
+        let covered = hidden;
         if covered >= low {
             return None;
         }
@@ -386,19 +387,27 @@ impl MemTable {
             },
         };
         let seq = run.newest_seq()?;
+        // Decided before the operator runs or any bytes exist: a fold
+        // another reader already holds is returned as it is, and one with no
+        // room, or one that would be dropped as it landed, is not computed.
+        let mut reservation = match self.folds.admit(key, seq, run.estimate(key)) {
+            fold::Admit::Held(held) => return Some(held),
+            fold::Admit::Refused => return None,
+            fold::Admit::Room(reservation) => reservation,
+        };
         // A panic leaves the operands as they are, and the read that ran it
         // still reads them: the fold is a cost bound, not a correctness step,
         // so nothing latches and nothing fails.
         let folded = {
             let _fold = super::callback::InFold::enter();
-            super::callback::contain("MergeOperator", || run.fold(operator.as_ref(), key, seq))
-                .unwrap_or_default()
+            super::callback::contain("MergeOperator", || {
+                run.fold(operator.as_ref(), key, seq, &mut reservation)
+            })
+            .unwrap_or_default()
         };
         let folded = folded?;
         debug_assert_eq!(folded.low, low);
-        // A fold the memtable has no budget left for is not held: this read
-        // has its answer, and later ones walk the operands.
-        self.folds.record(key, folded.clone()).then_some(folded)
+        self.folds.publish(key, folded, reservation)
     }
 
     /// A hint for a run of writes in key order; see

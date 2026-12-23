@@ -3,7 +3,6 @@
 //! nodes in place; `sstable::key_walk` is its twin for one table.
 
 use std::ops::ControlFlow;
-use std::sync::Arc;
 
 use super::super::merge_chain::VersionSink;
 use super::{
@@ -124,11 +123,7 @@ impl MemTable {
             } else {
                 VALUE_TYPE_MERGE
             };
-            out.push_version((
-                fold.seq,
-                kind,
-                DbSlice::from_arc_vec(Arc::clone(&fold.bytes)),
-            ));
+            out.push_version((fold.seq, kind, fold.into_value_slice()));
             if is_value {
                 return ChainWalk {
                     terminated: true,

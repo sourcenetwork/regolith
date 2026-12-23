@@ -473,7 +473,7 @@ impl MemtableLevelIter {
                 .fold_at_or_below_hidden(&self.key, self.snapshot_seq, self.hidden());
             let usable = held.filter(|fold| {
                 from.is_none_or(|from| {
-                    let ordering = compare_internal_keys(fold.internal.as_slice(), from);
+                    let ordering = compare_internal_keys(fold.internal(), from);
                     if forward {
                         ordering.is_ge()
                     } else {
@@ -602,10 +602,7 @@ impl MemtableLevelIter {
     /// Point `curr` at `user_key`'s fold, as its synthetic entry. The key and
     /// value are the index's own buffers, shared rather than copied.
     fn set_fold(&mut self, fold: &fold::Fold) {
-        self.curr = Some((
-            DbSlice::from_arc_vec(Arc::clone(&fold.internal)),
-            DbSlice::from_arc_vec(Arc::clone(&fold.bytes)),
-        ));
+        self.curr = Some((fold.internal_slice(), fold.value_slice()));
         self.served = true;
     }
 }

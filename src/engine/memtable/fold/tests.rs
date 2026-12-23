@@ -431,7 +431,7 @@ fn a_fold_is_replaced_and_never_duplicated() {
     assert_eq!(read(&mt, b"k", 2, &List), Some(List::joined([1, 2])));
     let second = mt.fold_at_or_below(b"k", 2).expect("a fold");
     assert_eq!(first.seq, second.seq);
-    assert_eq!(first.bytes, second.bytes);
+    assert_eq!(first.bytes(), second.bytes());
 }
 
 #[test]
@@ -447,13 +447,13 @@ fn a_new_run_after_a_put_folds_afresh() {
     let fold = mt.fold_at_or_below(b"k", 5).expect("a second fold");
     assert_eq!(fold.seq, 5);
     assert_eq!(
-        fold.bytes.as_slice(),
+        fold.bytes(),
         List::joined([0, 4, 5]).as_slice(),
         "the fold holds the put and the operands over it"
     );
     // The older fold still serves a snapshot between the two runs.
     let older = mt.fold_at_or_below(b"k", 2).expect("the first fold");
-    assert_eq!(older.bytes.as_slice(), List::joined([1, 2]).as_slice());
+    assert_eq!(older.bytes(), List::joined([1, 2]).as_slice());
 }
 
 #[test]
@@ -608,7 +608,7 @@ fn a_folded_memtable_flushes_as_its_operands() {
         "a flush writes the entries, not a fold"
     );
     assert!(
-        fold.bytes.len() > List::of(0).len(),
+        fold.bytes().len() > List::of(0).len(),
         "the fold held a run, so it was not the whole key"
     );
     // And the value reads the same through the table as in the memtable.
@@ -1022,17 +1022,10 @@ fn the_fold_index_holds_no_fold_past_its_budget() {
     // between must stay within it, and a fold past it is not held.
     const BUDGET: usize = 16 * 1024;
     let index = super::FoldIndex::new(BUDGET);
-    let fold = |seq: u64| super::Fold {
-        seq,
-        low: 1,
-        kind: VALUE_TYPE_VALUE,
-        bytes: Arc::new(vec![7; 1000]),
-        internal: Arc::new(vec![0; 16]),
-    };
     let mut held = 0;
     for i in 0..64u64 {
         let key = format!("hot{i:04}").into_bytes();
-        let kept = index.record(&key, fold(i + 1));
+        let kept = index.record(&key, i + 1, vec![7; 1000]);
         assert_eq!(
             kept,
             index.at_or_below(&key, u64::MAX).is_some(),
@@ -1050,4 +1043,54 @@ fn the_fold_index_holds_no_fold_past_its_budget() {
         held < 64,
         "every fold was held, so the budget was never reached"
     );
+}
+
+#[test]
+fn an_evicted_fold_stays_charged_until_its_last_reader_drops_it() {
+    // A fold pushed out of a key's list may still be held by a reader, and
+    // by the list it was retired in until kovan frees that; its bytes are on
+    // the heap until both let go, so the budget must count them until then
+    // and give them back after.
+    let index = super::FoldIndex::new(1 << 20);
+    let key = b"hot".to_vec();
+    assert!(index.record(&key, 1, vec![7; 1000]));
+    let reader = index.at_or_below(&key, 1).expect("the first fold");
+    for seq in 2..=(super::RETAINED as u64 + 1) {
+        assert!(index.record(&key, seq, vec![7; 1000]));
+    }
+    assert!(
+        index.at_or_below(&key, 1).is_none(),
+        "the first fold was evicted"
+    );
+    let with_reader = index.bytes();
+    assert!(
+        with_reader >= (super::RETAINED + 1) * 1000,
+        "the evicted fold a reader holds is still charged"
+    );
+    drop(reader);
+    kovan::flush();
+    assert!(
+        index.bytes() < with_reader,
+        "dropping the last reference to an evicted fold gives its bytes back"
+    );
+    assert!(
+        index.bytes() >= super::RETAINED * 1000,
+        "the folds still held stay charged"
+    );
+}
+
+#[test]
+fn a_fold_below_a_full_key_is_refused_before_it_is_computed() {
+    let index = super::FoldIndex::new(1 << 20);
+    let key = b"hot".to_vec();
+    for seq in 10..(10 + super::RETAINED as u64) {
+        assert!(index.record(&key, seq, vec![7; 100]));
+    }
+    let before = index.bytes();
+    assert!(matches!(index.admit(&key, 5, 100), super::Admit::Refused));
+    assert!(matches!(
+        index.admit(&key, 10, 100),
+        super::Admit::Held(fold) if fold.seq == 10
+    ));
+    assert_eq!(index.bytes(), before, "neither answer takes any budget");
 }

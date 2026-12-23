@@ -1,9 +1,9 @@
 //! Model of the fold byte budget in `engine::memtable::fold::FoldBudget`
-//! (the protocol `FoldIndex::reserve` and `adjust` rest on).
+//! (the protocol `fold::Reservation` and `fold::Charge` rest on).
 //!
 //! Reads record folds without ever reaching a write's rotation check, so the
 //! budget is what bounds the heap they hold: a fold is charged before it is
-//! built into the index and returned when it is evicted. `FoldBudget` uses
+//! computed and returned when its buffer is freed. `FoldBudget` uses
 //! atomics from `crate::sync::internal`, so under `--cfg loom` its count is
 //! loom's and two threads racing `reserve` are checked directly.
 //!
