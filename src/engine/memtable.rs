@@ -246,9 +246,9 @@ impl MemTable {
 
     /// Heap bytes the folds hold, which the pipeline's per-commit count of
     /// applied operations never sees: that count bounds the *entries* one
-    /// batch adds, and a fold is a separate buffer a later batch's apply
-    /// allocates. The rotation check adds these to the count so a memtable
-    /// whose folds push it past `write_buffer_size` is sealed on time.
+    /// batch adds, and a fold is a separate buffer a later read allocates.
+    /// The rotation check adds these to the count so a memtable whose folds
+    /// push it past `write_buffer_size` is sealed on time.
     pub(crate) fn fold_bytes(&self) -> usize {
         self.folds.bytes()
     }

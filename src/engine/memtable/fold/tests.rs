@@ -664,7 +664,7 @@ fn a_replayed_log_folds_as_the_live_memtable_did() {
 }
 
 #[test]
-fn a_panicking_operator_leaves_the_operands_and_does_not_fail_the_commit() {
+fn a_panicking_operator_leaves_the_operands_and_does_not_fail_the_read() {
     /// Panics on every fold.
     struct Panics;
 

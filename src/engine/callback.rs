@@ -13,6 +13,10 @@
 //! it latches nothing: it fails that step alone, which reports the failure and
 //! is retried, as any failing flush is.
 //!
+//! A fold of a memtable's merge operands runs the caller's operator on a
+//! read, and its panic is contained the same way as a background step's:
+//! nothing latches and the read falls back to the operands.
+//!
 //! Anywhere else nothing is caught: the panic unwinds into the call that ran
 //! the code and fails only that call.
 //!
@@ -34,9 +38,9 @@ enum Mode {
     /// Caught inside a background step, which fails alone.
     Background,
     /// Caught where a fold of a memtable's merge operands runs the caller's
-    /// operator: on a commit's apply or on a log replay. A panic there leaves
-    /// the operands as they are, which changes a read's cost and never its
-    /// answer, so it latches nothing.
+    /// operator on a read. A panic there leaves the operands as they are,
+    /// which changes a read's cost and never its answer, so it latches
+    /// nothing.
     Fold,
 }
 
@@ -140,12 +144,12 @@ pub(crate) fn survive<E: std::ops::Deref<Target = super::RegolithEngine>>(
 
 /// Run `f`, a call into the caller's implementation of the trait `callback`.
 ///
-/// Inside a commit or a background step a panic is caught and returned as
-/// [`Error::CallbackPanicked`]; the caller of `contain` propagates it to the
-/// step's boundary, and the error says whether that boundary latches the
-/// database (a commit's does, a background step's does not). Elsewhere `f`
-/// simply runs. Catching costs nothing when nothing panics, and neither path
-/// allocates.
+/// Inside a commit, a background step or a fold of a memtable's merge
+/// operands a panic is caught and returned as [`Error::CallbackPanicked`]; the
+/// caller of `contain` propagates it to the step's boundary, and the error
+/// says whether that boundary latches the database (a commit's does, a
+/// background step's or a fold's does not). Elsewhere `f` simply runs.
+/// Catching costs nothing when nothing panics, and neither path allocates.
 pub(crate) fn contain<T>(callback: &'static str, f: impl FnOnce() -> T) -> Result<T, Error> {
     let mode = MODE.get();
     if mode == Mode::Uncaught {
