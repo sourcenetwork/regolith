@@ -553,9 +553,9 @@ impl MemtableLevelIter {
     ///
     /// Reverse visits a key's entries oldest first, so the entries the fold
     /// covers come before the fold and the operands above it come after it.
-    /// A covered entry the cursor meets once the fold is served resumes
-    /// strictly below the fold's own key, which is the first operand above it
-    /// rather than the end of the key.
+    /// A covered entry the cursor meets once the fold is served skips the
+    /// rest of the key: the scan resumes strictly below the key's smallest
+    /// internal key, at the previous user key.
     fn step_backward(&mut self, from: Option<(&[u8], bool)>) {
         let mut bounded = from.is_some();
         let mut inclusive = from.is_some_and(|(_, included)| included);
@@ -593,7 +593,10 @@ impl MemtableLevelIter {
             // previous user key.
             below.clear();
             below.extend_from_slice(&self.key);
-            below.extend_from_slice(&[0xff; INTERNAL_KEY_SUFFIX_LEN]);
+            // The smallest internal key of this user key (sequence u64::MAX,
+            // kind 0) sorts before every entry of it, so excluding it lands
+            // on the previous user key.
+            below.extend_from_slice(&[0x00; INTERNAL_KEY_SUFFIX_LEN]);
             bounded = true;
             inclusive = false;
         }
