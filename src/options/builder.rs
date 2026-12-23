@@ -206,6 +206,12 @@ impl Options {
     /// folds them again. A covering range tombstone, whether older or newer
     /// than the fold, makes a read walk the operands instead.
     ///
+    /// Folds may hold up to `write_buffer_size` of extra heap per memtable,
+    /// frozen ones included, and count toward the memtable's rotation check
+    /// alongside its entries: a memtable whose folds push it past
+    /// `write_buffer_size` is sealed sooner than its entries alone would seal
+    /// it, so reads that fold hot keys can cause earlier flushes.
+    ///
     /// Commit validation is unaffected: it reads the operands, so it sees
     /// the same write kind and asks [`MergeOperator::touches`] about the same
     /// operand as without folding. No sequence is consumed, and nothing

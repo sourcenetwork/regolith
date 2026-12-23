@@ -10,10 +10,13 @@
 //! The scan is over `SCAN_KEYS` keys, `HOT_KEYS` of them carrying the merged
 //! operands, so its cost is the scan's own plus the collapse of each hot key.
 //! Both databases are warmed with the same reads first, because a fold is
-//! recorded by a read and never by a write: the folded database has one fold
-//! over the run each read walked, and the unfolded one has none and pays
-//! every operand, as it always did. Every hot key is warmed, or the scan would
-//! cross the hot keys that never folded and pay their operands on both.
+//! recorded by a point read and never by a write or a scan: the folded
+//! database has one fold over the run each read walked, and the unfolded one
+//! has none and pays every operand, as it always did. Every hot key is warmed,
+//! or the scan would cross the hot keys that never folded and pay their
+//! operands on both. The scan's saving is therefore only available after
+//! point gets have folded the keys: without those gets a scan records nothing
+//! and costs the same folded or not.
 //!
 //! Run it with `cargo bench --bench memtable_fold`.
 

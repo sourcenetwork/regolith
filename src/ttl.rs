@@ -90,9 +90,11 @@ impl std::fmt::Debug for DbWithTtl {
 
 impl DbWithTtl {
     /// Open or create a TTL-enabled database at `path`. The caller's
-    /// `opts` are forwarded to [`Db::open`] with one change: a
+    /// `opts` are forwarded to [`Db::open`] with these changes: a
     /// [`TtlCompactionFilter`] bound to `ttl_seconds` is installed in the
-    /// compaction filter slot.
+    /// compaction filter slot, a [`crate::MergeOperator`] the caller set is
+    /// wrapped so each write keeps its own time, and memtable merge folding
+    /// is turned off.
     ///
     /// A [`crate::CompactionFilter`] the caller set in `opts` keeps
     /// running behind it. A value that has expired is removed without
