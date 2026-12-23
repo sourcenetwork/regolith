@@ -288,11 +288,12 @@ struct MemtableLevelIter {
     folded: bool,
     /// The sequence a scan reads at: a fold above it is not this scan's.
     snapshot_seq: u64,
-    /// Every range tombstone the iterator must honor, from every source. A
-    /// tombstone reaching into a fold hides entries its bytes hold, so the
-    /// fold is not served while one covers the key. Shared with the
-    /// iterator's own visibility checks, not copied.
-    tombstones: Arc<RangeTombstoneSet>,
+    /// Every range tombstone the iterator must honor, from every source,
+    /// held only when this memtable has folds. A tombstone reaching into a
+    /// fold hides entries its bytes hold, so the fold is not served while
+    /// one covers the key. Shared with the iterator's own visibility checks,
+    /// not copied, and absent when there are no folds to check.
+    tombstones: Option<Arc<RangeTombstoneSet>>,
     /// The user key `curr` is on, kept for the next step's bound. Reused, so
     /// a step over a memtable with no fold allocates nothing.
     key: Vec<u8>,
@@ -321,14 +322,18 @@ struct MemtableLevelIter {
 }
 
 impl MemtableLevelIter {
-    fn new(mt: Arc<MemTable>, snapshot_seq: u64, tombstones: Arc<RangeTombstoneSet>) -> Self {
+    fn new(
+        mt: Arc<MemTable>,
+        snapshot_seq: u64,
+        tombstones: &Arc<RangeTombstoneSet>,
+    ) -> Self {
         let folded = mt.has_folds();
         Self {
             mt,
             curr: None,
             folded,
             snapshot_seq,
-            tombstones,
+            tombstones: folded.then(|| Arc::clone(tombstones)),
             key: Vec::new(),
             plan_key: Vec::new(),
             plan: None,
@@ -496,11 +501,13 @@ impl MemtableLevelIter {
     /// The newest sequence of a range tombstone covering the current key that
     /// this scan can see: a fold it reaches into is not served.
     fn hidden(&self) -> u64 {
-        if self.tombstones.is_empty() {
+        let Some(tombstones) = &self.tombstones else {
+            return 0;
+        };
+        if tombstones.is_empty() {
             return 0;
         }
-        self.tombstones
-            .max_covering_seq(&self.key, self.snapshot_seq)
+        tombstones.max_covering_seq(&self.key, self.snapshot_seq)
     }
 
     /// Move forward to the first entry at or after `bound`, serving a key's
@@ -1758,7 +1765,11 @@ impl RegolithIterator {
                 range_tombstones.extend(file.reader.range_tombstones().iter().cloned());
             }
         }
-        let tombstones = Arc::new(RangeTombstoneSet::from_vec(range_tombstones));
+        let tombstones = if range_tombstones.is_empty() {
+            RangeTombstoneSet::shared_empty()
+        } else {
+            Arc::new(RangeTombstoneSet::from_vec(range_tombstones))
+        };
 
         let mut levels: Vec<LevelIter> = Vec::new();
 
@@ -1776,13 +1787,13 @@ impl RegolithIterator {
         levels.push(LevelIter::Memtable(MemtableLevelIter::new(
             active,
             snapshot_seq,
-            Arc::clone(&tombstones),
+            &tombstones,
         )));
         for mt in frozen.iter().rev() {
             levels.push(LevelIter::Memtable(MemtableLevelIter::new(
                 Arc::clone(mt),
                 snapshot_seq,
-                Arc::clone(&tombstones),
+                &tombstones,
             )));
         }
         // L0: newest first.
@@ -3400,7 +3411,7 @@ mod fold_cursor_tests {
 
     /// An empty tombstone set, which a memtable level iter needs.
     fn no_tombstones() -> Arc<RangeTombstoneSet> {
-        Arc::new(RangeTombstoneSet::from_vec(Vec::new()))
+        RangeTombstoneSet::shared_empty()
     }
 
     /// Every entry the cursor yields until its key changes, from where it is.
@@ -3435,7 +3446,7 @@ mod fold_cursor_tests {
         read_key(&mt, b"k", 4);
         assert!(mt.fold_at_or_below(b"k", 4).is_some(), "the read folded");
         let snapshot = 4;
-        let mut iter = MemtableLevelIter::new(Arc::clone(&mt), snapshot, no_tombstones());
+        let mut iter = MemtableLevelIter::new(Arc::clone(&mt), snapshot, &no_tombstones());
         iter.seek_to_last();
         let parked = iter
             .curr
@@ -3473,7 +3484,7 @@ mod fold_cursor_tests {
         }
         read_key(&mt, b"k", 43);
         assert!(mt.fold_at_or_below(b"k", 43).is_some());
-        let mut iter = MemtableLevelIter::new(Arc::clone(&mt), u64::MAX, no_tombstones());
+        let mut iter = MemtableLevelIter::new(Arc::clone(&mt), u64::MAX, &no_tombstones());
         // A reverse seek into the operands above the fold at 40.
         iter.seek_for_prev(&encode_internal_key(b"k", 43, VALUE_TYPE_MERGE));
         assert_eq!(

@@ -12,6 +12,8 @@
 //! tombstone whose start is `<= user_key`, then walks backward only
 //! while some earlier tombstone can still reach the key.
 
+use std::sync::{Arc, LazyLock};
+
 /// A single range tombstone.
 #[derive(Debug, Clone)]
 pub(crate) struct RangeTombstone {
@@ -69,6 +71,14 @@ impl RangeTombstoneSet {
             tombstones,
             prefix_max_end,
         }
+    }
+
+    /// The one empty set every iterator and level without tombstones shares,
+    /// so an ordinary read allocates no set at all.
+    pub(crate) fn shared_empty() -> Arc<Self> {
+        static EMPTY: LazyLock<Arc<RangeTombstoneSet>> =
+            LazyLock::new(|| Arc::new(RangeTombstoneSet::default()));
+        Arc::clone(&EMPTY)
     }
 
     pub(crate) fn is_empty(&self) -> bool {
