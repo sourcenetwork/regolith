@@ -60,18 +60,20 @@
 \*   (src/engine/commit/ordered.rs:759).
 \* folds: FoldIndex in src/engine/memtable/fold.rs. MemTable::fold_long_run
 \*   (src/engine/memtable.rs:354) records one: FoldIndex::admit
-\*   (src/engine/memtable/fold.rs:504) reserves its bytes before the operator
-\*   runs and FoldIndex::publish (src/engine/memtable/fold.rs:544) keeps
-\*   RETAINED. FoldBudget::reserve (src/engine/memtable/fold.rs:744) and adjust
-\*   (src/engine/memtable/fold.rs:761) cap the fold bytes; a fold buffer's
-\*   Charge gives them back when it is freed (fold.rs:710), so the real count
+\*   (src/engine/memtable/fold.rs:497) reserves its bytes before the operator
+\*   runs and FoldIndex::publish (src/engine/memtable/fold.rs:537) keeps
+\*   RETAINED. FoldBudget::reserve (src/engine/memtable/fold.rs:749) and adjust
+\*   (src/engine/memtable/fold.rs:766) cap the fold bytes; a fold buffer's
+\*   Charge gives them back when it is freed (fold.rs:715), so the real count
 \*   is at least HeldBytes and the code refuses at least where the model does.
 \*   MemTable::fold_at_or_below_hidden (src/engine/memtable.rs:323) applies
-\*   the tombstone check via Fold::survives (src/engine/memtable/fold.rs:172).
+\*   the tombstone check via Fold::survives (src/engine/memtable/fold.rs:165).
 \* published: ReadHorizon::publish (src/engine/read_horizon.rs:59), called
 \*   by visible_seq.publish(last) after a settle
 \*   (src/engine/commit/ordered.rs:368, ordered.rs:689, pipeline.rs:921).
-\* dropped: FoldIndex::publish's RETAINED trim (src/engine/memtable/fold.rs:589).
+\* dropped: FoldIndex::publish's RETAINED trim (src/engine/memtable/fold.rs:583),
+\*   which quiesces the retired list so an evicted fold's buffer is freed
+\*   promptly (src/engine/read_view.rs:352).
 \* Init: RegolithEngine::open (src/engine/mod.rs:682).
 \* Commit: commit/pipeline.rs::decide (pipeline.rs:471) and descriptor.rs.
 \* Apply: Ordered::commit_alone (ordered.rs:302) and pipeline.rs::settle
@@ -79,8 +81,8 @@
 \* Publish: visible_seq.publish (ordered.rs:368, ordered.rs:689,
 \*   pipeline.rs:921) calling ReadHorizon::publish (read_horizon.rs:59).
 \* Record: MemTable::fold_long_run (src/engine/memtable.rs:354),
-\*   FoldIndex::admit (src/engine/memtable/fold.rs:504) and
-\*   FoldIndex::publish (src/engine/memtable/fold.rs:544).
+\*   FoldIndex::admit (src/engine/memtable/fold.rs:497) and
+\*   FoldIndex::publish (src/engine/memtable/fold.rs:537).
 \* Replay: replay_logs (src/engine/recovery.rs:37) and
 \*   rewrite_recovered_memtable_to_wal (src/engine/recovery.rs:268).
 \* RefRead: RegolithEngine::get_with_merge (src/engine/mod.rs:1937) over
