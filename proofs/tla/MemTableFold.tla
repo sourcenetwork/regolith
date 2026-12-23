@@ -97,13 +97,13 @@
 \*   fold_cursor_tests (src/engine/iterator.rs:3345).
 \* INV_Validation: read_rules.rs:379 fold_validation_tests.
 \* INV_Budget: the_fold_index_holds_no_fold_past_its_budget
-\*   (src/engine/memtable/fold/tests.rs:1019).
+\*   (src/engine/memtable/fold/tests.rs:1016).
 EXTENDS Naturals, Sequences, FiniteSets, TLC
 
 \* Bug names the mistake a configuration plants: None, Below, Double, Operand,
-\* Tombstone, LowTooHigh, AbovePublished, NoValidation, From, Sticky, Served
-\* or Budget. K is the operands one fold covers. Cap bounds the writes
-\* decided, so the model stays finite. OutsideBase is the value an older
+\* Tombstone, LowTooHigh, BelowTombstone, AbovePublished, NoValidation, From,
+\* Sticky, Served or Budget. K is the operands one fold covers. Cap bounds the
+\* writes decided, so the model stays finite. OutsideBase is the value an older
 \* source holds under a key this memtable has no base for. Budget is the
 \* fold byte budget FoldIndex charges against.
 CONSTANTS Bug, K, Cap, OutsideBase, Budget
@@ -443,48 +443,70 @@ FoldStale(floor, p) ==
   \* A fold read as a put refuses every part, which is the mutant.
   IN IF Bug = "NoValidation" /\ f /= {} THEN TRUE ELSE RefStale(floor, p)
 
-\* Where the read at n starts its run: the newest fold at or below n.
+\* Where the read at n starts its run: the newest fold at or below n whose
+\* bytes no visible range tombstone reaches into. A fold a tombstone reaches
+\* into covers hidden entries, so the run starts over above the tombstone.
 FloorAt(n) ==
   \* The fold sequences at or below n.
   LET atOrBelow == HeldSeqs \cap 0..n
+      \* The newest fold at or below n, or 0 when none.
+      top == IF atOrBelow = {} THEN 0 ELSE Max(atOrBelow)
   \* None means the run starts at the bottom of the key's entries.
-  IN IF atOrBelow = {} THEN 0 ELSE Max(atOrBelow)
+  IN IF top > 0 /\ Hidden(n) < FoldAt(top).low THEN top ELSE 0
+
+\* The floor a read at n's fold stops above: the usable previous fold and the
+\* newest visible tombstone, whichever is newer. The BelowTombstone and
+\* LowTooHigh mutants ignore the tombstone here and fold the hidden entries
+\* under it too.
+RunFloor(n) ==
+  \* The tombstone floor unless a mutant skips it.
+  IF Bug = "BelowTombstone" \/ Bug = "LowTooHigh"
+  \* Skip the tombstone floor.
+  THEN FloorAt(n)
+  \* Stop the run above the newest visible tombstone.
+  ELSE Max({FloorAt(n), Hidden(n)})
 
 \* The base a read at n would fold its run onto: the newest applied non-operand
-\* above the read's fold, or 0 when the run reaches the fold or the bottom.
+\* above the run's floor, or 0 when the run reaches the floor or the bottom.
 RunBase(n) ==
-  \* The applied point writes above the fold. A range delete is not an entry
+  \* The applied point writes above the floor. A range delete is not an entry
   \* at the key, so it is not a base; it hides the ones under it instead.
-  LET bases == {i \in Seen(n) : i > FloorAt(n) /\ seqs[i].kind /= "merge"
+  LET bases == {i \in Seen(n) : i > RunFloor(n) /\ seqs[i].kind /= "merge"
                                /\ seqs[i].kind /= "rt"}
   \* None means the run has no base here.
   IN IF bases = {} THEN 0 ELSE Max(bases)
 
-\* The operands a read at n would fold: those above the newer of its fold and
+\* The operands a read at n would fold: those above the newer of its floor and
 \* its base, oldest first.
 RunOps(n) ==
   \* The applied operands above both.
-  OpsAbove(Max({FloorAt(n), RunBase(n)}), n)
+  OpsAbove(Max({RunFloor(n), RunBase(n)}), n)
 
 \* The fold a read at n records, when its run is one a fold covers.
 RunFold(n) ==
-  \* The read's fold, its base, and the operands over both.
+  \* The read's previous fold, its base, and the operands over both.
   LET fold == FloorAt(n)
       \* The newest non-operand entry treating the run.
       base == RunBase(n)
       \* The operands above both.
       ops == RunOps(n)
   \* The lowest entry the fold's bytes hold: the base, the fold it continues,
-  \* or its oldest operand. The LowTooHigh mutant takes the oldest operand
-  \* even when the bytes also hold the base, so the read-side tombstone check
-  \* passes and a read serves the base the tombstone hides.
-      low == IF Bug = "LowTooHigh" THEN ops[Len(ops)]
-             \* A base under the run.
-             ELSE IF base > 0 THEN base
-             \* The fold the run continues.
-             ELSE IF fold > 0 THEN FoldAt(fold).low
-             \* The run's oldest operand: the bottom of the key here.
-             ELSE ops[1]
+  \* or its oldest operand. The LowTooHigh and BelowTombstone mutants fold
+  \* through the tombstone and claim the lowest operand at or above it, so
+  \* the read-side check passes and a read serves the hidden base the bytes
+  \* hold. LowTooHigh takes the newest operand; BelowTombstone takes the
+  \* oldest operand, which is the one above the tombstone.
+      low == IF Bug = "LowTooHigh" /\ Len(ops) > 0
+              \* The lying fold claims the run's newest operand.
+              THEN ops[Len(ops)]
+              \* The across-tombstone fold claims the oldest operand.
+              ELSE IF Bug = "BelowTombstone" /\ Len(ops) > 0 THEN ops[1]
+              \* A base under the run.
+              ELSE IF base > 0 THEN base
+              \* The fold the run continues.
+              ELSE IF fold > 0 THEN FoldAt(fold).low
+              \* The run's oldest operand: the bottom of the key here.
+              ELSE ops[1]
   \* A run over a base, or over a value fold, is the key's whole state; the
   \* rest are operands alone.
       kind == IF base > 0 \/ (fold > 0 /\ FoldAt(fold).kind = "value")
@@ -500,7 +522,7 @@ RunFold(n) ==
   IN [at |-> ops[Len(ops)],
       low |-> low,
       kind |-> kind,
-      bytes |-> head \o MergesUpTo(Max({fold, base}), n),
+      bytes |-> head \o MergesUpTo(Max({RunFloor(n), base}), n),
       \* Whether it continues an older fold, rather than a base or the
       \* bottom of the key's entries.
       chained |-> (fold > 0 /\ base = 0)]
@@ -583,12 +605,10 @@ Record ==
        \* Above the published sequence a write can still land under the fold:
        \* the AbovePublished mutant records there anyway.
        /\ (n <= published \/ Bug = "AbovePublished")
-       \* A tombstone reaching into the run hides entries the fold's bytes
-       \* would hold, so recording it would spend an operator call and a
-       \* buffer on bytes no read may use. It is a cost guard, not a
-       \* correctness one: a fold recorded across a tombstone is refused at
-       \* read time by the same comparison (Red_LowTooHigh is the fold that
-       \* claims not to hold the entry the tombstone hides).
+       \* A run folds only above the newest range tombstone the read can see
+       \* (RunFloor), so the fold's bytes hold no hidden entry. This guard
+       \* holds for the correct run; Red_BelowTombstone is the mutant that
+       \* folds through the tombstone and serves hidden bytes.
        /\ Hidden(n) < RunFold(n).low
        \* The fold's bytes must fit in the remaining fold budget: the Budget
        \* mutant records past it, like a reserve that skips its limit check.

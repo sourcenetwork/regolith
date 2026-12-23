@@ -335,16 +335,25 @@ impl MemTable {
         let snapshot = lk.snapshot_seq();
         // The key's newest fold this read may build on. It is a fold's own
         // bytes under the new one, and a read at a snapshot the previous fold
-        // answers never gets here.
-        let previous = self.folds.at_or_below(key, snapshot);
-        let floor = previous.as_ref().map_or(0, |fold| fold.seq);
+        // answers never gets here. A fold whose bytes hold an entry at or
+        // below a tombstone the read can see is not one to build on: its
+        // bytes mix hidden entries with visible ones, so the run starts over
+        // above the tombstone.
+        let previous = self
+            .folds
+            .at_or_below(key, snapshot)
+            .filter(|fold| fold.survives(hidden));
+        let floor = previous.as_ref().map_or(0, |fold| fold.seq).max(hidden);
         // The run's operands, newest first, and the entry it builds on, all
         // held by their arena arcs for as long as the fold computes. Read by
         // `scan_key`, which stops at the snapshot and reads nodes in place.
         let mut values: Vec<(u64, DbSlice)> = Vec::new();
         let mut base: Option<(u64, u8, DbSlice)> = None;
         self.scan_key(lk, |node, seq, value_type| {
-            // The previous fold: the run above it is what may fold.
+            // The previous fold, and any range tombstone the read can see:
+            // the run above them is what may fold. A tombstone hides this
+            // entry and every older one, so a fold stops above it and its
+            // bytes hold no hidden entry.
             if seq <= floor {
                 return ControlFlow::Break(());
             }
@@ -363,14 +372,7 @@ impl MemTable {
             .map(|(seq, _, _)| *seq)
             .or_else(|| previous.as_ref().map(|fold| fold.low))
             .unwrap_or_else(|| values.last().map_or(0, |(seq, _)| *seq));
-        // A tombstone reaching into the run hides an entry the fold's bytes
-        // would hold, so no read at a snapshot it is visible at could serve
-        // it. Recording it would spend an operator call and a buffer on bytes
-        // no read may use. `hidden` already holds this memtable's own.
-        let covered = hidden;
-        if covered >= low {
-            return None;
-        }
+        debug_assert!(hidden < low);
         let run = fold::Run {
             operands: values
                 .iter()

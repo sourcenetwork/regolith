@@ -721,49 +721,35 @@ fn chain_of(mt: &MemTable, key: &[u8], snapshot_seq: u64) -> Vec<(u64, u8)> {
 }
 
 #[test]
-fn a_range_tombstone_inside_a_run_keeps_the_run_from_folding() {
+fn a_range_tombstone_under_a_run_folds_only_the_operands_above_it() {
     // A range delete hides the entries at or below its sequence, including the
-    // put a fold would otherwise carry as its base. A fold over them would
-    // resurrect the very value the delete removed, so the run must not fold,
-    // and the read must see the delete.
-    let mt = folding(Arc::new(List), 2);
-    mt.put(b"k", &List::of(0), 1);
-    mt.delete_range(b"a", b"z", 2);
-    mt.merge(b"k", &List::of(1), 3);
-    mt.merge(b"k", &List::of(2), 4);
-    assert!(
-        mt.fold_at_or_below(b"k", 4).is_none(),
-        "a run a range tombstone covers must not fold"
-    );
-    // The entries the fold would have replaced are still the read's: the walk
-    // hands them back and the caller's range-tombstone check hides the put.
-    assert_eq!(
-        chain_of(&mt, b"k", 4),
-        vec![
-            (4, VALUE_TYPE_MERGE),
-            (3, VALUE_TYPE_MERGE),
-            (1, VALUE_TYPE_VALUE)
-        ]
-    );
+    // put a fold would otherwise carry as its base. The operands strictly
+    // above the delete still fold, over the delete rather than the put, so
+    // the deleted base stays out of the fold's bytes.
+    let folded = folding(Arc::new(List), 2);
     let reference = unfolded();
-    reference.put(b"k", &List::of(0), 1);
-    reference.delete_range(b"a", b"z", 2);
-    reference.merge(b"k", &List::of(1), 3);
-    reference.merge(b"k", &List::of(2), 4);
+    for mt in [&folded, &reference] {
+        mt.put(b"k", &List::of(0), 1);
+        mt.delete_range(b"a", b"z", 2);
+        mt.merge(b"k", &List::of(1), 3);
+        mt.merge(b"k", &List::of(2), 4);
+    }
+    let _ = read_chain(&folded, b"k", 4);
+    let fold = folded.folds.at_or_below(b"k", 4).expect("the run folded");
+    assert_eq!(
+        (fold.seq, fold.low, fold.is_value()),
+        (4, 3, false),
+        "the fold sits on the operands above the delete and holds none of the put"
+    );
     for snapshot in 0..=4 {
         assert_eq!(
-            chain_of(&mt, b"k", snapshot),
-            chain_of(&reference, b"k", snapshot),
+            read_with_range_delete(&folded, b"k", snapshot),
+            read_with_range_delete(&reference, b"k", snapshot),
             "snapshot {snapshot} disagreed"
         );
     }
     assert_eq!(
-        read_with_range_delete(&mt, b"k", 4),
-        read_with_range_delete(&reference, b"k", 4),
-        "the deleted base must stay deleted"
-    );
-    assert_eq!(
-        read_with_range_delete(&mt, b"k", 4).as_deref(),
+        read_with_range_delete(&folded, b"k", 4).as_deref(),
         Some(List::joined([1, 2]).as_slice()),
         "the put the delete removed must not come back through a fold"
     );
@@ -914,7 +900,8 @@ fn review_a_late_range_delete_under_a_fold_resurrects_on_a_point_get() {
     );
     // The range delete committed at seq 3 is applied after the fold at 6.
     // Under the publish gate the engine cannot apply it this late; the read
-    // must refuse the fold all the same.
+    // must refuse the fold all the same, and a read after it records no new
+    // fold over the entries the tombstone hides.
     mt.delete_range(b"a", b"z", 3);
     let snapshot = 6;
     // What merge_chain_in_view does with one memtable source.
@@ -928,7 +915,6 @@ fn review_a_late_range_delete_under_a_fold_resurrects_on_a_point_get() {
         chain.push((max_rt, VALUE_TYPE_DELETION, crate::DbSlice::empty()));
     }
     let got: Vec<(u64, u8)> = chain.iter().map(|e| (e.0, e.1)).collect();
-    // Fails: got [(6, VALUE)], a fold holding the deleted base.
     assert_eq!(
         got,
         vec![
@@ -937,6 +923,17 @@ fn review_a_late_range_delete_under_a_fold_resurrects_on_a_point_get() {
             (4, VALUE_TYPE_MERGE),
             (3, VALUE_TYPE_DELETION)
         ]
+    );
+    assert!(
+        mt.fold_long_run(&lk, max_rt, u64::MAX).is_none(),
+        "a fold above a tombstone it reaches into must not be recorded"
+    );
+    assert_eq!(
+        mt.folds
+            .at_or_below(key, 6)
+            .map(|fold| (fold.seq, fold.low)),
+        Some((6, 1)),
+        "the late delete must not replace the old fold with one over hidden entries"
     );
 }
 

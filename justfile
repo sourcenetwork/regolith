@@ -577,6 +577,7 @@ tla:
     check MC_MemTableFold_Red_Operand                 RED INV_Reads
     check MC_MemTableFold_Red_Tombstone               RED INV_Reads
     check MC_MemTableFold_Red_LowTooHigh              RED INV_Reads
+    check MC_MemTableFold_Red_BelowTombstone          RED INV_Reads
     check MC_MemTableFold_Red_AbovePublished          RED INV_Reads
     check MC_MemTableFold_Red_NoValidation            RED INV_Validation
     # The iterator's own guards and the fold budget guard: separate scan

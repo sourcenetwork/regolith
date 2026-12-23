@@ -33,13 +33,19 @@ bytes carry.
    `prev_operand_fold_stays_operand`: chaining over a previous fold keeps
    its `low`, and a value fold stays a value fold and an operand fold stays
    an operand fold (`chained_fold_keeps_low`).
-3. `foldLow_is_lowest` and `foldRun_tombstone_rule`: `low` is at or below
-   every sequence the fold covers, so a visible tombstone below `low`
-   hides none of the entries the fold's bytes carry.
-4. `inexact_pm_breaks_read` and `low_too_high_serves_a_hidden_base`: the
-   RED cases. A `partial_merge` that is not exact reads differently from
-   the operands, and a fold whose `low` claims not to hold the base it
-   actually carries is served past a tombstone that hides that base.
+3. `foldLow_is_lowest`, `foldRun_tombstone_rule` and
+   `foldRun_above_tombstone_survives`: `low` is at or below every sequence
+   the fold covers, so a visible tombstone below `low` hides none of the
+   entries the fold's bytes carry. Conversely, a fold built over a run
+   whose covered entries all sit above a tombstone has `low` above it and
+   survives the read-side check. The code relies on that law by folding
+   only the operands strictly above a covering tombstone.
+4. `inexact_pm_breaks_read`, `low_too_high_serves_a_hidden_base` and
+   `fold_across_tombstone_is_not_served`: the RED cases. A `partial_merge`
+   that is not exact reads differently from the operands, a fold whose
+   `low` claims not to hold the base it actually carries is served past a
+   tombstone that hides that base, and a fold carrying entries under a
+   tombstone does not pass the `low` check when its `low` is honest.
 
 How to read the Lean: `def` defines a function or a property, `inductive`
 lists the shapes a value can take, `theorem` states a fact and its proof
@@ -791,6 +797,67 @@ theorem foldRun_tombstone_rule (m : MergeOp)
     -- Apply the fold law.
     exact foldRun_reads m hx ops base f h b
 
+/-- **A fold over a run above a tombstone survives it.** If every entry a
+fold's bytes cover sits strictly above a visible tombstone at `hidden`, then
+the fold's `low` sits above `hidden` too, so the read-side check
+`Fold::survives` passes. This is the law the recording path relies on when it
+stops a run at the covering tombstone and folds only the operands above it. -/
+theorem foldRun_above_tombstone_survives (m : MergeOp)
+    -- The run, base and produced fold.
+    (ops : List (Nat × Nat)) (base : RunBase) (f : Fold)
+    -- The fold was built from the run.
+    (h : foldRun m ops base = some f)
+    -- A visible tombstone at `hidden`.
+    {hidden : Nat}
+    -- Every entry the fold covers sits above that tombstone.
+    (habove : ∀ s ∈ coveredSeqs ops base, hidden < s) :
+    -- The fold passes the read-side tombstone check.
+    survives f hidden := by
+  -- `survives` is the strict comparison `hidden < f.low`.
+  unfold survives
+  -- `f.low` is the `foldLow` of this run and base.
+  rw [foldRun_low m ops base f h]
+  -- Split on whether the base contributes a sequence.
+  cases hb : baseLow base with
+  -- Case: the base has a lowest sequence `b0`.
+  | some b0 =>
+    -- The base's sequence is among the fold's covered sequences.
+    have hmem : b0 ∈ coveredSeqs ops base := by
+      -- Unfold the covered sequences and use the base's sequence.
+      simp [coveredSeqs, hb]
+    -- The fold's `low` is that base sequence.
+    have hlow : foldLow ops base = b0 := by
+      -- Unfold `foldLow` at this base.
+      simp [foldLow, hb]
+    -- Rewrite the goal to `hidden < b0` and apply the premise.
+    rw [hlow]
+    -- `habove` gives `hidden < b0` for the covered base sequence.
+    exact habove b0 hmem
+  -- Case: the base has no sequence (the bottom of the memtable).
+  | none =>
+    -- Split on whether the run has operands.
+    cases ops with
+    -- An empty run produces no fold, contradicting `h`.
+    | nil =>
+      -- Unfold `foldRun` to the impossible branch.
+      simp [foldRun] at h
+    -- A nonempty run has oldest operand `(firstSeq, firstO)`.
+    | cons first rest =>
+      -- Expose the oldest operand's sequence.
+      obtain ⟨firstSeq, firstO⟩ := first
+      -- The oldest operand's sequence is among the covered sequences.
+      have hmem : firstSeq ∈ coveredSeqs ((firstSeq, firstO) :: rest) base := by
+        -- Unfold the covered sequences; the first operand sequence is listed.
+        simp [coveredSeqs, runSeqs, hb]
+      -- With no base, `foldLow` is the oldest operand's sequence.
+      have hlow : foldLow ((firstSeq, firstO) :: rest) base = firstSeq := by
+        -- Unfold `foldLow` at the bottom of the memtable.
+        simp [foldLow, hb]
+      -- Rewrite the goal to `hidden < firstSeq` and apply the premise.
+      rw [hlow]
+      -- `habove` gives `hidden < firstSeq` for the covered operand.
+      exact habove firstSeq hmem
+
 /-! ## The RED cases -/
 
 /-- A rounding operator: a step halves the sum of the base and operand, and
@@ -884,6 +951,47 @@ theorem low_too_high_serves_a_hidden_base :
   · -- Unfold the covered sequences.
     -- The base sequence 1 is in the covered list.
     decide
+
+/-- The RED tombstone-under-run case: a run with a base at sequence 1 and
+operands at 3 and 4, under a tombstone at 2, truly folds with `low = 1`.
+It does not survive the tombstone check, which is why the recording path
+starts the fold above the tombstone and folds only the operands at 3 and 4. -/
+theorem fold_across_tombstone_is_not_served :
+    -- There is a true fold of the run across the tombstone, and a fold of
+    -- the operands strictly above the tombstone that survives.
+    ∃ (across above : Fold),
+      -- The run with base at 1 and operands at 3 and 4 builds `across`.
+      foldRun Additive [(3, 3), (4, 4)] (.value 1 100) = some across ∧
+      -- The honest `low` of `across` is 1, so it refuses the tombstone at 2.
+      ¬ survives across 2 ∧
+      -- The operands above the tombstone fold with `low = 3`, so the fold
+      -- survives the tombstone at 2.
+      foldRun Additive [(3, 3), (4, 4)] .bottom = some above ∧
+      -- The above-tombstone fold passes the tombstone check.
+      survives above 2 := by
+  -- Exhibit both folds: the one across the tombstone and the one above it.
+  refine ⟨{ seq := 4, low := 1, kind := .value, body := 107 },
+    { seq := 4, low := 3, kind := .operand, body := 7 }, ?_, ?_, ?_, ?_⟩
+  -- The across-tombstone run builds the honest fold.
+  · -- Evaluate the definition.
+    -- Both sides reduce to the same fold.
+    rfl
+  -- The across-tombstone fold refuses a tombstone at sequence 2.
+  · -- Unfold the survival check.
+    -- Expose the strict comparison.
+    unfold survives
+    -- `2 < 1` is false.
+    simp
+  -- The above-tombstone run builds its fold over the operands alone.
+  · -- Evaluate the definition.
+    -- Both sides reduce to the same fold.
+    rfl
+  -- The above-tombstone fold passes the tombstone check.
+  · -- Unfold the survival check.
+    -- Expose the strict comparison.
+    unfold survives
+    -- `2 < 3` holds.
+    simp
 
 -- End the memtable-fold namespace.
 end Regolith.MemTableFold
