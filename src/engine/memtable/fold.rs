@@ -398,17 +398,14 @@ impl FoldIndex {
             Some(entry) => entry,
             None => {
                 let fresh = Arc::new(KeyFolds::new());
-                if keys
-                    .insert_if_absent(key.to_vec(), Arc::clone(&fresh))
-                    .is_none()
-                {
-                    // The key's own bytes: taken once, given back with the
-                    // memtable.
-                    key_bytes = (key.len() + size_of::<KeyFolds>()) as isize;
-                    fresh
-                } else {
-                    keys.get(key)
-                        .expect("a key another thread inserted a moment ago is there")
+                match keys.insert_if_absent(key.to_vec(), Arc::clone(&fresh)) {
+                    None => {
+                        // The key's own bytes: taken once, given back with the
+                        // memtable.
+                        key_bytes = (key.len() + size_of::<KeyFolds>()) as isize;
+                        fresh
+                    }
+                    Some(existing) => existing,
                 }
             }
         };
