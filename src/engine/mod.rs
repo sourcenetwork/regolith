@@ -490,7 +490,7 @@ impl Default for EngineOptions {
             compaction_filter: None,
             prefix_extractor: None,
             merge_operator: None,
-            memtable_merge_fold: Some(crate::engine::memtable::fold::DEFAULT_OPERANDS),
+            memtable_merge_fold: None,
             listeners: Vec::new(),
             transaction_hooks: None,
             keyring: None,
