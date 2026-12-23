@@ -322,11 +322,7 @@ struct MemtableLevelIter {
 }
 
 impl MemtableLevelIter {
-    fn new(
-        mt: Arc<MemTable>,
-        snapshot_seq: u64,
-        tombstones: &Arc<RangeTombstoneSet>,
-    ) -> Self {
+    fn new(mt: Arc<MemTable>, snapshot_seq: u64, tombstones: &Arc<RangeTombstoneSet>) -> Self {
         let folded = mt.has_folds();
         Self {
             mt,
