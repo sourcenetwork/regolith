@@ -117,6 +117,7 @@ impl MemTable {
         // ends the chain; an operand fold leaves it open, so an older source
         // still supplies the base it builds on.
         if let Some(fold) = fold {
+            self.note_fold_served();
             let is_value = fold.is_value();
             let kind = if is_value {
                 VALUE_TYPE_VALUE

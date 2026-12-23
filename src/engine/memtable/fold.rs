@@ -123,6 +123,7 @@ use super::super::internal_key::{
 use crate::DbSlice;
 use crate::engine::merge_call;
 use crate::options::MergeOperator;
+use crate::statistics::{Statistics, Ticker};
 use crate::sync::OnceCell;
 use crate::sync::internal::{AtomicUsize, Ordering};
 
@@ -295,6 +296,15 @@ pub(super) struct Run<'m> {
     pub(super) base: RunBase<'m>,
 }
 
+/// Why a run did not produce a fold to publish.
+pub(super) enum FoldUnmade {
+    /// The operator declined the fold.
+    Declined,
+    /// The computed fold outgrew the reservation and the budget has no room
+    /// for the growth.
+    OverBudget,
+}
+
 impl Run<'_> {
     /// The sequence of the run's newest operand, which is where its fold
     /// sits.
@@ -313,8 +323,8 @@ impl Run<'_> {
         prefixed: &[u8],
         seq: u64,
         charge: &mut Reservation,
-    ) -> Option<Fold> {
-        let (newest, _) = *self.operands.first()?;
+    ) -> Result<Fold, FoldUnmade> {
+        let (newest, _) = *self.operands.first().ok_or(FoldUnmade::Declined)?;
         debug_assert_eq!(newest, seq);
         // Oldest first, the order both operator methods take.
         let mut oldest_first = self.operands.iter().rev().map(|(_, bytes)| *bytes);
@@ -324,53 +334,53 @@ impl Run<'_> {
             .base
             .low()
             .unwrap_or_else(|| self.operands.last().map_or(seq, |(seq, _)| *seq));
-        let (kind, bytes) = match &self.base {
+        let made = match &self.base {
             RunBase::Value { bytes: base, .. } => {
                 let operands: Vec<&[u8]> = oldest_first.collect();
-                (
-                    VALUE_TYPE_VALUE,
-                    merge_call::full_merge(op, prefixed, Some(*base), &operands)?,
-                )
+                merge_call::full_merge(op, prefixed, Some(*base), &operands)
+                    .map(|bytes| (VALUE_TYPE_VALUE, bytes))
             }
             RunBase::Deleted { .. } => {
                 let operands: Vec<&[u8]> = oldest_first.collect();
-                (
-                    VALUE_TYPE_VALUE,
-                    merge_call::full_merge(op, prefixed, None, &operands)?,
-                )
+                merge_call::full_merge(op, prefixed, None, &operands)
+                    .map(|bytes| (VALUE_TYPE_VALUE, bytes))
             }
             RunBase::Fold(previous) if previous.is_value() => {
                 let operands: Vec<&[u8]> = oldest_first.collect();
-                (
-                    VALUE_TYPE_VALUE,
-                    merge_call::full_merge(op, prefixed, Some(previous.bytes()), &operands)?,
-                )
+                merge_call::full_merge(op, prefixed, Some(previous.bytes()), &operands)
+                    .map(|bytes| (VALUE_TYPE_VALUE, bytes))
             }
             RunBase::Fold(previous) => {
                 // The run continues an operand fold: it holds operands alone,
                 // and a read applies the result onto the older source's base.
-                let folded = oldest_first.try_fold(previous.bytes().to_vec(), |folded, next| {
-                    merge_call::partial_merge(op, prefixed, &folded, next)
-                })?;
-                (VALUE_TYPE_MERGE, folded)
+                oldest_first
+                    .try_fold(previous.bytes().to_vec(), |folded, next| {
+                        merge_call::partial_merge(op, prefixed, &folded, next)
+                    })
+                    .map(|folded| (VALUE_TYPE_MERGE, folded))
             }
             RunBase::End => {
                 // No base in this memtable: the fold holds operands alone,
                 // and a read applies the result onto the base an older source
                 // holds.
-                let oldest = oldest_first.next()?.to_vec();
-                let folded = oldest_first.try_fold(oldest, |folded, next| {
-                    merge_call::partial_merge(op, prefixed, &folded, next)
-                })?;
-                (VALUE_TYPE_MERGE, folded)
+                oldest_first.next().and_then(|oldest| {
+                    oldest_first
+                        .try_fold(oldest.to_vec(), |folded, next| {
+                            merge_call::partial_merge(op, prefixed, &folded, next)
+                        })
+                        .map(|folded| (VALUE_TYPE_MERGE, folded))
+                })
             }
         };
+        let (kind, bytes) = made.ok_or(FoldUnmade::Declined)?;
         let internal = encode_internal_key(prefixed, seq, kind);
         // The estimate the read reserved settles to the buffer's real size,
         // taking more of the budget if the operator grew it past the
         // estimate; no room for that, and the fold is not kept.
-        let charge = charge.split(FoldBuf::size(bytes.len(), internal.len()))?;
-        Some(Fold {
+        let charge = charge
+            .split(FoldBuf::size(bytes.len(), internal.len()))
+            .ok_or(FoldUnmade::OverBudget)?;
+        Ok(Fold {
             seq,
             low,
             kind,
@@ -427,6 +437,8 @@ pub(crate) struct FoldIndex {
     /// takes no ordering with the folds themselves and is
     /// [`Relaxed`](Ordering::Relaxed) in both directions.
     held: AtomicUsize,
+    /// Where fold counters go, absent when the caller kept no statistics.
+    statistics: Option<Arc<Statistics>>,
 }
 
 impl FoldIndex {
@@ -434,12 +446,33 @@ impl FoldIndex {
     /// folds may hold at most `budget` heap bytes.
     ///
     /// Not `const` under loom: the mock allocates its own state.
-    pub(crate) fn new(budget: usize) -> Self {
+    pub(crate) fn new(budget: usize, statistics: Option<Arc<Statistics>>) -> Self {
         Self {
             keys: OnceCell::new(),
             budget: Arc::new(FoldBudget::new(budget)),
             held: AtomicUsize::new(0),
+            statistics,
         }
+    }
+
+    /// Add one to a fold ticker, when the engine has statistics.
+    #[inline]
+    fn tick(&self, ticker: Ticker) {
+        if let Some(statistics) = &self.statistics {
+            statistics.add(ticker, 1);
+        }
+    }
+
+    /// Count a fold a read took in place of the entries it covers.
+    #[inline]
+    pub(super) fn note_served(&self) {
+        self.tick(Ticker::FoldServed);
+    }
+
+    /// Count a computed fold the budget had no room for.
+    #[inline]
+    pub(super) fn note_over_budget(&self) {
+        self.tick(Ticker::FoldOverBudget);
     }
 
     /// Whether any fold is held, as one load.
@@ -479,6 +512,9 @@ impl FoldIndex {
                     .then_some(Admit::Refused)
             });
             if let Some(early) = early {
+                if matches!(&early, Admit::Refused) {
+                    self.tick(Ticker::FoldRefused);
+                }
                 return early;
             }
         }
@@ -489,7 +525,10 @@ impl FoldIndex {
         };
         match Reservation::take(&self.budget, wanted) {
             Some(reservation) => Admit::Room(reservation),
-            None => Admit::Refused,
+            None => {
+                self.tick(Ticker::FoldOverBudget);
+                Admit::Refused
+            }
         }
     }
 
@@ -517,7 +556,10 @@ impl FoldIndex {
                 let overhead = key_overhead(key);
                 // A key that was absent at admit already reserved its bytes;
                 // one that appeared since takes them now.
-                let charge = reservation.split(overhead)?;
+                let Some(charge) = reservation.split(overhead) else {
+                    self.tick(Ticker::FoldOverBudget);
+                    return None;
+                };
                 let fresh = Arc::new(KeyFolds::new());
                 match keys.insert_if_absent(key.to_vec(), Arc::clone(&fresh)) {
                     None => {
@@ -548,7 +590,12 @@ impl FoldIndex {
             let kept = at >= excess;
             if entry.folds.compare_and_swap(&held, next).is_ok() {
                 adjust(&self.held, 1 - excess as isize);
-                return kept.then_some(fold);
+                if kept {
+                    self.tick(Ticker::FoldRecorded);
+                    return Some(fold);
+                }
+                self.tick(Ticker::FoldRefused);
+                return None;
             }
         }
     }

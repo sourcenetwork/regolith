@@ -23,6 +23,7 @@ use super::range_tombstone::RangeTombstone;
 use super::skiplist::{ArenaSkipList, InsertHint, NodeRef};
 use crate::DbSlice;
 use crate::options::MergeOperator;
+use crate::statistics::Statistics;
 use crate::sync::internal::Arc;
 
 /// The operator's own handle, which outlives no loom model: the caller's
@@ -55,6 +56,8 @@ pub(crate) struct MemTableConfig {
     /// is a configuration no open produces; it folds nothing, as an operator
     /// that declines does.
     merge_operator: Option<OperatorArc<dyn MergeOperator>>,
+    /// Where fold counters go, absent when the caller kept no statistics.
+    statistics: Option<OperatorArc<Statistics>>,
 }
 
 impl MemTableConfig {
@@ -74,6 +77,7 @@ impl MemTableConfig {
             profile,
             fold_operands: None,
             merge_operator: None,
+            statistics: None,
         }
     }
 
@@ -87,6 +91,12 @@ impl MemTableConfig {
     ) -> Self {
         self.fold_operands = operands;
         self.merge_operator = operator;
+        self
+    }
+
+    /// Count memtable fold events in `statistics`, when the engine has it.
+    pub(crate) fn statistics(mut self, statistics: Option<OperatorArc<Statistics>>) -> Self {
+        self.statistics = statistics;
         self
     }
 
@@ -177,7 +187,7 @@ impl MemTable {
         Ok(Self {
             list,
             range_tombstones: TombstoneLog::new(),
-            folds: fold::FoldIndex::new(config.budget),
+            folds: fold::FoldIndex::new(config.budget, config.statistics.clone()),
             fold_settings: config.fold_operands.zip(config.merge_operator.clone()),
             sealed_wal: OnceLock::new(),
             sealed_seq: OnceLock::new(),
@@ -287,6 +297,12 @@ impl MemTable {
         snapshot_seq: u64,
     ) -> Option<fold::Fold> {
         self.folds.at_or_below(user_key, snapshot_seq)
+    }
+
+    /// Count a fold this read took in place of the entries it covers.
+    #[inline]
+    pub(crate) fn note_fold_served(&self) {
+        self.folds.note_served();
     }
 
     /// The newest fold this memtable holds for `user_key` at or below
@@ -419,9 +435,16 @@ impl MemTable {
             super::callback::contain("MergeOperator", || {
                 run.fold(operator.as_ref(), key, seq, &mut reservation)
             })
-            .unwrap_or_default()
+            .unwrap_or(Err(fold::FoldUnmade::Declined))
         };
-        let folded = folded?;
+        let folded = match folded {
+            Ok(folded) => folded,
+            Err(fold::FoldUnmade::Declined) => return None,
+            Err(fold::FoldUnmade::OverBudget) => {
+                self.folds.note_over_budget();
+                return None;
+            }
+        };
         debug_assert_eq!(folded.low, low);
         self.folds.publish(key, folded, reservation)
     }

@@ -717,7 +717,8 @@ impl RegolithEngine {
             options.write_buffer_size,
             options.max_write_buffer_number,
         )
-        .fold_merges(options.memtable_merge_fold, options.merge_operator.clone());
+        .fold_merges(options.memtable_merge_fold, options.merge_operator.clone())
+        .statistics(options.statistics.clone());
         let memtable = Arc::new(MemTable::new(&memtable_config)?);
         let wal_files = wal_scan::live_removing_staged(&*env, &wal_dir, version.min_wal_id)?;
 
@@ -987,7 +988,8 @@ impl RegolithEngine {
             options.write_buffer_size,
             options.max_write_buffer_number,
         )
-        .fold_merges(options.memtable_merge_fold, options.merge_operator.clone());
+        .fold_merges(options.memtable_merge_fold, options.merge_operator.clone())
+        .statistics(options.statistics.clone());
         let mut version_set = VersionSet::open_read_only(
             &env,
             db_dir,

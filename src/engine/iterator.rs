@@ -615,6 +615,7 @@ impl MemtableLevelIter {
     /// Point `curr` at `user_key`'s fold, as its synthetic entry. The key and
     /// value are the index's own buffers, shared rather than copied.
     fn set_fold(&mut self, fold: &fold::Fold) {
+        self.mt.note_fold_served();
         self.curr = Some((fold.internal_slice(), fold.value_slice()));
         self.served = true;
     }

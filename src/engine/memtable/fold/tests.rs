@@ -1018,7 +1018,7 @@ fn the_fold_index_holds_no_fold_past_its_budget() {
     // budget is what bounds them: folds of many keys recorded with no write
     // between must stay within it, and a fold past it is not held.
     const BUDGET: usize = 16 * 1024;
-    let index = super::FoldIndex::new(BUDGET);
+    let index = super::FoldIndex::new(BUDGET, None);
     let mut held = 0;
     for i in 0..64u64 {
         let key = format!("hot{i:04}").into_bytes();
@@ -1048,7 +1048,7 @@ fn an_evicted_fold_stays_charged_until_its_last_reader_drops_it() {
     // by the list it was retired in until kovan frees that; its bytes are on
     // the heap until both let go, so the budget must count them until then
     // and give them back after.
-    let index = super::FoldIndex::new(1 << 20);
+    let index = super::FoldIndex::new(1 << 20, None);
     let key = b"hot".to_vec();
     assert!(index.record(&key, 1, vec![7; 1000]));
     let reader = index.at_or_below(&key, 1).expect("the first fold");
@@ -1078,7 +1078,7 @@ fn an_evicted_fold_stays_charged_until_its_last_reader_drops_it() {
 
 #[test]
 fn a_fold_below_a_full_key_is_refused_before_it_is_computed() {
-    let index = super::FoldIndex::new(1 << 20);
+    let index = super::FoldIndex::new(1 << 20, None);
     let key = b"hot".to_vec();
     for seq in 10..(10 + super::RETAINED as u64) {
         assert!(index.record(&key, seq, vec![7; 100]));
