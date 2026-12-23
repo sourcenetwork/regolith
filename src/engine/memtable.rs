@@ -276,6 +276,20 @@ impl MemTable {
     }
 
     /// The newest fold this memtable holds for `user_key` at or below
+    /// `snapshot_seq`, without checking range tombstones. A caller whose
+    /// tombstones span every source checks [`fold::Fold::survives`] with the
+    /// newest covering sequence, and only needs to look it up when this
+    /// finds a fold.
+    #[inline]
+    pub(crate) fn fold_at_or_below_held(
+        &self,
+        user_key: &[u8],
+        snapshot_seq: u64,
+    ) -> Option<fold::Fold> {
+        self.folds.at_or_below(user_key, snapshot_seq)
+    }
+
+    /// The newest fold this memtable holds for `user_key` at or below
     /// `snapshot_seq`, if any. A read takes the fold in place of the key's
     /// entries at or below its sequence.
     ///

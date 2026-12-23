@@ -473,9 +473,12 @@ impl MemtableLevelIter {
     /// seek asked for.
     fn fold_of(&mut self, seq: u64, from: Option<&[u8]>, forward: bool) -> Option<fold::Fold> {
         if !self.planned || self.plan_key.as_slice() != self.key.as_slice() {
+            // The fold lookup first: a key without one needs no tombstone
+            // search, which is most keys of a memtable that folds a hot one.
             let held = self
                 .mt
-                .fold_at_or_below_hidden(&self.key, self.snapshot_seq, self.hidden());
+                .fold_at_or_below_held(&self.key, self.snapshot_seq)
+                .filter(|fold| fold.survives(self.hidden()));
             let usable = held.filter(|fold| {
                 from.is_none_or(|from| {
                     let ordering = compare_internal_keys(fold.internal(), from);
