@@ -704,22 +704,6 @@ fn a_panicking_operator_leaves_the_operands_and_does_not_fail_the_read() {
     );
 }
 
-/// The chain a memtable read collects for `key` at `snapshot_seq`, through the
-/// first terminator: what `get_with_merge` walks, range tombstone aside.
-fn chain_of(mt: &MemTable, key: &[u8], snapshot_seq: u64) -> Vec<(u64, u8)> {
-    let hidden = mt.covering_range_tombstone_seq(key, snapshot_seq);
-    let mut chain = crate::engine::MergeChain::default();
-    let _ = mt.collect_merge_chain(
-        &LookupKey::from_prefixed(key, snapshot_seq),
-        hidden,
-        &mut chain,
-    );
-    chain
-        .iter()
-        .map(|(seq, value_type, _)| (*seq, *value_type))
-        .collect()
-}
-
 #[test]
 fn a_range_tombstone_under_a_run_folds_only_the_operands_above_it() {
     // A range delete hides the entries at or below its sequence, including the

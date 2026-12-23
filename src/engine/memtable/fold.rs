@@ -30,8 +30,9 @@
 //! # Who makes a fold
 //!
 //! Only a reader, and only over a snapshot it may rely on. A read of a key
-//! walks its operands anyway, so a read that walked [`DEFAULT_OPERANDS`] or
-//! more of them folds the run it walked and records it here; every read after
+//! walks its operands anyway, so a read that walked the configured number of
+//! operands or more folds the run it walked and records it here; every read
+//! after
 //! it steps over those operands instead. Nothing on the commit or apply path
 //! folds, walks a run or computes anything: an apply inserts its entry and
 //! returns.
@@ -62,8 +63,8 @@
 //!
 //! A fold's run is the entries above the key's previous fold in this
 //! memtable, or above its base when there is one, and a reader folds the
-//! whole run it walked once that run holds [`DEFAULT_OPERANDS`] or more
-//! operands. Its bytes therefore hold the key's whole state at its sequence
+//! whole run it walked once that run holds the configured number of
+//! operands or more. Its bytes therefore hold the key's whole state at its sequence
 //! for a `VALUE` fold - the base and every operand over it - and every
 //! operand over the older source's base for a `MERGE` fold. Either way a
 //! reader at or above the fold's sequence may stop at the fold: every entry
@@ -112,7 +113,6 @@
 //! holds stays counted until it is really gone.
 
 use std::mem::size_of;
-use std::num::NonZeroUsize;
 use std::sync::Arc;
 
 use kovan_map::HopscotchMap;
@@ -126,13 +126,6 @@ use crate::options::MergeOperator;
 use crate::statistics::{Statistics, Ticker};
 use crate::sync::OnceCell;
 use crate::sync::internal::{AtomicUsize, Ordering};
-
-/// The operands one fold covers, when the caller does not choose.
-///
-/// A read of a folded key holds at most about this many operands. A larger
-/// value delays folding and pays more per read until a key folds; a smaller
-/// one folds sooner.
-pub(crate) const DEFAULT_OPERANDS: NonZeroUsize = NonZeroUsize::new(16).unwrap();
 
 /// The folds one key keeps. Older ones serve only snapshots below them, and a
 /// snapshot that finds none reads the operands, which is always correct and

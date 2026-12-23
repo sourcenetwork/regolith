@@ -51,50 +51,50 @@
 \* fold a tombstone reaches into (the Tombstone mutant skips that check).
 \*
 \* Correspondence (source lines at this change):
-\* seqs: MemTable::put (src/engine/memtable.rs:230), MemTable::merge
-\*   (src/engine/memtable.rs:243) and MemTable::delete_range
-\*   (src/engine/memtable.rs:449) insert the decided writes.
+\* seqs: MemTable::put (src/engine/memtable.rs:240), MemTable::merge
+\*   (src/engine/memtable.rs:253) and MemTable::delete_range
+\*   (src/engine/memtable.rs:492) insert the decided writes.
 \* applied: Ordered::commit_alone and pipeline.rs::settle apply decided
 \*   slots out of order (src/engine/commit/ordered.rs, pipeline.rs);
 \*   Ordered::roll_back rebuilds the memtable and resets `mem_used`
 \*   (src/engine/commit/ordered.rs:759).
 \* folds: FoldIndex in src/engine/memtable/fold.rs. MemTable::fold_long_run
-\*   (src/engine/memtable.rs:324) records one: FoldIndex::admit
-\*   (src/engine/memtable/fold.rs:471) reserves its bytes before the operator
-\*   runs and FoldIndex::publish (src/engine/memtable/fold.rs:505) keeps
-\*   RETAINED. FoldBudget::reserve (src/engine/memtable/fold.rs:697) and adjust
-\*   (src/engine/memtable/fold.rs:714) cap the fold bytes; a fold buffer's
-\*   Charge gives them back when it is freed (fold.rs:663), so the real count
+\*   (src/engine/memtable.rs:354) records one: FoldIndex::admit
+\*   (src/engine/memtable/fold.rs:504) reserves its bytes before the operator
+\*   runs and FoldIndex::publish (src/engine/memtable/fold.rs:544) keeps
+\*   RETAINED. FoldBudget::reserve (src/engine/memtable/fold.rs:744) and adjust
+\*   (src/engine/memtable/fold.rs:761) cap the fold bytes; a fold buffer's
+\*   Charge gives them back when it is freed (fold.rs:710), so the real count
 \*   is at least HeldBytes and the code refuses at least where the model does.
-\*   MemTable::fold_at_or_below_hidden (src/engine/memtable.rs:293) applies
-\*   the tombstone check via Fold::survives (src/engine/memtable/fold.rs:171).
+\*   MemTable::fold_at_or_below_hidden (src/engine/memtable.rs:323) applies
+\*   the tombstone check via Fold::survives (src/engine/memtable/fold.rs:172).
 \* published: ReadHorizon::publish (src/engine/read_horizon.rs:59), called
 \*   by visible_seq.publish(last) after a settle
 \*   (src/engine/commit/ordered.rs:368, ordered.rs:689, pipeline.rs:921).
-\* dropped: FoldIndex::publish's RETAINED trim (src/engine/memtable/fold.rs:547).
+\* dropped: FoldIndex::publish's RETAINED trim (src/engine/memtable/fold.rs:589).
 \* Init: RegolithEngine::open (src/engine/mod.rs:682).
 \* Commit: commit/pipeline.rs::decide (pipeline.rs:471) and descriptor.rs.
 \* Apply: Ordered::commit_alone (ordered.rs:302) and pipeline.rs::settle
 \*   (pipeline.rs:724).
 \* Publish: visible_seq.publish (ordered.rs:368, ordered.rs:689,
 \*   pipeline.rs:921) calling ReadHorizon::publish (read_horizon.rs:59).
-\* Record: MemTable::fold_long_run (src/engine/memtable.rs:324),
-\*   FoldIndex::admit (src/engine/memtable/fold.rs:471) and
-\*   FoldIndex::publish (src/engine/memtable/fold.rs:505).
+\* Record: MemTable::fold_long_run (src/engine/memtable.rs:354),
+\*   FoldIndex::admit (src/engine/memtable/fold.rs:504) and
+\*   FoldIndex::publish (src/engine/memtable/fold.rs:544).
 \* Replay: replay_logs (src/engine/recovery.rs:37) and
 \*   rewrite_recovered_memtable_to_wal (src/engine/recovery.rs:268).
-\* RefRead: RegolithEngine::get_with_merge (src/engine/mod.rs:1935) over
-\*   MemTable::collect_merge_chain (src/engine/memtable/key_walk.rs:79).
+\* RefRead: RegolithEngine::get_with_merge (src/engine/mod.rs:1937) over
+\*   MemTable::collect_merge_chain (src/engine/memtable/key_walk.rs:78).
 \* ReadPoint: same collect_merge_chain walk.
-\* ReadScan: MemtableLevelIter (src/engine/iterator.rs:270), its fold_of
-\*   (src/engine/iterator.rs:469), step_forward (iterator.rs:509) and
-\*   step_backward (iterator.rs:559) handling the from filter, the sticky
+\* ReadScan: MemtableLevelIter (src/engine/iterator.rs:276), its fold_of
+\*   (src/engine/iterator.rs:470), step_forward (iterator.rs:515) and
+\*   step_backward (iterator.rs:565) handling the from filter, the sticky
 \*   plan (planned/plan_key), served, and the skip past covered entries.
 \* FoldKind/FoldStale: commit/read_rules.rs:534, ReadRule::Parts and touches.
 \* INV_Reads: every_snapshot_reads_as_the_unfolded_memtable_does
 \*   (src/engine/memtable/fold/tests.rs:256).
-\* INV_Scan: fold_scan_tests (src/engine/iterator.rs:2992) and
-\*   fold_cursor_tests (src/engine/iterator.rs:3345).
+\* INV_Scan: fold_scan_tests (src/engine/iterator.rs:3000) and
+\*   fold_cursor_tests (src/engine/iterator.rs:3353).
 \* INV_Validation: read_rules.rs:379 fold_validation_tests.
 \* INV_Budget: the_fold_index_holds_no_fold_past_its_budget
 \*   (src/engine/memtable/fold/tests.rs:1016).

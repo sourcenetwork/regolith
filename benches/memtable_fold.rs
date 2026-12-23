@@ -35,27 +35,12 @@ use regolith::{Options, Statistics, Ticker};
 
 use common::fold_workload::{self, Cli, RowOptions};
 
-/// A sum of one `u64` a write, so the fold's bytes are a value's.
-struct Sum;
-
-impl MergeOperator for Sum {
-    fn name(&self) -> &'static str {
-        "sum"
-    }
-
-    fn full_merge(&self, _key: &[u8], base: Option<&[u8]>, operands: &[&[u8]]) -> Option<Vec<u8>> {
-        let mut total = base.map_or(0u64, |base| u64::from_be_bytes(base.try_into().unwrap()));
-        for operand in operands {
-            total = total.wrapping_add(u64::from_be_bytes((*operand).try_into().unwrap()));
-        }
-        Some(total.to_be_bytes().to_vec())
-    }
-
-    fn partial_merge(&self, _key: &[u8], left: &[u8], right: &[u8]) -> Option<Vec<u8>> {
-        let left = u64::from_be_bytes(left.try_into().unwrap());
-        let right = u64::from_be_bytes(right.try_into().unwrap());
-        Some(left.wrapping_add(right).to_be_bytes().to_vec())
-    }
+/// One row's options: the shared baseline plus the fold option under test.
+fn open(fold_on: bool, statistics: Arc<Statistics>) -> Options {
+    let options = fold_workload::options_with(statistics);
+    options.memtable_merge_fold(
+        fold_on.then(|| NonZeroUsize::new(fold_workload::FOLD_OPERANDS).unwrap()),
+    )
 }
 
 /// The branch's fold counters, beside the shared tickers.
@@ -72,26 +57,14 @@ fn extra(statistics: &Statistics) -> Vec<(&'static str, u64)> {
 }
 
 fn main() {
-    let (unfolded, _dir) = build(None);
-    let (folded, _dir) = build(Some(FOLD_OPERANDS));
-
-    // The reads that fold the hot keys: the same count on both databases, so
-    // the only difference the scan is timed under is the folds.
-    let warmups = OPERANDS / FOLD_OPERANDS;
-    for _ in 0..warmups {
-        for i in 0..HOT_KEYS {
-            for db in [&unfolded, &folded] {
-                let _ = db.get(&key(i)).unwrap();
-            }
-        }
-    }
-
-    let expected = u64::try_from(OPERANDS).unwrap();
-    let read = |db: &Db| {
-        db.get(&key(0))
-            .unwrap()
-            .map(|value| u64::from_be_bytes(value.try_into().unwrap()))
+    let cli = Cli::parse();
+    let modes = fold_workload::select_modes(cli.mode.as_deref());
+    fold_workload::print_header("memtable fold gates", &cli, Some(cli.rep_ms), &modes);
+    let options = RowOptions {
+        cli: &cli,
+        modes: &modes,
+        open: &open,
+        extra: &extra,
     };
-    );
     fold_workload::run_selected(&options);
 }
