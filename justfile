@@ -1453,6 +1453,16 @@ tla:
     check MC_TombstoneLog_Red_HorizonFirst    RED PublishedSeen
     check MC_TombstoneLog_Red_LoadStore       RED OneSlotEach
     check MC_TombstoneLog_Red_LoadStore_Lost  RED PublishedSeen
+    # A forward scan skips a rewritten key's older versions by seeking the
+    # active memtable to a probe while writers insert concurrently, the
+    # pipeline applies out of seq order, and TailingIter reads at u64::MAX.
+    # The seek and repeated advances must land on the same next user key.
+    # Lean: Regolith/IteratorSkipVersions.lean, probe_ordering,
+    # probe_below_greater, skip_lands_where_advances,
+    # skip_lands_after_repeated_advances, skip_unique_after_advances.
+    spec=IteratorSkipVersions
+    check MC_IteratorSkipVersions_Green                  GREEN
+    check MC_IteratorSkipVersions_Red_ProbeCrossesNext   RED SameNextUserKey
     # Lazy kovan-reclaimed sorted range index over `TxnBuffer` for uncommitted
     # range scans. Lean: Regolith/TxnBufferRangeIndex.lean,
     # withMerged_preserves_inv, collectMatchingKeys_mem, inv_reachable,
