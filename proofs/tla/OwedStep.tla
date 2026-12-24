@@ -171,7 +171,8 @@ VARIABLES
   \* How many sealed memtables wait for their flush: the frozen list of the read view
   \* (ReadView::frozen, src/engine/read_view.rs). A number.
   frozen,
-  \* How many files L0 holds (Version::levels[0], src/engine/manifest.rs). A number.
+  \* How many files L0 holds (Version::levels[0], src/engine/manifest.rs; Version::plan mirrors
+  \* that list for reads). A number.
   l0,
   \* TRUE when one step of background work is owed: the OWED_STEP bit of RegolithEngine::owed, an
   \* atomic byte (src/engine/background_step.rs).

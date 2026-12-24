@@ -52,6 +52,7 @@ use std::sync::Arc;
 use crate::env::{BufferedWriter, Env, WriteMode};
 
 use super::checksum;
+use super::range_tombstone::RangeTombstoneSet;
 use super::seal::Keyring;
 use super::sstable::{
     Deletions, LiveSst, MetadataPolicy, SsTableMeta, SsTableReader, sst_filename,
@@ -99,6 +100,11 @@ pub(crate) struct Version {
     /// ([`SsTableMeta::deletions`] is `None`): what is left for the census.
     /// Kept as edits apply, so reading it walks nothing.
     pub(crate) uncounted: usize,
+    /// Read plan cached for iterators: per level, the tables holding point
+    /// entries in level order (L0 in age order, deeper levels in sorted-run
+    /// order), and every table's range tombstones merged once.
+    pub(crate) plan: Vec<Arc<[Arc<LiveSst>]>>,
+    pub(crate) sst_tombstones: Arc<RangeTombstoneSet>,
 }
 
 impl Version {
@@ -109,7 +115,34 @@ impl Version {
             last_seq: 0,
             min_wal_id: 0,
             uncounted: 0,
+            plan: (0..MAX_LEVELS).map(|_| Arc::from([])).collect(),
+            sst_tombstones: Arc::new(RangeTombstoneSet::default()),
         }
+    }
+
+    /// Recompute [`Self::plan`] and [`Self::sst_tombstones`] from `levels`.
+    /// Must follow any change to `levels`, since the engine publishes those
+    /// two to every iterator it opens.
+    pub(crate) fn rebuild_plan(&mut self) {
+        self.plan = self
+            .levels
+            .iter()
+            .map(|files| {
+                files
+                    .iter()
+                    .filter(|f| f.meta.num_entries > 0)
+                    .cloned()
+                    .collect::<Vec<_>>()
+                    .into()
+            })
+            .collect();
+        let tombstones: Vec<_> = self
+            .levels
+            .iter()
+            .flat_map(|files| files.iter())
+            .flat_map(|f| f.reader.range_tombstones().iter().cloned())
+            .collect();
+        self.sst_tombstones = Arc::new(RangeTombstoneSet::from_vec(tombstones));
     }
 
     /// Number of SSTables at L0.
@@ -1048,20 +1081,29 @@ impl VersionSet {
 
         let mut version = (*self.current()).clone();
 
+        // Whether this batch touched a level's tables, and so whether the
+        // cached read plan has to be rebuilt.
+        let mut plan_dirty = false;
+
         for edit in edits {
             match edit {
                 VersionEdit::AddFile { level, file } => {
                     version.add_file(*level, Arc::clone(file));
+                    plan_dirty = true;
                 }
                 VersionEdit::RemoveFile { level, file_id } => {
                     version.remove_file(*level, *file_id);
+                    plan_dirty = true;
                 }
                 VersionEdit::CountFile {
                     level,
                     file_id,
                     deletions,
                 } => {
+                    // Counting replaces the table's Arc, so the plan must
+                    // follow or it keeps the old one alive.
                     version.count_file(*level, *file_id, *deletions);
+                    plan_dirty = true;
                 }
                 VersionEdit::SetLastSeq(seq) => {
                     version.last_seq = raised_last_seq(version.last_seq, *seq);
@@ -1081,6 +1123,7 @@ impl VersionSet {
                     version.last_seq = 0;
                     version.next_file_id = *next_file_id;
                     version.min_wal_id = *min_wal_id;
+                    plan_dirty = true;
                 }
             }
         }
@@ -1102,6 +1145,10 @@ impl VersionSet {
             version.levels_are_sorted_runs(),
             "a level below L0 holds tables that overlap beyond a shared boundary key"
         );
+
+        if plan_dirty {
+            version.rebuild_plan();
+        }
 
         // The move an open made of overlapping levels goes in the same
         // batch, in front: the log then replays to the version the edits
@@ -1541,6 +1588,7 @@ impl VersionSet {
                 ),
             ));
         }
+        version.rebuild_plan();
 
         Ok(ManifestReplay {
             valid_len,

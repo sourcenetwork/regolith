@@ -168,6 +168,10 @@ name = "point_read"
 harness = false
 
 [[bench]]
+name = "iter_open"
+harness = false
+
+[[bench]]
 name = "write_durable"
 harness = false
 

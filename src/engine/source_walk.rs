@@ -361,6 +361,7 @@ mod tests {
         let tombstone_only = live_table(&dir, 2, &[], &[(b"m", b"p", 10)]);
         let mut version = Version::new();
         version.levels[1] = vec![holder, tombstone_only];
+        version.rebuild_plan();
         assert!(version.levels_are_sorted_runs());
         let view = view_over(version);
         let at = |place: &str, rt| (place.to_string(), rt);
@@ -406,6 +407,7 @@ mod tests {
             .collect();
         let mut version = Version::new();
         version.levels[2] = tables;
+        version.rebuild_plan();
         let view = view_over(version);
 
         for n in 0..60 {
@@ -446,6 +448,7 @@ mod tests {
             &[],
         )];
         assert!(version.levels_are_sorted_runs());
+        version.rebuild_plan();
         let view = view_over(version);
 
         let dir = TempDir::new().unwrap();
