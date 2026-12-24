@@ -41,9 +41,7 @@
 //! oldest-seq first (because internal keys are `!seq`-sorted). We must
 //! scan the *entire* group before we know the latest visible version, so
 //! [`RegolithIterator::materialize_prev_visible`] accumulates the most recent
-//! visible entry seen and emits it once the group ends. It still steps
-//! through every version of a rewritten key: a known gap, since it must
-//! see the group's newest visible entry, which sorts last.
+//! visible entry seen and emits it once the group ends.
 //!
 //! # Known O(N) gaps in forward and reverse walks
 //!
@@ -90,7 +88,7 @@ use super::internal_key::{
     INTERNAL_KEY_SUFFIX_LEN, VALUE_TYPE_DELETION, VALUE_TYPE_MERGE, VALUE_TYPE_VALUE,
     compare_internal_keys, decode_internal_key, encode_internal_key, user_key_of,
 };
-use super::lookup_key::LookupKey;
+use super::lookup_key::{InlineBuf, LookupKey};
 use super::manifest::Version;
 use super::memtable::MemTable;
 use super::merge_call::apply_merge;
@@ -121,21 +119,13 @@ const MAX_SEQUENTIAL_VERSION_SKIPS: usize = 1;
 /// [`INTERNAL_KEY_SUFFIX_LEN`] `0xff` bytes. Under the internal-key order
 /// this probe sits above every version of `user_key` and below every version
 /// of any greater user key, as proved in
-/// `proofs/lean/Regolith/IteratorSkipVersions.lean`.
-fn above_all_versions_into(buf: &mut Vec<u8>, user_key: &[u8]) {
+/// `proofs/lean/Regolith/IteratorSkipVersions.lean`, and its position
+/// against a concurrently written memtable is modelled in
+/// `proofs/tla/IteratorSkipVersions.tla`.
+fn above_all_versions_into(buf: &mut InlineBuf, user_key: &[u8]) {
     buf.clear();
-    buf.reserve(user_key.len() + INTERNAL_KEY_SUFFIX_LEN);
     buf.extend_from_slice(user_key);
     buf.extend_from_slice(&[0xff; INTERNAL_KEY_SUFFIX_LEN]);
-}
-
-/// Build an internal-key probe strictly greater than every real entry for
-/// `user_key`. Used to seek past the last version of a user key when
-/// switching from reverse to forward iteration.
-fn above_all_versions(user_key: &[u8]) -> Vec<u8> {
-    let mut buf = Vec::new();
-    above_all_versions_into(&mut buf, user_key);
-    buf
 }
 
 /// A cursor into one ordered source that yields `(internal_key, value)`
@@ -1075,9 +1065,9 @@ impl LevelConcatIter {
 struct MergingIter {
     levels: Vec<LevelIter>,
     current_idx: Option<usize>,
-    /// The probe [`Self::skip_user_key`] seeks memtable levels to, reused
-    /// so a skip allocates nothing once it has grown to the key's size.
-    skip_target: Vec<u8>,
+    /// The probe [`Self::skip_user_key`] and the above-all-versions seeks
+    /// use, reused and kept inline so an ordinary key never allocates for it.
+    skip_target: InlineBuf,
     /// Table-level steps taken inside [`Self::skip_user_key`], so a test can
     /// tell a stepped table level from a sought one.
     #[cfg(test)]
@@ -1093,7 +1083,7 @@ impl MergingIter {
         Self {
             levels,
             current_idx: None,
-            skip_target: Vec::new(),
+            skip_target: InlineBuf::new(),
             #[cfg(test)]
             skip_table_steps: 0,
             #[cfg(test)]
@@ -1122,6 +1112,27 @@ impl MergingIter {
             lvl.seek(target)?;
         }
         self.pick_smallest();
+        Ok(())
+    }
+
+    /// Seek every level to the first entry above all versions of `user_key`.
+    fn seek_above_all_versions(&mut self, user_key: &[u8]) -> io::Result<()> {
+        above_all_versions_into(&mut self.skip_target, user_key);
+        for lvl in &mut self.levels {
+            lvl.seek(self.skip_target.as_slice())?;
+        }
+        self.pick_smallest();
+        Ok(())
+    }
+
+    /// Reverse-seek every level to the last entry at or below the probe
+    /// above all versions of `user_key`, landing on its oldest version.
+    fn seek_for_prev_above_all_versions(&mut self, user_key: &[u8]) -> io::Result<()> {
+        above_all_versions_into(&mut self.skip_target, user_key);
+        for lvl in &mut self.levels {
+            lvl.seek_for_prev(self.skip_target.as_slice())?;
+        }
+        self.pick_largest();
         Ok(())
     }
 
@@ -1169,17 +1180,17 @@ impl MergingIter {
             lvl.key()
                 .is_some_and(|ik| decode_internal_key(ik).0 == user_key)
         };
+        above_all_versions_into(&mut self.skip_target, user_key);
         for lvl in &mut self.levels {
             if !on_key(lvl) {
                 continue;
             }
             if matches!(lvl, LevelIter::Memtable(_)) {
-                above_all_versions_into(&mut self.skip_target, user_key);
-                lvl.seek(&self.skip_target)?;
+                lvl.seek(self.skip_target.as_slice())?;
                 if on_key(lvl) {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidData,
-                        "the internal-key comparator ordered a key's seek probe at or below one of its versions; check compare_internal_keys",
+                        "the store returned keys out of order while skipping older versions of a key; the data may be corrupt: restore the database from a backup.",
                     ));
                 }
                 #[cfg(test)]
@@ -1607,7 +1618,7 @@ impl RegolithIterator {
         self.pending_consume = false;
         self.upper_bound = upper;
         self.direction = Direction::Forward;
-        if let Err(e) = self.inner.seek(&above_all_versions(&key)) {
+        if let Err(e) = self.inner.seek_above_all_versions(&key) {
             self.error = Some(e);
         } else {
             // Armed with the last key handed out, as after a step.
@@ -1730,14 +1741,13 @@ impl RegolithIterator {
         self.pending_consume = false;
         self.upper_bound = None;
         self.direction = Direction::Reverse;
-        // Reverse-seek to the largest internal key ≤ `target`. Probe with
-        // `above_all_versions(target)` so `seek_for_prev` lands at the
-        // oldest-seq entry of `target` itself (or of the preceding user
-        // key if `target` isn't present). Walking reverse through a
-        // user-key group visits entries in ascending seq order, which is
-        // exactly what `materialize_prev_visible` expects.
-        let probe = above_all_versions(target);
-        if let Err(e) = self.inner.seek_for_prev(&probe) {
+        // Reverse-seek to the largest internal key ≤ the probe above all
+        // versions of `target`, so it lands at the oldest-seq entry of
+        // `target` itself (or of the preceding user key if `target` isn't
+        // present). Walking reverse through a user-key group visits entries
+        // in ascending seq order, which is exactly what
+        // `materialize_prev_visible` expects.
+        if let Err(e) = self.inner.seek_for_prev_above_all_versions(target) {
             self.error = Some(e);
         } else {
             self.materialize_prev_visible();
@@ -2373,8 +2383,7 @@ impl RegolithIterator {
         let Some((uk, _)) = &self.reverse_curr else {
             return;
         };
-        let probe = above_all_versions(uk);
-        if let Err(e) = self.inner.seek(&probe) {
+        if let Err(e) = self.inner.seek_above_all_versions(uk) {
             self.error = Some(e);
         }
         self.reverse_curr = None;
@@ -2500,7 +2509,7 @@ mod version_skip_tests {
         assert_eq!(iter.key(), Some(key(b"b").as_slice()));
         assert_eq!(iter.value(), Some(b"live".as_slice()));
         // Without the seek the step walks all VERSIONS - 1 older versions.
-        assert!(iter.visited <= 12, "visited {}", iter.visited);
+        assert!(iter.visited <= 4, "visited {}", iter.visited);
         iter.next();
         assert!(!iter.valid());
         assert!(iter.status().is_ok());
@@ -2514,7 +2523,7 @@ mod version_skip_tests {
         iter.seek(&key(b"a"));
         assert_eq!(iter.key(), Some(key(b"b").as_slice()));
         // Without the seek the deletion's group walks all VERSIONS versions.
-        assert!(iter.visited <= 12, "visited {}", iter.visited);
+        assert!(iter.visited <= 4, "visited {}", iter.visited);
         assert!(iter.status().is_ok());
     }
 
@@ -2603,7 +2612,7 @@ mod version_skip_tests {
         assert_eq!(iter.value(), Some(106u64.to_be_bytes().as_slice()));
         // `consume_user_key_forward` skips the base and every older version.
         assert!(iter.inner.skip_memtable_seeks >= 1, "no memtable skip");
-        assert!(iter.visited <= 20, "visited {}", iter.visited);
+        assert!(iter.visited <= 4, "visited {}", iter.visited);
         iter.next();
         assert_eq!(iter.key(), Some(key(b"c").as_slice()));
         assert_eq!(iter.value(), Some(b"live".as_slice()));
@@ -2619,7 +2628,7 @@ mod version_skip_tests {
         iter.next();
         assert_eq!(iter.key(), Some(key(b"b").as_slice()));
         assert!(iter.inner.skip_memtable_seeks >= 1, "no memtable skip");
-        assert!(iter.visited <= 12, "visited {}", iter.visited);
+        assert!(iter.visited <= 4, "visited {}", iter.visited);
         iter.prev();
         assert_eq!(iter.key(), Some(key(b"a").as_slice()));
         assert_eq!(iter.value(), Some(format!("{}", VERSIONS - 1).as_bytes()));
@@ -2642,7 +2651,7 @@ mod version_skip_tests {
         // `rt_seq > seq` consumes the whole rewritten group through
         // `consume_curr_user_key_forward`, which must skip past it.
         assert!(iter.inner.skip_memtable_seeks >= 1, "no memtable skip");
-        assert!(iter.visited <= 15, "visited {}", iter.visited);
+        assert!(iter.visited <= 4, "visited {}", iter.visited);
         assert!(iter.status().is_ok());
     }
 
@@ -2661,6 +2670,6 @@ mod version_skip_tests {
         iter.next();
         assert_eq!(iter.key(), Some(key(b"p/b").as_slice()));
         assert!(iter.status().is_ok());
-        assert!(iter.visited <= 16, "visited {}", iter.visited);
+        assert!(iter.visited <= 4, "visited {}", iter.visited);
     }
 }

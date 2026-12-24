@@ -254,5 +254,9 @@ import Regolith.TxnBufferRangeIndex
 -- A forward scan skips a rewritten key's older versions: the all-255 probe is
 -- above every version of its user key and below every greater user key, and
 -- seeking memtable levels while stepping table levels lands where repeated
--- advances past the group land. No TLA+ model: one scan's local walk.
+-- advances past the group land. The skip runs while writers insert into the
+-- active memtable, which a TailingIter at u64::MAX reads (src/tailing.rs:89, 215);
+-- `proofs/tla/IteratorSkipVersions.tla` checks a model whose Insert lands
+-- anywhere, including below the cursor, still lands the two strategies on the
+-- same next user key.
 import Regolith.IteratorSkipVersions
