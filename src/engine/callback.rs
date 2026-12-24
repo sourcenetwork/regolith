@@ -13,6 +13,10 @@
 //! it latches nothing: it fails that step alone, which reports the failure and
 //! is retried, as any failing flush is.
 //!
+//! A fold of a memtable's merge operands runs the caller's operator on a
+//! read, and its panic is contained the same way as a background step's:
+//! nothing latches and the read falls back to the operands.
+//!
 //! Anywhere else nothing is caught: the panic unwinds into the call that ran
 //! the code and fails only that call.
 //!
@@ -33,6 +37,11 @@ enum Mode {
     Commit,
     /// Caught inside a background step, which fails alone.
     Background,
+    /// Caught where a fold of a memtable's merge operands runs the caller's
+    /// operator on a read. A panic there leaves the operands as they are,
+    /// which changes a read's cost and never its answer, so it latches
+    /// nothing.
+    Fold,
 }
 
 thread_local! {
@@ -61,6 +70,27 @@ impl Drop for InCommit {
 /// The calling thread runs a background step until this drops.
 pub(crate) struct InBackground {
     outer: Mode,
+}
+
+/// The calling thread folds a memtable's merge operands until this drops:
+/// contained like a background step (nothing latches) and named as its own
+/// context in the log.
+pub(crate) struct InFold {
+    outer: Mode,
+}
+
+impl InFold {
+    pub(crate) fn enter() -> Self {
+        Self {
+            outer: MODE.replace(Mode::Fold),
+        }
+    }
+}
+
+impl Drop for InFold {
+    fn drop(&mut self) {
+        MODE.set(self.outer);
+    }
 }
 
 impl InBackground {
@@ -114,12 +144,12 @@ pub(crate) fn survive<E: std::ops::Deref<Target = super::RegolithEngine>>(
 
 /// Run `f`, a call into the caller's implementation of the trait `callback`.
 ///
-/// Inside a commit or a background step a panic is caught and returned as
-/// [`Error::CallbackPanicked`]; the caller of `contain` propagates it to the
-/// step's boundary, and the error says whether that boundary latches the
-/// database (a commit's does, a background step's does not). Elsewhere `f`
-/// simply runs. Catching costs nothing when nothing panics, and neither path
-/// allocates.
+/// Inside a commit, a background step or a fold of a memtable's merge
+/// operands a panic is caught and returned as [`Error::CallbackPanicked`]; the
+/// caller of `contain` propagates it to the step's boundary, and the error
+/// says whether that boundary latches the database (a commit's does, a
+/// background step's or a fold's does not). Elsewhere `f` simply runs.
+/// Catching costs nothing when nothing panics, and neither path allocates.
 pub(crate) fn contain<T>(callback: &'static str, f: impl FnOnce() -> T) -> Result<T, Error> {
     let mode = MODE.get();
     if mode == Mode::Uncaught {
@@ -127,13 +157,25 @@ pub(crate) fn contain<T>(callback: &'static str, f: impl FnOnce() -> T) -> Resul
     }
     catch_unwind(AssertUnwindSafe(f)).map_err(|_| {
         let latched = mode == Mode::Commit;
-        if latched {
-            tracing::error!(callback, "a callback panicked while committing");
-        } else {
-            tracing::error!(callback, "a callback panicked in a background flush");
+        match mode {
+            Mode::Commit => {
+                tracing::error!(callback, "a callback panicked while committing");
+            }
+            Mode::Background => {
+                tracing::error!(callback, "a callback panicked in a background flush");
+            }
+            Mode::Fold => {
+                tracing::error!(
+                    callback,
+                    "a callback panicked folding a memtable's merge operands"
+                );
+            }
+            // Not caught above.
+            Mode::Uncaught => {}
         }
         // Every caller propagates it to the step's boundary: a commit's
-        // latches the database, a background step's fails that step.
+        // latches the database, a background step's fails that step, and a
+        // fold's leaves the operands as they are.
         Error::CallbackPanicked { callback, latched }
     })
 }

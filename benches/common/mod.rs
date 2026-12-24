@@ -14,6 +14,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub mod counting_env;
+pub mod fold_workload;
 pub mod start;
 
 /// This process's arguments, without the `--bench` marker cargo appends.

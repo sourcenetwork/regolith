@@ -286,68 +286,281 @@ mod tests {
             })
     }
 
+    /// Open the database this test reads, folding `operands` merge operands
+    /// in the memtable or - with `None` - folding nothing there.
+    fn open(dir: &TempDir, operands: Option<usize>) -> Db {
+        Db::open(
+            dir.path(),
+            Options::default()
+                .merge_operator(Some(Arc::new(ByPart)))
+                .memtable_merge_fold(operands.and_then(std::num::NonZeroUsize::new)),
+        )
+        .unwrap()
+    }
+
     proptest! {
         // Each case opens a database, so far fewer than the default 256.
         #![proptest_config(ProptestConfig::with_cases(96))]
 
         /// The projected walk finds exactly the write a log of the key's
-        /// history says decides, across memtables, tables and compaction.
+        /// history says decides, across memtables, tables and compaction, and
+        /// gives the same answer folding the memtable's operands as not: the
+        /// fold is invisible to a commit's checks, which read the operands.
         #[test]
         fn the_projected_walk_matches_the_write_log(ops in proptest::collection::vec(op(), 0..40)) {
-            let dir = TempDir::new().unwrap();
-            let db = Db::open(
-                dir.path(),
-                Options::default().merge_operator(Some(Arc::new(ByPart))),
-            )
-            .unwrap();
-            let mut log: Vec<(u64, Op)> = Vec::new();
-            // A snapshot before the first write and after every write keeps
-            // every entry and every range tombstone alive through compaction,
-            // so no operand is folded and no tombstone retires (E27): every
-            // floor below is one a snapshot protects, as a transaction's are.
-            let mut snapshots = vec![db.snapshot()];
-            for op in &ops {
-                match *op {
-                    Op::Put(k, v) => db.put(KEYS[k], &[v]).unwrap(),
-                    Op::Delete(k) => db.delete(KEYS[k]).unwrap(),
-                    Op::Merge(k, part) => db.merge(KEYS[k], &[part]).unwrap(),
-                    Op::DeleteRange(lo, hi) => db.delete_range(KEYS[lo], KEYS[hi]).unwrap(),
-                    Op::Flush => {
-                        db.flush().unwrap();
-                        continue;
-                    }
-                    Op::Compact => {
-                        db.compact_range(None, None).wait().unwrap();
-                        continue;
-                    }
-                }
-                log.push((db.latest_sequence(), op.clone()));
-                snapshots.push(db.snapshot());
+            for operands in [None, Some(2)] {
+                check_projected_walk(&ops, operands)?;
             }
+        }
+    }
 
-            let engine = db.engine();
-            let view = engine.view.load();
-            for (key, name) in KEYS.iter().take(WRITABLE).enumerate() {
-                let prefixed = prefix_key(DEFAULT_CF_ID, name);
-                for floor in 0..=db.latest_sequence() + 1 {
-                    for parts in PART_SETS {
-                        let got = engine
-                            .parts_decisive(&prefixed, floor, u64::MAX, parts, &view)
-                            .unwrap()
-                            .map(|decisive| match decisive {
-                                Decisive::Operand { seq } => (seq, WriteKind::Merge, None),
-                                Decisive::Replaced { seq, kind, value } => {
-                                    (seq, kind, value.map(|v| v.to_vec()))
-                                }
-                            });
-                        prop_assert_eq!(
-                            got,
-                            expected(&log, key, floor, parts),
-                            "key {:?} floor {} parts {:?}", name, floor, parts
-                        );
-                    }
+    /// Run the projected walk over `ops`, folding every `operands` operands,
+    /// against the log of what the writes did.
+    fn check_projected_walk(ops: &[Op], operands: Option<usize>) -> Result<(), TestCaseError> {
+        let dir = TempDir::new().unwrap();
+        let db = open(&dir, operands);
+        let mut log: Vec<(u64, Op)> = Vec::new();
+        // A snapshot before the first write and after every write keeps
+        // every entry and every range tombstone alive through compaction,
+        // so no operand is folded and no tombstone retires (E27): every
+        // floor below is one a snapshot protects, as a transaction's are.
+        let mut snapshots = vec![db.snapshot()];
+        for op in ops {
+            match *op {
+                Op::Put(k, v) => db.put(KEYS[k], &[v]).unwrap(),
+                Op::Delete(k) => db.delete(KEYS[k]).unwrap(),
+                Op::Merge(k, part) => db.merge(KEYS[k], &[part]).unwrap(),
+                Op::DeleteRange(lo, hi) => db.delete_range(KEYS[lo], KEYS[hi]).unwrap(),
+                Op::Flush => {
+                    db.flush().unwrap();
+                    continue;
+                }
+                Op::Compact => {
+                    db.compact_range(None, None).wait().unwrap();
+                    continue;
+                }
+            }
+            log.push((db.latest_sequence(), op.clone()));
+            snapshots.push(db.snapshot());
+        }
+
+        let engine = db.engine();
+        let view = engine.view.load();
+        for (key, name) in KEYS.iter().take(WRITABLE).enumerate() {
+            let prefixed = prefix_key(DEFAULT_CF_ID, name);
+            for floor in 0..=db.latest_sequence() + 1 {
+                for parts in PART_SETS {
+                    let got = engine
+                        .parts_decisive(&prefixed, floor, u64::MAX, parts, &view)
+                        .unwrap()
+                        .map(|decisive| match decisive {
+                            Decisive::Operand { seq } => (seq, WriteKind::Merge, None),
+                            Decisive::Replaced { seq, kind, value } => {
+                                (seq, kind, value.map(|v| v.to_vec()))
+                            }
+                        });
+                    prop_assert_eq!(
+                        got,
+                        expected(&log, key, floor, parts),
+                        "key {:?} floor {} parts {:?} operands {:?}",
+                        name,
+                        floor,
+                        parts,
+                        operands
+                    );
                 }
             }
         }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod fold_validation_tests {
+    use std::sync::Arc;
+
+    use tempfile::TempDir;
+
+    use crate::{
+        Access, IsolationLevel, MergeOperator, OptimisticTransactionDb, Options, TransactionError,
+        TxnOptions, WriteKind,
+    };
+
+    const STOCK: u8 = 0;
+    const PRICE: u8 = 1;
+
+    /// Two one-byte parts; an operand names the part it adds to.
+    struct Fields;
+
+    impl MergeOperator for Fields {
+        fn name(&self) -> &'static str {
+            "fields"
+        }
+
+        fn full_merge(
+            &self,
+            _key: &[u8],
+            base: Option<&[u8]>,
+            operands: &[&[u8]],
+        ) -> Option<Vec<u8>> {
+            let mut fields: [u8; 2] = base.map_or(Some([0; 2]), |base| base.try_into().ok())?;
+            for &operand in operands {
+                let &[part, delta] = operand else {
+                    return None;
+                };
+                let field = fields.get_mut(usize::from(part))?;
+                *field = field.wrapping_add(delta);
+            }
+            Some(fields.to_vec())
+        }
+
+        fn partial_merge(&self, _key: &[u8], left: &[u8], right: &[u8]) -> Option<Vec<u8>> {
+            let (&[part, a], &[other, b]) = (left, right) else {
+                return None;
+            };
+            (part == other).then(|| vec![part, a.wrapping_add(b)])
+        }
+
+        fn touches(&self, _key: &[u8], operand: &[u8], parts: &[u32]) -> bool {
+            operand
+                .first()
+                .is_none_or(|part| parts.contains(&u32::from(*part)))
+        }
+    }
+
+    /// A DefraLevel database folding every `operands` operands.
+    fn open(dir: &TempDir, operands: usize) -> OptimisticTransactionDb {
+        OptimisticTransactionDb::open(
+            dir.path(),
+            Options::default()
+                .merge_operator(Some(Arc::new(Fields)))
+                .memtable_merge_fold(std::num::NonZeroUsize::new(operands))
+                .max_background_compactions(0),
+        )
+        .unwrap()
+        .with_isolation(IsolationLevel::DefraLevel)
+    }
+
+    #[test]
+    fn a_fold_does_not_make_two_disjoint_parts_conflict() {
+        let dir = TempDir::new().unwrap();
+        let db = open(&dir, 2);
+        db.db().put(b"item", &[10, 50]).unwrap();
+        // Enough operands on the stock part to fold them in the memtable, so
+        // the treating of the fold as its operand is what the test exercises.
+        for _ in 0..4 {
+            db.db().merge(b"item", &[STOCK, 1]).unwrap();
+        }
+        // A read folds the run it walks, which is the run a commit check has
+        // to keep treating as operands.
+        let _ = db.db().get(b"item").unwrap();
+        let prefixed =
+            crate::column_family::prefix_key(crate::column_family::DEFAULT_CF_ID, b"item");
+        assert!(
+            db.db().engine().memtable_has_fold(&prefixed),
+            "the operands must have folded"
+        );
+        // The guard: the check reads the operand, not the fold.
+        let engine = db.db().engine();
+        let lk = crate::engine::lookup_key::LookupKey::from_prefixed(&prefixed, u64::MAX);
+        assert_eq!(
+            engine.view.load().active.latest_version(&lk).map(|v| v.1),
+            Some(2)
+        );
+
+        // A quote decides on the price alone; stock arriving above the fold
+        // touches another part, so the quote commits. Were the fold judged a
+        // put, it would replace every part and the quote would lose.
+        let quote = db.begin(&TxnOptions::new());
+        let seen = quote
+            .get_parts(b"item", &[u32::from(PRICE)])
+            .unwrap()
+            .expect("the item exists");
+        db.db().merge(b"item", &[STOCK, 5]).unwrap();
+        quote.put(b"quote", &seen[1..]).unwrap();
+        quote
+            .commit()
+            .expect("a stock change is not a price change");
+    }
+
+    #[test]
+    fn a_fold_does_not_make_a_blind_merge_conflict() {
+        let dir = TempDir::new().unwrap();
+        let db = open(&dir, 2);
+        db.db().put(b"item", &[10, 50]).unwrap();
+        for _ in 0..4 {
+            db.db().merge(b"item", &[STOCK, 1]).unwrap();
+        }
+        let _ = db.db().get(b"item").unwrap();
+        assert!(
+            db.db()
+                .engine()
+                .memtable_has_fold(&crate::column_family::prefix_key(
+                    crate::column_family::DEFAULT_CF_ID,
+                    b"item"
+                )),
+            "the stock operands must have folded"
+        );
+        // A blind merge commutes with the operands it did not read. Were the
+        // fold a put, it would be a replacement and the blind merge would lose.
+        let merge = db.begin(&TxnOptions::new());
+        merge.merge(b"item", &[STOCK, 2]).unwrap();
+        db.db().merge(b"item", &[STOCK, 3]).unwrap();
+        merge.commit().expect("operands commute");
+    }
+
+    #[test]
+    fn a_fold_still_loses_a_read_of_the_part_it_changed() {
+        let dir = TempDir::new().unwrap();
+        let db = open(&dir, 2);
+        db.db().put(b"item", &[10, 50]).unwrap();
+        for _ in 0..4 {
+            db.db().merge(b"item", &[STOCK, 1]).unwrap();
+        }
+        // The read named the stock part, and the operand above the fold changed
+        // it: the commit must lose, whatever the fold does.
+        let quote = db.begin(&TxnOptions::new());
+        let seen = quote
+            .get_parts(b"item", &[u32::from(STOCK)])
+            .unwrap()
+            .expect("the item exists");
+        db.db().merge(b"item", &[STOCK, 5]).unwrap();
+        quote.put(b"quote", &seen[..1]).unwrap();
+        let Err(TransactionError::Conflict(lost)) = quote.commit() else {
+            panic!("a stock change must invalidate a read of the stock");
+        };
+        assert_eq!(
+            (lost.mine(), lost.theirs()),
+            (Access::ReadParts, WriteKind::Merge)
+        );
+    }
+
+    #[test]
+    fn a_value_read_sees_the_same_bytes_with_and_without_a_fold() {
+        let reference_dir = TempDir::new().unwrap();
+        let folded_dir = TempDir::new().unwrap();
+        let reference = crate::Db::open(
+            reference_dir.path(),
+            Options::default().merge_operator(Some(Arc::new(Fields))),
+        )
+        .unwrap();
+        let folded = crate::Db::open(
+            folded_dir.path(),
+            Options::default()
+                .merge_operator(Some(Arc::new(Fields)))
+                .memtable_merge_fold(std::num::NonZeroUsize::new(2)),
+        )
+        .unwrap();
+        for db in [&reference, &folded] {
+            db.put(b"item", &[10, 50]).unwrap();
+            for part in [STOCK, PRICE, STOCK, PRICE, STOCK] {
+                db.merge(b"item", &[part, 3]).unwrap();
+            }
+        }
+        assert_eq!(
+            folded.get(b"item").unwrap(),
+            reference.get(b"item").unwrap()
+        );
+        assert_eq!(folded.get(b"item").unwrap().unwrap(), vec![10 + 9, 50 + 6]);
     }
 }

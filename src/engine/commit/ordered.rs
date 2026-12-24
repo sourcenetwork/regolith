@@ -756,7 +756,7 @@ impl RegolithEngine {
                 self.latch_wal_failure(&err);
             }
         }
-        after.mem_used = after.memtable.approximate_size();
+        after.mem_used = after.memtable.entries_bytes();
         // A discarded reservation may have handed its range out already:
         // its counter goes back before any later slot is decided.
         self.write_back_reservations(&mut after, &failed);

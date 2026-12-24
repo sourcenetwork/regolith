@@ -85,6 +85,10 @@ import Regolith.VersionStep
 import Regolith.MergeOperator
 -- Same-commit partial merges keep reads and leave earlier commits untouched.
 import Regolith.BatchMergeFold
+-- A memtable fold over a merge run reads as the unfolded operands, chaining
+-- keeps `low`, and a visible tombstone below `low` hides none of its entries.
+-- Backs `proofs/tla/MemTableFold.tla`.
+import Regolith.MemTableFold
 -- Plan 3.1 to 3.15: every key class's commit rule accepts only histories
 -- equal to the serial one in commit order, up to the class's relaxation.
 -- Backs `proofs/tla/RepeatableRead.tla`.

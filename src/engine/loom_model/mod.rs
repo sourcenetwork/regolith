@@ -32,6 +32,8 @@
 //!   (`engine::step`);
 //! - that a job a queue's poll parks instead of waiting is woken, and that
 //!   nobody who waited on it is left behind (`engine::commit::park`).
+//! - that two readers recording folds at once never charge past the fold
+//!   byte budget, and every admitted charge is given back (`engine::memtable::fold`).
 //!
 //! The version models in [`version`] are protocol models and say so:
 //! the production `VersionSet` writes a manifest record and opens an
@@ -67,7 +69,8 @@
 //! retires the frozen memtable before it installs the table, a relaxed
 //! read horizon, a compaction that publishes its removals and its
 //! addition as two versions, two version swaps with nothing serializing
-//! them, an arena cursor and a list link moved by a load and a store -
+//! them, a fold budget checked without a compare-and-swap, an arena cursor
+//! and a list link moved by a load and a store -
 //! and the pair is only meaningful if the wrong one fails. They are run
 //! as `#[should_panic]` tests in `tests/loom_memtable.rs`.
 //!
@@ -79,6 +82,7 @@
 
 pub mod arena;
 pub mod families;
+pub mod folds;
 pub mod gate;
 pub mod handoff;
 pub mod io_queue;
