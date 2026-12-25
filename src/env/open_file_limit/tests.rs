@@ -195,12 +195,41 @@ fn a_dropped_handle_closes_its_descriptor_at_once() {
 }
 
 #[test]
-fn files_that_are_not_tables_pass_through_unmanaged() {
+fn files_that_are_not_managed_pass_through_unmanaged() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("MANIFEST");
     std::fs::write(&path, b"m").unwrap();
     let env = OpenFileLimit::new(std_env(), 1);
     let _file = env.open_read(&path).unwrap();
+    assert_eq!(env.open_count(), 0);
+}
+
+/// A blob file is the other file a version holds a reader for, so the bound
+/// covers it too: a database with more blob files than slots reopens them on
+/// read rather than holding one descriptor apiece. The count sits at the
+/// limit after the opens and during every read: a blob file that stopped
+/// being managed would leave the six readers readable with the count at zero.
+#[test]
+fn blob_files_are_counted_and_reopened_like_tables() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths: Vec<PathBuf> = (0..6)
+        .map(|i| {
+            let path = dir.path().join(format!("{i:06}.blob"));
+            std::fs::write(&path, contents(i)).unwrap();
+            path
+        })
+        .collect();
+    let env = OpenFileLimit::new(std_env(), 2);
+    let files: Vec<_> = paths.iter().map(|p| env.open_read(p).unwrap()).collect();
+    assert_eq!(env.open_count(), 2, "blob files are managed by the bound");
+
+    for _ in 0..2 {
+        for (i, file) in files.iter().enumerate() {
+            assert_eq!(read_all(&**file), contents(i));
+            assert_eq!(env.open_count(), 2, "a read reopens into the slots");
+        }
+    }
+    drop(files);
     assert_eq!(env.open_count(), 0);
 }
 
@@ -291,15 +320,18 @@ fn a_renamed_table_stays_readable_and_a_new_file_at_its_old_name_is_new() {
 #[test]
 fn removed_names_are_recognized_and_nothing_else_is() {
     let removed = removed_name(Path::new("/db/sst/000042.sst"));
-    assert!(is_removed_table(&removed), "{}", removed.display());
+    assert!(is_removed_file(&removed), "{}", removed.display());
+    let blob = removed_name(Path::new("/db/blobs/000042.blob"));
+    assert!(is_removed_file(&blob), "{}", blob.display());
     for other in [
         "/db/sst/000042.sst",
+        "/db/blobs/000042.blob",
         "/db/sst/000042.sst.removed-",
         "/db/sst/000042.sst.removed-x1",
         "/db/MANIFEST.removed-3",
         "/db/sst/000042.log.removed-3",
     ] {
-        assert!(!is_removed_table(Path::new(other)), "{other}");
+        assert!(!is_removed_file(Path::new(other)), "{other}");
     }
 }
 

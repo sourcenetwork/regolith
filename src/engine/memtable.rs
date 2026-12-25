@@ -150,10 +150,11 @@ impl MemTable {
 
     /// The backing skip list.
     ///
-    /// Only the loom models reach for it: they drive seek shapes the
-    /// memtable's own read path deliberately does not use, to prove the
+    /// Only the loom models and the tests that need an entry of a kind the
+    /// memtable's own writers never produce reach for it: the models drive seek
+    /// shapes the memtable's read path deliberately does not use, to prove the
     /// model explores the interleaving those shapes get wrong.
-    #[cfg(loom)]
+    #[cfg(any(loom, test))]
     pub(crate) fn list(&self) -> &ArenaSkipList {
         &self.list
     }

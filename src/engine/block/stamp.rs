@@ -54,7 +54,8 @@ pub(super) fn read_into(key: &[u8], stamp: [u8; 8], out: &mut Vec<u8>) {
 mod tests {
     use super::*;
     use crate::engine::internal_key::{
-        VALUE_TYPE_DELETION, VALUE_TYPE_MERGE, VALUE_TYPE_VALUE, encode_internal_key,
+        VALUE_TYPE_BLOB_INDEX, VALUE_TYPE_DELETION, VALUE_TYPE_MERGE, VALUE_TYPE_VALUE,
+        encode_internal_key,
     };
     use proptest::prelude::*;
 
@@ -67,7 +68,8 @@ mod tests {
             stored_seq in any::<u64>(),
             seq in any::<u64>(),
             value_type in prop_oneof![
-                Just(VALUE_TYPE_DELETION), Just(VALUE_TYPE_VALUE), Just(VALUE_TYPE_MERGE)
+                Just(VALUE_TYPE_DELETION), Just(VALUE_TYPE_VALUE), Just(VALUE_TYPE_MERGE),
+                Just(VALUE_TYPE_BLOB_INDEX)
             ],
             target_key in proptest::collection::vec(0u8..4, 0..4),
             target_seq in any::<u64>(),

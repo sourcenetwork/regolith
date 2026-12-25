@@ -174,6 +174,11 @@ pub(crate) enum Landed {
     Index(Arc<IndexBlock>),
     /// A filter region.
     Filter(Arc<FilterBlock>),
+    /// The body of a blob record: the bytes of one separated value.
+    ///
+    /// No cache keeps these: a separated value is by definition large, so
+    /// only a queue holds one, for the retry of the call that waited.
+    Blob(Arc<[u8]>),
 }
 
 /// A weak handle on what a unit read: what a kovan map keeps in place of
@@ -184,6 +189,7 @@ pub(crate) enum WeakLanded {
     Data(Weak<Block>),
     Index(Weak<IndexBlock>),
     Filter(Weak<FilterBlock>),
+    Blob(Weak<[u8]>),
 }
 
 impl WeakLanded {
@@ -193,6 +199,7 @@ impl WeakLanded {
             Self::Data(block) => block.upgrade().map(Landed::Data),
             Self::Index(block) => block.upgrade().map(Landed::Index),
             Self::Filter(block) => block.upgrade().map(Landed::Filter),
+            Self::Blob(bytes) => bytes.upgrade().map(Landed::Blob),
         }
     }
 }
@@ -204,6 +211,7 @@ impl Landed {
             Self::Data(block) => block.charge(),
             Self::Index(block) => block.charge(),
             Self::Filter(block) => block.charge(),
+            Self::Blob(bytes) => bytes.len(),
         }
     }
 
@@ -212,6 +220,7 @@ impl Landed {
             Self::Data(block) => WeakLanded::Data(Arc::downgrade(block)),
             Self::Index(block) => WeakLanded::Index(Arc::downgrade(block)),
             Self::Filter(block) => WeakLanded::Filter(Arc::downgrade(block)),
+            Self::Blob(bytes) => WeakLanded::Blob(Arc::downgrade(bytes)),
         }
     }
 
@@ -235,14 +244,21 @@ impl Landed {
             _ => Err(aliased()),
         }
     }
+
+    pub(crate) fn into_blob(self) -> io::Result<Arc<[u8]>> {
+        match self {
+            Self::Blob(bytes) => Ok(bytes),
+            _ => Err(aliased()),
+        }
+    }
 }
 
-/// Two kinds of region at one offset of one table: only a corrupt index can
+/// Two kinds of region at one offset of one file: only a corrupt index can
 /// say so, since the layout gives every region its own offset.
 fn aliased() -> io::Error {
     io::Error::new(
         io::ErrorKind::InvalidData,
-        "a table names one offset for two kinds of block",
+        "one offset was read as two kinds of block",
     )
 }
 

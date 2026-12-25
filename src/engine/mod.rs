@@ -3,6 +3,7 @@ pub(crate) mod background_health;
 mod background_step;
 #[cfg(test)]
 mod background_step_tests;
+pub(crate) mod blob;
 pub(crate) mod block;
 pub(crate) mod block_cache;
 #[cfg(all(test, not(loom)))]
@@ -109,7 +110,7 @@ use compaction_gate::{CompactionGate, Exclusive};
 use drain::ActiveFlush;
 pub(crate) use foreground::Work;
 use lookup_key::{LookupKey, with_key_scratch};
-use manifest::{VersionEdit, VersionSet};
+use manifest::{Version, VersionEdit, VersionSet};
 use memtable::{MemTable, MemTableConfig};
 
 const STOP_TOO_MANY_MEMTABLES: &str = "stop: too many memtables";
@@ -129,7 +130,9 @@ use version_store::VersionStore;
 
 use crate::env::{Capabilities, Env, FileLock};
 use crate::{Access, Conflict, DbSlice, WriteBatchOp, WriteKind, event_listener};
-use sstable::{LiveSst, LookupResult, Materialize, PointValue, SsTableReader, sst_filename};
+use sstable::{
+    LiveSst, LookupResult, Materialize, PointValue, SizedBody, SsTableReader, sst_filename,
+};
 use wal::{RecordLen, Wal, WalEntry, check_write_len, wal_filename};
 
 /// Controls when data is flushed to disk after a commit.
@@ -340,6 +343,95 @@ fn resolve_multi_get_value(pseq: u64, popt: Option<DbSlice>, rt_seq: u64) -> Opt
     }
 }
 
+/// The body `value` stored under `user_key` with value type `value_type`,
+/// resolved as `want` asks.
+///
+/// Every value body that leaves the engine comes through here, so a pointer
+/// cannot resolve one way at a `get` and another at a scan. A memtable holds no
+/// blob-index entry, so its reads pass [`internal_key::VALUE_TYPE_VALUE`].
+fn resolve_body(
+    version: &Version,
+    user_key: &[u8],
+    value: &DbSlice,
+    value_type: u8,
+    want: blob::resolve::Want,
+) -> std::io::Result<blob::resolve::Body> {
+    blob::resolve::body(version, user_key, value_type, value.as_slice(), want)
+}
+
+/// Resolve one body into the bytes its caller must see: no copy when it is
+/// already the value, an owning slice when a pointer names it.
+fn resolve_value_body(
+    version: &Version,
+    user_key: &[u8],
+    value: DbSlice,
+    value_type: u8,
+) -> std::io::Result<DbSlice> {
+    match resolve_body(
+        version,
+        user_key,
+        &value,
+        value_type,
+        blob::resolve::Want::Bytes,
+    )? {
+        blob::resolve::Body::Inline => Ok(value),
+        blob::resolve::Body::Bytes(bytes) => Ok(DbSlice::from_vec(bytes)),
+        // A `Bytes` request never answers with a length.
+        blob::resolve::Body::Length(len) => Err(blob::corrupt(format!(
+            "a value body for {user_key:?} resolved to {len} bytes instead of its bytes"
+        ))),
+    }
+}
+
+/// [`resolve_value_body`] for a caller that wants the bytes alone: an inline
+/// body is copied out of its block once, and a resolved one is not boxed into
+/// an `Arc` only to be unwrapped again.
+fn resolve_value_bytes(
+    version: &Version,
+    user_key: &[u8],
+    value: DbSlice,
+    value_type: u8,
+) -> std::io::Result<Vec<u8>> {
+    match resolve_body(
+        version,
+        user_key,
+        &value,
+        value_type,
+        blob::resolve::Want::Bytes,
+    )? {
+        blob::resolve::Body::Inline => Ok(value.into_vec()),
+        blob::resolve::Body::Bytes(bytes) => Ok(bytes),
+        // A `Bytes` request never answers with a length.
+        blob::resolve::Body::Length(len) => Err(blob::corrupt(format!(
+            "a value body for {user_key:?} resolved to {len} bytes instead of its bytes"
+        ))),
+    }
+}
+
+/// The length a length-only read reports: a pointer's 29 bytes are not the
+/// value's length, so the record it names has to be asked.
+///
+/// `body` is what the lookup already found, so the pointer is not read out of
+/// its block a second time.
+fn resolve_value_len(
+    version: &Version,
+    user_key: &[u8],
+    body: SizedBody,
+) -> std::io::Result<usize> {
+    // A pointer is the only body whose length is not the value's.
+    let SizedBody::Pointer(pointer) = body else {
+        return Ok(body.len());
+    };
+    Ok(resolve_body(
+        version,
+        user_key,
+        &pointer,
+        internal_key::VALUE_TYPE_BLOB_INDEX,
+        blob::resolve::Want::Length,
+    )?
+    .len(pointer.len()))
+}
+
 fn set_multi_get_result(
     entry: &mut MultiGetEntry,
     results: &mut [Option<Vec<u8>>],
@@ -402,6 +494,27 @@ pub(crate) struct EngineOptions {
     pub(crate) read_only: bool,
     pub(crate) max_key_size: usize,
     pub(crate) max_value_size: usize,
+    // The four value-separation knobs below are carried here so the commit,
+    // read and compaction paths have them in hand the moment they are wired
+    // to `blob`. The flush path reads the first three; the sweeper that reads
+    // the last one is not wired yet, which is why it carries the allow that
+    // says so; delete an allow with the commit that first reads it.
+    /// Whether a large value is written to a blob file and replaced by a
+    /// [`blob::pointer::BlobPointer`] in the tree. Off in every profile
+    /// until a workload measures it on; see [`crate::Options`].
+    pub(crate) value_separation: bool,
+    /// A value at least this many bytes long is separated.
+    ///
+    /// Not consulted unless [`Self::value_separation`] is set, and never
+    /// zero then: a zero threshold lists every value as a candidate.
+    pub(crate) value_separation_threshold: usize,
+    /// Bytes a blob file holds before the writer seals it and starts the
+    /// next one.
+    pub(crate) blob_file_size: u64,
+    /// The share of a blob file's bytes that must be dead before the
+    /// sweeper rewrites it.
+    #[allow(dead_code)]
+    pub(crate) blob_garbage_collection_age_percent: u32,
     /// The host platform this database runs on. Every filesystem,
     /// clock, and thread call the engine makes goes through it.
     pub(crate) env: Arc<dyn Env>,
@@ -510,6 +623,10 @@ impl Default for EngineOptions {
             read_only: false,
             max_key_size: crate::options::DEFAULT_MAX_KEY_SIZE,
             max_value_size: crate::options::DEFAULT_MAX_VALUE_SIZE,
+            value_separation: false,
+            value_separation_threshold: crate::options::DEFAULT_VALUE_SEPARATION_THRESHOLD,
+            blob_file_size: crate::options::DEFAULT_BLOB_FILE_SIZE,
+            blob_garbage_collection_age_percent: crate::options::DEFAULT_BLOB_GC_AGE_PERCENT,
             env: crate::env::std_env(),
         }
     }
@@ -792,6 +909,10 @@ impl RegolithEngine {
             )
             .with_stats(options.statistics.clone()),
         );
+        // Every blob file the set publishes from here serves a `CacheOnly`
+        // read on the queue of the call that made it, so the records a
+        // version names are read through the same cache a block miss is.
+        versions.run(|versions| versions.attach_io_cache(Arc::downgrade(&cache)));
         let compaction_opts = options.to_compaction_options();
 
         let compaction_gate = CompactionGate::new();
@@ -845,6 +966,7 @@ impl RegolithEngine {
             options.clone(),
             Arc::clone(&background_health),
             Arc::clone(&stall_signal),
+            Arc::clone(&cache),
         ));
         compaction.set_flush(Box::new({
             let flusher = Arc::clone(&flusher);
@@ -1032,6 +1154,10 @@ impl RegolithEngine {
             frozen: Vec::new(),
             version: versions.current(),
         }));
+        // Every blob file the set publishes from here serves a `CacheOnly`
+        // read on the queue of the call that made it, so the records a
+        // version names are read through the same cache a block miss is.
+        versions.run(|versions| versions.attach_io_cache(Arc::downgrade(&cache)));
         versions.attach_view(Arc::clone(&view));
         let snapshot_registry = Arc::new(SnapshotRegistry::with_env(Arc::clone(&env)));
         let cached_stall_level = Arc::new(AtomicU8::new(0));
@@ -1052,6 +1178,7 @@ impl RegolithEngine {
             options.clone(),
             Arc::clone(&background_health),
             Arc::clone(&stall_signal),
+            Arc::clone(&cache),
         ));
 
         Ok(Arc::new_cyclic(|me| Self {
@@ -1673,19 +1800,60 @@ impl RegolithEngine {
     /// caller asked for. The two arms run the same bloom check, index
     /// search, block read and block scan; they differ only in whether
     /// the winning value is handed back as bytes or as a length.
+    ///
+    /// A separated value is resolved here, so a caller of [`crate::Db::get`]
+    /// never sees the pointer a `put` of a large value left in the tree.
+    ///
+    /// `rt_seq` is the covering range tombstone's sequence. An entry at or
+    /// below it is hidden, and is reported as a tombstone before its body is
+    /// resolved: a key a range delete hides reads as absent, not as whatever
+    /// its unread body would have reported.
     fn probe_file(
         &self,
         reader: &SsTableReader,
         lk: &LookupKey,
         materialize: Materialize,
+        version: &Version,
+        rt_seq: u64,
     ) -> std::io::Result<LookupResult<PointValue>> {
+        let user_key = lk.prefixed_user_key();
         with_key_scratch(|buf| match materialize {
-            Materialize::Value => Ok(reader
-                .get(lk, buf, &self.cache)?
-                .map_value(PointValue::Value)),
-            Materialize::LengthOnly(limit) => Ok(reader
-                .get_size(lk, buf, &self.cache, limit)?
-                .map_value(PointValue::Length)),
+            Materialize::Value => Ok(match reader.get(lk, buf, &self.cache)? {
+                LookupResult::NotInTable => LookupResult::NotInTable,
+                LookupResult::Found { seq, .. } if seq <= rt_seq => {
+                    LookupResult::FoundTombstone { seq }
+                }
+                LookupResult::FoundTombstone { seq } => LookupResult::FoundTombstone { seq },
+                LookupResult::Found {
+                    seq,
+                    value_type,
+                    value,
+                } => LookupResult::Found {
+                    seq,
+                    value_type,
+                    value: PointValue::Value(resolve_value_body(
+                        version, user_key, value, value_type,
+                    )?),
+                },
+            }),
+            Materialize::LengthOnly(limit) => {
+                Ok(match reader.get_sized_body(lk, buf, &self.cache, limit)? {
+                    LookupResult::NotInTable => LookupResult::NotInTable,
+                    LookupResult::Found { seq, .. } if seq <= rt_seq => {
+                        LookupResult::FoundTombstone { seq }
+                    }
+                    LookupResult::FoundTombstone { seq } => LookupResult::FoundTombstone { seq },
+                    LookupResult::Found {
+                        seq,
+                        value_type,
+                        value,
+                    } => LookupResult::Found {
+                        seq,
+                        value_type,
+                        value: PointValue::Length(resolve_value_len(version, user_key, value)?),
+                    },
+                })
+            }
         })
     }
 
@@ -1815,10 +1983,14 @@ impl RegolithEngine {
                             PerfTimer::new(PerfTimerField::GetFromOutputFiles),
                         ));
                     }
-                    match self.probe_file(reader, lk, materialize)? {
-                        LookupResult::Found { seq, value } => {
-                            ControlFlow::Break((seq > max_rt_seq).then_some(value))
-                        }
+                    match self.probe_file(
+                        reader,
+                        lk,
+                        materialize,
+                        view.version.as_ref(),
+                        max_rt_seq,
+                    )? {
+                        LookupResult::Found { value, .. } => ControlFlow::Break(Some(value)),
                         LookupResult::FoundTombstone { .. } => ControlFlow::Break(None),
                         LookupResult::NotInTable => ControlFlow::Continue(()),
                     }
@@ -1834,6 +2006,9 @@ impl RegolithEngine {
     /// Every visible entry for `lk`'s key in `view`, newest first, through
     /// the first terminator: a value, a deletion, or a covering range
     /// tombstone standing in as one.
+    ///
+    /// Resolved as each body is collected, while the source it came from is
+    /// still in hand: a merge operator must fold bytes, never a pointer.
     fn merge_chain_in_view(&self, lk: &LookupKey, view: &ReadView) -> std::io::Result<MergeChain> {
         use internal_key::VALUE_TYPE_DELETION;
 
@@ -1866,6 +2041,20 @@ impl RegolithEngine {
                     chain.push((max_rt_seq, VALUE_TYPE_DELETION, DbSlice::empty()));
                     return Ok(ControlFlow::Break(()));
                 }
+                // Only the entries this source added, and only a pointer among
+                // them: resolving here means the fold below sees bytes.
+                for entry in chain.iter_mut().skip(start) {
+                    if entry.1 != internal_key::VALUE_TYPE_BLOB_INDEX {
+                        continue;
+                    }
+                    entry.2 = resolve_value_body(
+                        view.version.as_ref(),
+                        lk.prefixed_user_key(),
+                        core::mem::replace(&mut entry.2, DbSlice::empty()),
+                        entry.1,
+                    )?;
+                    entry.1 = internal_key::VALUE_TYPE_VALUE;
+                }
                 Ok(if terminated {
                     ControlFlow::Break(())
                 } else {
@@ -1890,7 +2079,7 @@ impl RegolithEngine {
     /// `self.options.merge_operator.is_some()`; this helper asserts
     /// internally.
     fn get_with_merge(&self, lk: &LookupKey, view: &ReadView) -> std::io::Result<Option<DbSlice>> {
-        use internal_key::{VALUE_TYPE_DELETION, VALUE_TYPE_MERGE, VALUE_TYPE_VALUE};
+        use internal_key::{VALUE_TYPE_DELETION, VALUE_TYPE_MERGE, is_live_value};
 
         let merge_op = self
             .options
@@ -1908,7 +2097,7 @@ impl RegolithEngine {
                 .is_none_or(|version| version.1 != VALUE_TYPE_MERGE)
         {
             return Ok(match chain.pop() {
-                Some((_, VALUE_TYPE_VALUE, value)) => Some(value),
+                Some((_, vt, value)) if is_live_value(vt) => Some(value),
                 _ => None,
             });
         }
@@ -1916,7 +2105,7 @@ impl RegolithEngine {
         // entry (if any) is either a real VALUE / DELETION terminator
         // or (if !terminated) the oldest visible merge operand.
         let (base_slice, has_terminator) = match chain.last() {
-            Some((_, VALUE_TYPE_VALUE, value)) => (Some(value.as_slice()), true),
+            Some((_, vt, value)) if is_live_value(*vt) => (Some(value.as_slice()), true),
             Some((_, VALUE_TYPE_DELETION, _)) => (None, true),
             _ => (None, false),
         };
@@ -1941,7 +2130,7 @@ impl RegolithEngine {
             // Value / Deletion / nothing. Return the base directly.
             drop(operands_owned);
             return Ok(match chain.pop() {
-                Some((_, vt, value)) if vt == VALUE_TYPE_VALUE => Some(value),
+                Some((_, vt, value)) if is_live_value(vt) => Some(value),
                 _ => None,
             });
         }
@@ -2074,9 +2263,19 @@ impl RegolithEngine {
                 }
                 lk.reset_prefixed(&entry.key, snapshot_seq);
                 match with_key_scratch(|buf| file.reader.get(&lk, buf, &self.cache))? {
-                    LookupResult::Found { seq, value } => {
-                        let value = resolve_multi_get_value(seq, Some(value), entry.max_rt);
-                        set_multi_get_result(entry, &mut results, value);
+                    LookupResult::Found { seq, .. } if seq <= entry.max_rt => {
+                        // Hidden by a range delete: absent, and its body is
+                        // never resolved.
+                        set_multi_get_result(entry, &mut results, None);
+                        unresolved -= 1;
+                    }
+                    LookupResult::Found {
+                        value_type, value, ..
+                    } => {
+                        // A batched read hands back the same bytes a single-key
+                        // one does, so a pointer is resolved here too.
+                        let value = resolve_value_bytes(version, &entry.key, value, value_type)?;
+                        set_multi_get_result(entry, &mut results, Some(value));
                         unresolved -= 1;
                     }
                     LookupResult::FoundTombstone { .. } => {
@@ -2118,9 +2317,17 @@ impl RegolithEngine {
                 for file in run.iter().filter(|file| file.meta.num_entries > 0) {
                     lk.reset_prefixed(&entry.key, snapshot_seq);
                     match with_key_scratch(|buf| file.reader.get(&lk, buf, &self.cache))? {
-                        LookupResult::Found { seq, value } => {
-                            let value = resolve_multi_get_value(seq, Some(value), entry.max_rt);
-                            set_multi_get_result(entry, &mut results, value);
+                        LookupResult::Found { seq, .. } if seq <= entry.max_rt => {
+                            set_multi_get_result(entry, &mut results, None);
+                            unresolved -= 1;
+                            break;
+                        }
+                        LookupResult::Found {
+                            value_type, value, ..
+                        } => {
+                            let value =
+                                resolve_value_bytes(version, &entry.key, value, value_type)?;
+                            set_multi_get_result(entry, &mut results, Some(value));
                             unresolved -= 1;
                             break;
                         }
@@ -3654,5 +3861,7 @@ fn apply_replayed_wal_entry(memtable: &MemTable, entry: WalEntry) -> u64 {
     }
 }
 
+#[cfg(test)]
+mod blob_index_read_tests;
 #[cfg(test)]
 mod recovery_tests;

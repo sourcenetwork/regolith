@@ -24,6 +24,8 @@ const BACKUP_MANIFEST_DOMAIN: &[u8] = b"regolith/backup-manifest/v2";
 const BACKUP_SHARED_FILE_DOMAIN: &[u8] = b"regolith/backup-shared-file/v2";
 const OPFS_SLOT_HEADER_DOMAIN: &[u8] = b"regolith/opfs-slot-header/v1";
 const WAL_STAMP_V2_DOMAIN: &[u8] = b"regolith/wal-stamp/v2";
+const BLOB_POINTER_DOMAIN: &[u8] = b"regolith/blob-pointer/v1";
+const BLOB_RECORD_DOMAIN: &[u8] = b"regolith/blob-record/v1";
 
 // Seeds for the one-shot checks of a format 2 write-ahead log record, the
 // same role the domains above play. One-shot rather than a domain-prefixed
@@ -117,6 +119,22 @@ pub(crate) const META_KIND_INDEX_LEAF: u8 = 2;
 pub(crate) const META_KIND_BLOOM: u8 = 3;
 pub(crate) const META_KIND_RANGE_TOMBSTONE: u8 = 4;
 pub(crate) const META_KIND_FOOTER: u8 = 5;
+
+/// Checksum a blob pointer's fixed fields, the 25 bytes before its own
+/// trailing checksum.
+///
+/// Separate from [`blob_record`] so a record's bytes cannot be handed to
+/// the pointer parser and read as a pointer: the two domains never
+/// collide.
+pub(crate) fn blob_pointer(fields: &[u8]) -> u32 {
+    u32_parts(BLOB_POINTER_DOMAIN, &[fields])
+}
+
+/// Checksum a blob record's key and value, the field a reader compares
+/// against what the record's header stored.
+pub(crate) fn blob_record(key: &[u8], value: &[u8]) -> u32 {
+    u32_parts(BLOB_RECORD_DOMAIN, &[key, value])
+}
 
 /// Checksum one SSTable metadata region: the index block, a partitioned
 /// index leaf, the bloom region or the range-tombstone block. `kind` is

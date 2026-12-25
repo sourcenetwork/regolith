@@ -12,12 +12,17 @@ use std::io;
 use std::ops::ControlFlow;
 
 use super::super::callback::{self, InCommit};
-use super::super::internal_key::{VALUE_TYPE_MERGE, VALUE_TYPE_VALUE, write_kind};
+use super::super::internal_key::{
+    VALUE_TYPE_BLOB_INDEX, VALUE_TYPE_MERGE, is_live_value, write_kind,
+};
+use super::super::manifest::Version;
 use super::super::source_walk::{Above, Source};
 use super::super::{
     ConflictKey, LookupKey, Materialize, PointValue, ReadRule, ReadView, RegolithEngine,
     with_key_scratch,
 };
+use crate::engine::blob;
+use crate::engine::blob::pointer::BlobPointer;
 use crate::{DbSlice, WriteKind};
 
 /// The newest write above a floor that changes the parts a projected read
@@ -26,11 +31,13 @@ enum Decisive {
     /// An operand the merge operator says touches one of the parts.
     Operand { seq: u64 },
     /// A put, a delete or a covering range delete, which replaces every part.
-    /// `value` is a put's bytes.
+    /// `value` is a put's bytes and `value_type` their type in the entry, so a
+    /// rewrite may be told from a change.
     Replaced {
         seq: u64,
         kind: WriteKind,
         value: Option<DbSlice>,
+        value_type: u8,
     },
 }
 
@@ -62,17 +69,32 @@ impl RegolithEngine {
             }),
             ReadRule::Parts(parts) => self.contained(|| {
                 let old = self.read_value_at(&check.key, check.observed_seq, view)?;
-                if old.is_none() {
+                let Some(old) = old else {
                     // Existence is part of every decision on parts.
                     return self.value_changed(check, latest, None, ceil, view);
-                }
+                };
                 Ok(
                     match self.parts_decisive(&check.key, check.observed_seq, ceil, parts, view)? {
                         None => None,
                         Some(Decisive::Operand { seq }) => Some((seq, WriteKind::Merge)),
-                        Some(Decisive::Replaced { seq, kind, value }) => {
-                            let identical =
-                                kind == WriteKind::Put && value.as_deref() == old.as_deref();
+                        Some(Decisive::Replaced {
+                            seq,
+                            kind,
+                            value,
+                            value_type,
+                        }) => {
+                            // A separated value's entry holds a pointer, so
+                            // the bytes are compared only after resolution.
+                            let identical = match (&kind, value) {
+                                (WriteKind::Put, Some(value)) => self.holds(
+                                    &check.key,
+                                    value.as_slice(),
+                                    value_type,
+                                    old.as_slice(),
+                                    &view.version,
+                                )?,
+                                _ => false,
+                            };
                             (!identical).then_some((seq, kind))
                         }
                     },
@@ -139,6 +161,7 @@ impl RegolithEngine {
             seq,
             kind: WriteKind::RangeDelete,
             value: None,
+            value_type: 0,
         };
         let walked = view.walk_newest_first(key, ceil, |source, max_rt_seq| {
             // A covering tombstone hides the entries at or below it, so only
@@ -153,15 +176,17 @@ impl RegolithEngine {
                     ControlFlow::Break(Decisive::Operand { seq })
                 }
                 VALUE_TYPE_MERGE => ControlFlow::Continue(()),
-                VALUE_TYPE_VALUE => ControlFlow::Break(Decisive::Replaced {
+                vt if is_live_value(vt) => ControlFlow::Break(Decisive::Replaced {
                     seq,
                     kind: WriteKind::Put,
                     value: Some(value),
+                    value_type: vt,
                 }),
                 other => ControlFlow::Break(Decisive::Replaced {
                     seq,
                     kind: write_kind(other),
                     value: None,
+                    value_type: other,
                 }),
             };
             let visited = match source {
@@ -186,6 +211,38 @@ impl RegolithEngine {
                 (max_rt_seq > floor).then(|| range_delete(max_rt_seq))
             }
         })
+    }
+
+    /// Does `body`, the value a put stored with type `value_type`, hold the
+    /// bytes in `old`?
+    ///
+    /// A separated value's entry holds a pointer, not the value, so a
+    /// byte-for-byte comparison of the two bodies would call an identical
+    /// rewrite of a large value a change. The length the pointer carries is
+    /// compared first, so a rewrite of a different size costs no blob read.
+    fn holds(
+        &self,
+        key: &[u8],
+        body: &[u8],
+        value_type: u8,
+        old: &[u8],
+        version: &Version,
+    ) -> io::Result<bool> {
+        if value_type != VALUE_TYPE_BLOB_INDEX {
+            return Ok(body == old);
+        }
+        let pointer = BlobPointer::decode(body)?;
+        if pointer.len != old.len() as u64 {
+            return Ok(false);
+        }
+        match blob::resolve::body(version, key, value_type, body, blob::resolve::Want::Bytes)? {
+            blob::resolve::Body::Bytes(bytes) => Ok(bytes == old),
+            // A `Bytes` request never answers with a length, and an inline
+            // body is not this type's.
+            other => Err(blob::corrupt(format!(
+                "the value for {key:?} resolved to {other:?} instead of its bytes"
+            ))),
+        }
     }
 
     /// Run `f`, which calls the caller's merge operator, as part of a commit:
@@ -336,7 +393,12 @@ mod tests {
                             .unwrap()
                             .map(|decisive| match decisive {
                                 Decisive::Operand { seq } => (seq, WriteKind::Merge, None),
-                                Decisive::Replaced { seq, kind, value } => {
+                                Decisive::Replaced {
+                                    seq,
+                                    kind,
+                                    value,
+                                    ..
+                                } => {
                                     (seq, kind, value.map(|v| v.to_vec()))
                                 }
                             });
