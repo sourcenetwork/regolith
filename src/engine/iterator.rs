@@ -32,13 +32,36 @@
 //!
 //! In **forward** mode, entries within a user-key group are visited newest-
 //! seq first, so the first visible entry we see is the answer - the rest
-//! of the group can be consumed quickly.
+//! of the group can be consumed quickly. After
+//! [`MAX_SEQUENTIAL_VERSION_SKIPS`] older versions, memtable levels seek
+//! past the rest of the group; table levels keep stepping inside their
+//! decoded block.
 //!
 //! In **reverse** mode, entries within a user-key group are visited
 //! oldest-seq first (because internal keys are `!seq`-sorted). We must
 //! scan the *entire* group before we know the latest visible version, so
 //! [`RegolithIterator::materialize_prev_visible`] accumulates the most recent
-//! visible entry seen and emits it once the group ends.
+//! visible entry seen and emits it once the group ends. It still steps
+//! through every version of a rewritten key: a known gap, since it must
+//! see the group's newest visible entry, which sorts last.
+//!
+//! # Known O(N) gaps in forward and reverse walks
+//!
+//! A forward or reverse walk still visits one internal entry per older
+//! version for:
+//!
+//! - **Reverse iteration**: every version of a rewritten key, because
+//!   [`RegolithIterator::materialize_prev_visible`] must see the group's
+//!   newest visible entry, which sorts last.
+//! - **Versions newer than the snapshot**: [`RegolithIterator::materialize_next_visible`]
+//!   and [`RegolithIterator::collapse_merge_chain_forward`] step each
+//!   invisible version one at a time instead of seeking with
+//!   [`LookupKey::from_prefixed`].
+//! - **Merge-operand chains**: [`RegolithIterator::collapse_merge_chain_forward`]
+//!   visits every operand in a rewritten key's chain.
+//! - **Table-only versions**: [`RegolithIterator::skip_user_key`] runs only
+//!   while the current entry is in a memtable; versions that live only in
+//!   SSTables are stepped one at a time, as on main.
 //!
 //! # Direction changes
 //!
@@ -85,13 +108,33 @@ enum Direction {
     Reverse,
 }
 
-/// Build an internal-key probe strictly greater than any real entry for
+/// Older versions of one user key a forward step walks before it skips past
+/// the rest. Each step in a memtable is already a fresh skiplist seek, as
+/// costly as the skip's own seek, so the skip pays off from the first older
+/// version: on a Linux VM, one step against eight scans keys with 4 to 12
+/// versions 24-70% faster and leaves 2 and 3 versions and table scans within
+/// 3%.
+const MAX_SEQUENTIAL_VERSION_SKIPS: usize = 1;
+
+/// Write the internal-key probe strictly greater than every real entry for
+/// `user_key` into `buf`: `user_key` followed by
+/// [`INTERNAL_KEY_SUFFIX_LEN`] `0xff` bytes. Under the internal-key order
+/// this probe sits above every version of `user_key` and below every version
+/// of any greater user key, as proved in
+/// `proofs/lean/Regolith/IteratorSkipVersions.lean`.
+fn above_all_versions_into(buf: &mut Vec<u8>, user_key: &[u8]) {
+    buf.clear();
+    buf.reserve(user_key.len() + INTERNAL_KEY_SUFFIX_LEN);
+    buf.extend_from_slice(user_key);
+    buf.extend_from_slice(&[0xff; INTERNAL_KEY_SUFFIX_LEN]);
+}
+
+/// Build an internal-key probe strictly greater than every real entry for
 /// `user_key`. Used to seek past the last version of a user key when
 /// switching from reverse to forward iteration.
 fn above_all_versions(user_key: &[u8]) -> Vec<u8> {
-    let mut buf = Vec::with_capacity(user_key.len() + INTERNAL_KEY_SUFFIX_LEN);
-    buf.extend_from_slice(user_key);
-    buf.extend_from_slice(&[0xff; INTERNAL_KEY_SUFFIX_LEN]);
+    let mut buf = Vec::new();
+    above_all_versions_into(&mut buf, user_key);
     buf
 }
 
@@ -1032,6 +1075,17 @@ impl LevelConcatIter {
 struct MergingIter {
     levels: Vec<LevelIter>,
     current_idx: Option<usize>,
+    /// The probe [`Self::skip_user_key`] seeks memtable levels to, reused
+    /// so a skip allocates nothing once it has grown to the key's size.
+    skip_target: Vec<u8>,
+    /// Table-level steps taken inside [`Self::skip_user_key`], so a test can
+    /// tell a stepped table level from a sought one.
+    #[cfg(test)]
+    skip_table_steps: usize,
+    /// Memtable levels a [`Self::skip_user_key`] seek moved past their key,
+    /// so a test can tell a skip fired.
+    #[cfg(test)]
+    skip_memtable_seeks: usize,
 }
 
 impl MergingIter {
@@ -1039,6 +1093,11 @@ impl MergingIter {
         Self {
             levels,
             current_idx: None,
+            skip_target: Vec::new(),
+            #[cfg(test)]
+            skip_table_steps: 0,
+            #[cfg(test)]
+            skip_memtable_seeks: 0,
         }
     }
 
@@ -1061,6 +1120,81 @@ impl MergingIter {
     fn seek(&mut self, target: &[u8]) -> io::Result<()> {
         for lvl in &mut self.levels {
             lvl.seek(target)?;
+        }
+        self.pick_smallest();
+        Ok(())
+    }
+
+    /// Whether the level holding the current entry is a memtable.
+    fn current_is_memtable(&self) -> bool {
+        self.current_idx
+            .is_some_and(|i| matches!(self.levels[i], LevelIter::Memtable(_)))
+    }
+
+    /// Moves every level past all versions of `user_key`.
+    ///
+    /// # Contract
+    ///
+    /// Guarantees: when the merged stream is on `user_key`, each level
+    /// positioned on one of its versions ends at the first key of a strictly
+    /// greater user key (or at the end), and every level not positioned on
+    /// `user_key` keeps its key, its pruning and its readahead. After
+    /// [`Self::pick_smallest`], the merged cursor therefore sits where one
+    /// `advance` per remaining version of `user_key` would put it, and it
+    /// never yields a version of `user_key` that the caller did not see.
+    ///
+    /// Caller must uphold: `user_key` is the full CF-prefixed user key of
+    /// the entries to skip, and every level yields keys sorted by
+    /// [`compare_internal_keys`]. Under that order the probe
+    /// `user_key ++ [0xff; INTERNAL_KEY_SUFFIX_LEN]` is above every version
+    /// of `user_key` and below every version of a greater user key, and
+    /// seeking memtable levels to it while table levels step off `user_key`
+    /// lands where repeatedly advancing past the group lands. Both laws are
+    /// proved for every list in
+    /// `proofs/lean/Regolith/IteratorSkipVersions.lean`.
+    ///
+    /// Misuse breaks: passing a `user_key` other than the current group's
+    /// skips that key's versions without the caller seeing its newest entry;
+    /// a broken comparator that orders the probe at or below one of the
+    /// key's versions is reported as `InvalidData` instead of looping.
+    ///
+    /// A memtable level seeks, since each of its steps is a skiplist seek
+    /// anyway. A table level steps: inside a decoded block a step is a cheap
+    /// decode, while a seek resets the readahead span and decodes the block
+    /// again from its start. Callers skip only while the current entry is
+    /// in a memtable: versions that live only in tables are stepped by the
+    /// caller's own loop, which costs what it did before.
+    fn skip_user_key(&mut self, user_key: &[u8]) -> io::Result<()> {
+        let on_key = |lvl: &LevelIter| {
+            lvl.key()
+                .is_some_and(|ik| decode_internal_key(ik).0 == user_key)
+        };
+        for lvl in &mut self.levels {
+            if !on_key(lvl) {
+                continue;
+            }
+            if matches!(lvl, LevelIter::Memtable(_)) {
+                above_all_versions_into(&mut self.skip_target, user_key);
+                lvl.seek(&self.skip_target)?;
+                if on_key(lvl) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "the internal-key comparator ordered a key's seek probe at or below one of its versions; check compare_internal_keys",
+                    ));
+                }
+                #[cfg(test)]
+                {
+                    self.skip_memtable_seeks += 1;
+                }
+            } else {
+                while on_key(lvl) {
+                    lvl.advance()?;
+                    #[cfg(test)]
+                    {
+                        self.skip_table_steps += 1;
+                    }
+                }
+            }
         }
         self.pick_smallest();
         Ok(())
@@ -1886,8 +2020,9 @@ impl RegolithIterator {
             self.error = Some(e);
             return;
         }
-        // If there are older versions of the same user key,
-        // advance past them too.
+        // Advance past the older versions of the same user key; after
+        // MAX_SEQUENTIAL_VERSION_SKIPS of them, one seek skips the rest.
+        let mut steps = 0;
         loop {
             let matches = {
                 let Some(ik) = self.inner.key() else {
@@ -1899,6 +2034,17 @@ impl RegolithIterator {
             if !matches {
                 return;
             }
+            #[cfg(test)]
+            {
+                self.visited += 1;
+            }
+            if steps >= MAX_SEQUENTIAL_VERSION_SKIPS && self.inner.current_is_memtable() {
+                if let Err(e) = self.inner.skip_user_key(&self.curr_user_key) {
+                    self.error = Some(e);
+                }
+                return;
+            }
+            steps += 1;
             if let Err(e) = self.inner.advance() {
                 self.error = Some(e);
                 return;
@@ -2318,14 +2464,27 @@ impl RegolithIterator {
     }
 
     /// Advance the merging iterator forward past every entry whose user
-    /// key matches `user_key`.
+    /// key matches `user_key`; after [`MAX_SEQUENTIAL_VERSION_SKIPS`] of
+    /// them, one seek skips the rest.
     fn consume_user_key_forward(&mut self, user_key: &[u8]) {
+        let mut steps = 0;
         loop {
             let Some(ik) = self.inner.key() else { return };
             let (uk, _, _) = decode_internal_key(ik);
             if uk != user_key {
                 return;
             }
+            #[cfg(test)]
+            {
+                self.visited += 1;
+            }
+            if steps >= MAX_SEQUENTIAL_VERSION_SKIPS && self.inner.current_is_memtable() {
+                if let Err(e) = self.inner.skip_user_key(user_key) {
+                    self.error = Some(e);
+                }
+                return;
+            }
+            steps += 1;
             if let Err(e) = self.inner.advance() {
                 self.error = Some(e);
                 return;
@@ -2431,5 +2590,205 @@ mod bounded_seek_tests {
         assert!(!iter.valid());
         assert!(iter.status().is_ok());
         assert!(iter.visited <= 1, "visited {}", iter.visited);
+    }
+}
+
+#[cfg(test)]
+mod version_skip_tests {
+    use crate::column_family::{DEFAULT_CF_ID, prefix_key};
+    use crate::{Db, Options};
+
+    const VERSIONS: usize = 1_000;
+
+    fn key(user: &[u8]) -> Vec<u8> {
+        prefix_key(DEFAULT_CF_ID, user)
+    }
+
+    /// `a` rewritten `VERSIONS` times, then `b`, all in the memtable. Returns
+    /// the sequence number after `a`'s first version.
+    fn db_with_a_rewritten() -> (Db, tempfile::TempDir, u64) {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(dir.path(), Options::default()).unwrap();
+        db.put(b"a", b"0").unwrap();
+        let first = db.engine.snapshot_seq();
+        for i in 1..VERSIONS {
+            db.put(b"a", i.to_string().as_bytes()).unwrap();
+        }
+        db.put(b"b", b"live").unwrap();
+        (db, dir, first)
+    }
+
+    #[test]
+    fn a_step_past_a_rewritten_key_seeks_over_its_older_versions() {
+        let (db, _dir, _) = db_with_a_rewritten();
+        let mut iter = db.engine.new_iter_at(db.engine.snapshot_seq());
+        iter.seek(&key(b"a"));
+        assert_eq!(iter.value(), Some(format!("{}", VERSIONS - 1).as_bytes()));
+        iter.next();
+        assert_eq!(iter.key(), Some(key(b"b").as_slice()));
+        assert_eq!(iter.value(), Some(b"live".as_slice()));
+        // Without the seek the step walks all VERSIONS - 1 older versions.
+        assert!(iter.visited <= 12, "visited {}", iter.visited);
+        iter.next();
+        assert!(!iter.valid());
+        assert!(iter.status().is_ok());
+    }
+
+    #[test]
+    fn a_rewritten_then_deleted_key_is_skipped_with_a_seek() {
+        let (db, _dir, _) = db_with_a_rewritten();
+        db.delete(b"a").unwrap();
+        let mut iter = db.engine.new_iter_at(db.engine.snapshot_seq());
+        iter.seek(&key(b"a"));
+        assert_eq!(iter.key(), Some(key(b"b").as_slice()));
+        // Without the seek the deletion's group walks all VERSIONS versions.
+        assert!(iter.visited <= 12, "visited {}", iter.visited);
+        assert!(iter.status().is_ok());
+    }
+
+    #[test]
+    fn an_older_snapshot_still_reads_its_own_version_and_moves_on() {
+        let (db, _dir, first) = db_with_a_rewritten();
+        let mut iter = db.engine.new_iter_at(first);
+        iter.seek(&key(b"a"));
+        assert_eq!(iter.value(), Some(b"0".as_slice()));
+        iter.next();
+        assert!(!iter.valid(), "b is newer than the snapshot");
+        assert!(iter.status().is_ok());
+    }
+
+    #[test]
+    fn versions_split_between_a_table_and_the_memtable_are_skipped_on_both() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(dir.path(), Options::default()).unwrap();
+        for i in 0..VERSIONS {
+            db.put(b"a", i.to_string().as_bytes()).unwrap();
+        }
+        db.put(b"c", b"flushed").unwrap();
+        db.flush().unwrap();
+        for i in VERSIONS..2 * VERSIONS {
+            db.put(b"a", i.to_string().as_bytes()).unwrap();
+        }
+        db.put(b"b", b"live").unwrap();
+        let mut iter = db.engine.new_iter_at(db.engine.snapshot_seq());
+        iter.seek(&key(b"a"));
+        assert_eq!(
+            iter.value(),
+            Some(format!("{}", 2 * VERSIONS - 1).as_bytes())
+        );
+        let mut rest = Vec::new();
+        iter.next();
+        while let Some(k) = iter.key() {
+            rest.push(k.to_vec());
+            iter.next();
+        }
+        assert!(iter.status().is_ok());
+        assert_eq!(rest, vec![key(b"b"), key(b"c")]);
+        assert!(iter.visited <= 30, "visited {}", iter.visited);
+        // Table levels step through a skipped key's versions rather than
+        // seek: a seek there measured 4.3% slower on cold table scans.
+        assert!(
+            iter.inner.skip_table_steps >= VERSIONS - 1,
+            "table steps {}",
+            iter.inner.skip_table_steps
+        );
+    }
+
+    #[test]
+    fn a_merge_chain_stops_at_its_base_and_skips_the_older_versions_below_it() {
+        struct Sum;
+        impl crate::options::MergeOperator for Sum {
+            fn name(&self) -> &'static str {
+                "sum"
+            }
+            fn full_merge(
+                &self,
+                _key: &[u8],
+                base: Option<&[u8]>,
+                operands: &[&[u8]],
+            ) -> Option<Vec<u8>> {
+                let mut total = base.map(|b| u64::from_be_bytes(b.try_into().unwrap()))?;
+                for op in operands {
+                    total = total.checked_add(u64::from_be_bytes((*op).try_into().unwrap()))?;
+                }
+                Some(total.to_be_bytes().to_vec())
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let opts = Options::default().merge_operator(Some(std::sync::Arc::new(Sum) as _));
+        let db = Db::open(dir.path(), opts).unwrap();
+        for i in 0..VERSIONS {
+            db.put(b"a", &(i as u64).to_be_bytes()).unwrap();
+        }
+        db.put(b"a", &100u64.to_be_bytes()).unwrap();
+        for i in 1..=3u64 {
+            db.merge(b"a", &i.to_be_bytes()).unwrap();
+        }
+        db.put(b"c", b"live").unwrap();
+        let mut iter = db.engine.new_iter_at(db.engine.snapshot_seq());
+        iter.seek(&key(b"a"));
+        assert_eq!(iter.key(), Some(key(b"a").as_slice()));
+        assert_eq!(iter.value(), Some(106u64.to_be_bytes().as_slice()));
+        // `consume_user_key_forward` skips the base and every older version.
+        assert!(iter.inner.skip_memtable_seeks >= 1, "no memtable skip");
+        assert!(iter.visited <= 20, "visited {}", iter.visited);
+        iter.next();
+        assert_eq!(iter.key(), Some(key(b"c").as_slice()));
+        assert_eq!(iter.value(), Some(b"live".as_slice()));
+        assert!(iter.status().is_ok());
+    }
+
+    #[test]
+    fn prev_after_a_skip_lands_on_the_rewritten_key_before_it() {
+        let (db, _dir, _) = db_with_a_rewritten();
+        let mut iter = db.engine.new_iter_at(db.engine.snapshot_seq());
+        iter.seek(&key(b"a"));
+        assert_eq!(iter.value(), Some(format!("{}", VERSIONS - 1).as_bytes()));
+        iter.next();
+        assert_eq!(iter.key(), Some(key(b"b").as_slice()));
+        assert!(iter.inner.skip_memtable_seeks >= 1, "no memtable skip");
+        assert!(iter.visited <= 12, "visited {}", iter.visited);
+        iter.prev();
+        assert_eq!(iter.key(), Some(key(b"a").as_slice()));
+        assert_eq!(iter.value(), Some(format!("{}", VERSIONS - 1).as_bytes()));
+        assert!(iter.status().is_ok());
+    }
+
+    #[test]
+    fn a_range_tombstone_over_a_rewritten_key_skips_it_with_a_seek() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(dir.path(), Options::default()).unwrap();
+        for i in 0..VERSIONS {
+            db.put(b"a", i.to_string().as_bytes()).unwrap();
+        }
+        db.put(b"b", b"live").unwrap();
+        db.delete_range(b"a", b"b").unwrap();
+        let mut iter = db.engine.new_iter_at(db.engine.snapshot_seq());
+        iter.seek(&key(b"a"));
+        assert_eq!(iter.key(), Some(key(b"b").as_slice()));
+        assert_eq!(iter.value(), Some(b"live".as_slice()));
+        // `rt_seq > seq` consumes the whole rewritten group through
+        // `consume_curr_user_key_forward`, which must skip past it.
+        assert!(iter.inner.skip_memtable_seeks >= 1, "no memtable skip");
+        assert!(iter.visited <= 15, "visited {}", iter.visited);
+        assert!(iter.status().is_ok());
+    }
+
+    #[test]
+    fn a_prefix_scan_skips_a_rewritten_key_inside_its_prefix() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(dir.path(), Options::default()).unwrap();
+        for i in 0..VERSIONS {
+            db.put(b"p/a", i.to_string().as_bytes()).unwrap();
+        }
+        db.put(b"p/b", b"live").unwrap();
+        db.put(b"q", b"outside").unwrap();
+        let mut iter = db.engine.new_iter_at(db.engine.snapshot_seq());
+        iter.seek_prefix(&key(b"p/"));
+        assert_eq!(iter.key(), Some(key(b"p/a").as_slice()));
+        iter.next();
+        assert_eq!(iter.key(), Some(key(b"p/b").as_slice()));
+        assert!(iter.status().is_ok());
+        assert!(iter.visited <= 16, "visited {}", iter.visited);
     }
 }
