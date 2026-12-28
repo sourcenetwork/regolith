@@ -30,6 +30,7 @@ What is proved here:
    `src/engine/iterator.rs`).
 -/
 
+-- Everything below lives in `Regolith.ReadPlan`.
 namespace Regolith.ReadPlan
 
 /-- A range delete: it removes the keys from `start` up to, not including,
@@ -234,9 +235,11 @@ theorem prevIn_mem {ks : List Nat} {k x : Nat} (h : prevIn ks k = some x) : x 鈭
       simp [prevIn, ha, hr, later] at h
       -- and look at which of the two is larger.
       first
+        -- `a` counts: the larger of `a` and `y` is one of the two.
         | (rcases Nat.le_total a y with c | c
            路 rw [Nat.max_eq_right c] at h; subst h; exact List.mem_cons_of_mem _ hy
            路 rw [Nat.max_eq_left c] at h; subst h; exact List.mem_cons_self ..)
+        -- `a` does not count: `x` is `y`.
         | (subst h; exact List.mem_cons_of_mem _ hy)
 
 /-- When every key is after `k`, nothing is found. -/
@@ -320,6 +323,7 @@ theorem walk_eq {P : List Table} {k : Nat}
     by_cases hk : t.hi < k
     -- Yes: the walk looks further on first.
     路 -- What does the rest find?
+      -- Split on the answer.
       cases hf : prevIn (rest.flatMap Table.keys) k with
       -- Nothing: both answer what `t` holds.
       | none => cases hp : prevIn t.keys k <;> simp [walk, hk, hr, hf, hp, later]
@@ -341,6 +345,7 @@ theorem walk_eq {P : List Table} {k : Nat}
           simp [walk, hk, hr, hf, later, hm]
     -- No: every key of the rest is after `k`, so only `t` can answer.
     路 -- The rest finds nothing,
+      -- `none`, by the lemma for keys that are all after `k`.
       have hn : prevIn (rest.flatMap Table.keys) k = none :=
         -- because its keys are after the end of `t`, which is at or after `k`.
         prevIn_none (fun a ha => by have := hafter a ha; omega)
@@ -372,4 +377,5 @@ theorem walk_over_the_row_misses :
   -- and they touch at 5, which is allowed since the first holds no value.
   路 simp [hasPoints]
 
+-- The end of this file's names.
 end Regolith.ReadPlan
