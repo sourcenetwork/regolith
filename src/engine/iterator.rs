@@ -72,7 +72,7 @@ use super::manifest::Version;
 use super::memtable::MemTable;
 use super::merge_call::apply_merge;
 use super::prefix_call::PrefixProbe;
-use super::range_tombstone::RangeTombstoneSet;
+use super::scan_tombstones::ScanTombstones;
 use super::sstable::{LiveSst, SsTableBlockCursor, SsTableReader};
 use crate::DbSlice;
 use crate::options::MergeOperator;
@@ -1191,10 +1191,8 @@ pub(crate) struct RegolithIterator {
     /// Owned storage for the rare merge-result case, where the
     /// value is computed rather than borrowed from a block.
     merge_result: Option<(Vec<u8>, Vec<u8>)>,
-    /// Snapshot of every range tombstone the iterator must honor, indexed
-    /// once at construction so per-key visibility checks do not re-lock
-    /// memtables or scan unrelated ranges.
-    range_tombstones: Arc<RangeTombstoneSet>,
+    /// Every range tombstone the iterator must honor.
+    range_tombstones: ScanTombstones,
     /// Pinning handle - keeping this alive guarantees compaction cannot
     /// drop SSTable metadata out from under us. The SsTableReaders owned
     /// by the level iterators similarly keep file handles live.
@@ -1320,29 +1318,21 @@ impl RegolithIterator {
         // is zero. Dividing a scan-wide budget bounds the total instead. A
         // share smaller than one block simply reads a block at a time,
         // because the span is clamped to at least the block it starts at.
-        let sstable_sources =
-            version.levels[0].len() + version.levels[1..].iter().filter(|l| !l.is_empty()).count();
+        let sstable_sources = version.plan[0].points.len()
+            + version.plan[1..]
+                .iter()
+                .filter(|l| !l.points.is_empty())
+                .count();
         let span_cap = SCAN_SPAN_MAX / (sstable_sources.max(1) as u64);
 
-        let memtable_has_tombstones =
-            active.has_range_tombstones() || frozen.iter().any(|mt| mt.has_range_tombstones());
-        let range_tombstones = if memtable_has_tombstones {
-            let mut all = version.sst_tombstones.as_slice().to_vec();
-            all.extend(active.clone_range_tombstones());
-            for mt in frozen.iter().rev() {
-                all.extend(mt.clone_range_tombstones());
-            }
-            Arc::new(RangeTombstoneSet::from_vec(all))
-        } else {
-            Arc::clone(&version.sst_tombstones)
-        };
+        let range_tombstones = ScanTombstones::new(&active, &frozen, &version);
 
         levels.push(LevelIter::Memtable(MemtableLevelIter::new(active)));
         for mt in frozen.iter().rev() {
             levels.push(LevelIter::Memtable(MemtableLevelIter::new(Arc::clone(mt))));
         }
         // L0: newest first.
-        for file in version.levels[0].iter().rev() {
+        for file in version.plan[0].points.iter().rev() {
             levels.push(LevelIter::SsTable(SsTableLevelIter::new(
                 Arc::clone(&file.reader),
                 Arc::clone(&cache),
@@ -1352,17 +1342,11 @@ impl RegolithIterator {
         // L1+: one concatenation iterator per level rather than one
         // LevelIter per file, which `LevelConcatIter` may do only because
         // the files it is handed are sorted and non-overlapping. The plan
-        // is built in the Version, so it is already filtered and sorted:
-        //
-        // Compaction also emits range-tombstone-only files, whose key
-        // range is the tombstone's and so can end on the first key of the
-        // data file after it: the two overlap at that boundary key. They
-        // carry zero point entries and are not in the plan (their
-        // tombstones are in the cached set), so they are dropped from the
-        // concat list: leaving one in place lets `seek_for_prev` bisect
-        // onto an empty file and report "no key <= target" while a live
-        // key sits in the data file that sorts after it.
-        for files in version.plan.iter().skip(1) {
+        // leaves out the tables holding range tombstones alone: such a table
+        // can end on the first key of the data file after it, and
+        // `seek_for_prev` would then bisect onto it and report no key while
+        // a live one sits in the file after it.
+        for files in version.plan.iter().skip(1).map(|plan| &plan.points) {
             if files.is_empty() {
                 continue;
             }

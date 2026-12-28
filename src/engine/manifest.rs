@@ -52,7 +52,6 @@ use std::sync::Arc;
 use crate::env::{BufferedWriter, Env, WriteMode};
 
 use super::checksum;
-use super::range_tombstone::RangeTombstoneSet;
 use super::seal::Keyring;
 use super::sstable::{
     Deletions, LiveSst, MetadataPolicy, SsTableMeta, SsTableReader, sst_filename,
@@ -87,6 +86,59 @@ pub(crate) const MAX_LEVELS: usize = 7;
 /// boundary key, `files[i].largest_key <= files[i + 1].smallest_key`. That is
 /// what lets a read find the tables covering a key by binary search, see
 /// [`overlapping`].
+/// The tables of one level an iterator reads, in the level's order.
+#[derive(Clone)]
+pub(crate) struct LevelPlan {
+    /// The tables holding point entries. A table of range tombstones alone may
+    /// share a boundary key with its neighbour, which a search by key over
+    /// this list cannot take.
+    pub(crate) points: Arc<[Arc<LiveSst>]>,
+    /// The tables holding range tombstones, which their readers own.
+    pub(crate) tombstoned: Arc<[Arc<LiveSst>]>,
+}
+
+impl LevelPlan {
+    fn of(files: &[Arc<LiveSst>]) -> Self {
+        Self {
+            points: files.iter().filter(|f| has_points(f)).cloned().collect(),
+            tombstoned: files
+                .iter()
+                .filter(|f| has_tombstones(f))
+                .cloned()
+                .collect(),
+        }
+    }
+
+    /// Put `table` in the place of the one with its file id.
+    fn replace(&mut self, table: &Arc<LiveSst>) {
+        for list in [&mut self.points, &mut self.tombstoned] {
+            let at = list
+                .iter()
+                .position(|f| f.meta.file_id == table.meta.file_id);
+            if let Some(at) = at {
+                Arc::make_mut(list)[at] = Arc::clone(table);
+            }
+        }
+    }
+
+    fn is_of(&self, files: &[Arc<LiveSst>]) -> bool {
+        let same = |list: &[Arc<LiveSst>], keep: fn(&LiveSst) -> bool| {
+            list.iter()
+                .map(Arc::as_ptr)
+                .eq(files.iter().filter(|f| keep(f)).map(Arc::as_ptr))
+        };
+        same(&self.points, has_points) && same(&self.tombstoned, has_tombstones)
+    }
+}
+
+fn has_points(file: &LiveSst) -> bool {
+    file.meta.num_entries > 0
+}
+
+fn has_tombstones(file: &LiveSst) -> bool {
+    !file.reader.range_tombstones().is_empty()
+}
+
 #[derive(Clone)]
 pub(crate) struct Version {
     pub(crate) levels: Vec<Vec<Arc<LiveSst>>>,
@@ -100,11 +152,9 @@ pub(crate) struct Version {
     /// ([`SsTableMeta::deletions`] is `None`): what is left for the census.
     /// Kept as edits apply, so reading it walks nothing.
     pub(crate) uncounted: usize,
-    /// Read plan cached for iterators: per level, the tables holding point
-    /// entries in level order (L0 in age order, deeper levels in sorted-run
-    /// order), and every table's range tombstones merged once.
-    pub(crate) plan: Vec<Arc<[Arc<LiveSst>]>>,
-    pub(crate) sst_tombstones: Arc<RangeTombstoneSet>,
+    /// What an iterator opens with, one entry per level of `levels`. Kept as
+    /// edits apply, so an open walks no table list.
+    pub(crate) plan: Vec<LevelPlan>,
 }
 
 impl Version {
@@ -115,34 +165,19 @@ impl Version {
             last_seq: 0,
             min_wal_id: 0,
             uncounted: 0,
-            plan: (0..MAX_LEVELS).map(|_| Arc::from([])).collect(),
-            sst_tombstones: Arc::new(RangeTombstoneSet::default()),
+            plan: (0..MAX_LEVELS).map(|_| LevelPlan::of(&[])).collect(),
         }
     }
 
-    /// Recompute [`Self::plan`] and [`Self::sst_tombstones`] from `levels`.
-    /// Must follow any change to `levels`, since the engine publishes those
-    /// two to every iterator it opens.
+    /// Plan every level again, after `levels` was filled by hand.
     pub(crate) fn rebuild_plan(&mut self) {
-        self.plan = self
-            .levels
-            .iter()
-            .map(|files| {
-                files
-                    .iter()
-                    .filter(|f| f.meta.num_entries > 0)
-                    .cloned()
-                    .collect::<Vec<_>>()
-                    .into()
-            })
-            .collect();
-        let tombstones: Vec<_> = self
-            .levels
-            .iter()
-            .flat_map(|files| files.iter())
-            .flat_map(|f| f.reader.range_tombstones().iter().cloned())
-            .collect();
-        self.sst_tombstones = Arc::new(RangeTombstoneSet::from_vec(tombstones));
+        self.plan = self.levels.iter().map(|f| LevelPlan::of(f)).collect();
+    }
+
+    /// Whether [`Self::plan`] is the plan of `levels`.
+    pub(crate) fn plan_is_current(&self) -> bool {
+        self.plan.len() == self.levels.len()
+            && self.plan.iter().zip(&self.levels).all(|(p, f)| p.is_of(f))
     }
 
     /// Number of SSTables at L0.
@@ -210,7 +245,10 @@ impl Version {
     /// that is not there is left alone.
     fn count_file(&mut self, level: usize, file_id: u64, deletions: Deletions) {
         let Self {
-            levels, uncounted, ..
+            levels,
+            uncounted,
+            plan,
+            ..
         } = self;
         let Some(slot) = levels[level]
             .iter_mut()
@@ -229,6 +267,7 @@ impl Version {
             Arc::clone(&slot.reader),
             slot.sequence_ceiling,
         );
+        plan[level].replace(slot);
     }
 }
 
@@ -1081,29 +1120,26 @@ impl VersionSet {
 
         let mut version = (*self.current()).clone();
 
-        // Whether this batch touched a level's tables, and so whether the
-        // cached read plan has to be rebuilt.
-        let mut plan_dirty = false;
+        // The levels to plan again once the batch is in, so a batch of many
+        // edits plans each level once.
+        let mut replan = [false; MAX_LEVELS];
 
         for edit in edits {
             match edit {
                 VersionEdit::AddFile { level, file } => {
                     version.add_file(*level, Arc::clone(file));
-                    plan_dirty = true;
+                    replan[*level] = true;
                 }
                 VersionEdit::RemoveFile { level, file_id } => {
                     version.remove_file(*level, *file_id);
-                    plan_dirty = true;
+                    replan[*level] = true;
                 }
                 VersionEdit::CountFile {
                     level,
                     file_id,
                     deletions,
                 } => {
-                    // Counting replaces the table's Arc, so the plan must
-                    // follow or it keeps the old one alive.
                     version.count_file(*level, *file_id, *deletions);
-                    plan_dirty = true;
                 }
                 VersionEdit::SetLastSeq(seq) => {
                     version.last_seq = raised_last_seq(version.last_seq, *seq);
@@ -1123,7 +1159,7 @@ impl VersionSet {
                     version.last_seq = 0;
                     version.next_file_id = *next_file_id;
                     version.min_wal_id = *min_wal_id;
-                    plan_dirty = true;
+                    replan = [true; MAX_LEVELS];
                 }
             }
         }
@@ -1146,9 +1182,13 @@ impl VersionSet {
             "a level below L0 holds tables that overlap beyond a shared boundary key"
         );
 
-        if plan_dirty {
-            version.rebuild_plan();
+        for level in (0..MAX_LEVELS).filter(|level| replan[*level]) {
+            version.plan[level] = LevelPlan::of(&version.levels[level]);
         }
+        debug_assert!(
+            version.plan_is_current(),
+            "an edit changed a level and left its read plan behind"
+        );
 
         // The move an open made of overlapping levels goes in the same
         // batch, in front: the log then replays to the version the edits
@@ -1645,6 +1685,8 @@ mod legacy_overlap_tests;
 mod legacy_test_support;
 #[cfg(test)]
 mod level_order_tests;
+#[cfg(test)]
+mod read_plan_tests;
 
 #[cfg(test)]
 mod tests {

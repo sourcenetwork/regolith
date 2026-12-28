@@ -251,3 +251,6 @@ import Regolith.LandingReclaim
 -- returns the exact in-bounds union, and snapshot plus tail covers every
 -- write at every size. Backs `proofs/tla/TxnBufferRangeIndex.tla`.
 import Regolith.TxnBufferRangeIndex
+-- A level's read plan: the tables with values and the tables with range deletes
+-- answer a scan as the whole level does, the backward seek included.
+import Regolith.ReadPlan

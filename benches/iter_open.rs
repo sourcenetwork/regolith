@@ -3,7 +3,8 @@
 //! The database is built with 50+ files in each of levels 1..=5 and several
 //! L0 files, then many short read transactions each open one iterator and
 //! read a few keys. Reports the median nanoseconds per open and the
-//! allocations per open.
+//! allocations per open, without range deletes, with some in the tables, and
+//! with one more in the memtable. Then the cost of publishing one table.
 
 mod common;
 
@@ -173,19 +174,24 @@ fn build(tag: &str) -> (common::TempDb, Db) {
     (tmp, db)
 }
 
-fn main() -> ExitCode {
-    let quick = common::args().iter().any(|a| a == "--quick");
-    let reps = if quick { 500 } else { 5_000 };
-    let (_tmp, db) = build("iter-open");
+/// Range deletes in every L0 file, away from the keys the scans read.
+fn add_table_deletes(db: &Db) {
+    for f in 0..L0_FILES as u64 {
+        for j in 0..16u64 {
+            let start = 800_000_000_000 + f * 1000 + j * 10;
+            db.delete_range(&num_key(start), &num_key(start + 5))
+                .unwrap_or_else(|e| panic!("delete range: {e}"));
+        }
+        db.flush().unwrap_or_else(|e| panic!("flush: {e}"));
+    }
+}
 
-    let read_keys: Vec<Vec<u8>> = (0..4u64)
-        .map(|i| num_key((i + 1) * 10_000_000_000))
-        .collect();
-
-    let one_open = |db: &Db| {
+/// Median nanoseconds and allocations of one open with four seeks.
+fn measure_opens(name: &str, db: &Db, read_keys: &[Vec<u8>], reps: usize) {
+    let one_open = || {
         let snap = db.snapshot();
         let mut it = snap.iter();
-        for k in &read_keys {
+        for k in read_keys {
             it.seek(k);
             black_box(it.valid());
         }
@@ -194,13 +200,13 @@ fn main() -> ExitCode {
 
     // Warm the block cache and check the iterator sees the ingested keys.
     for _ in 0..32 {
-        one_open(&db);
+        one_open();
     }
     // Scoped so its snapshot is gone before timing starts.
     {
         let snap = db.snapshot();
         let mut it = snap.iter();
-        for k in &read_keys {
+        for k in read_keys {
             it.seek(k);
             assert_eq!(
                 it.key(),
@@ -215,7 +221,7 @@ fn main() -> ExitCode {
     let mut samples = Vec::with_capacity(reps);
     for _ in 0..reps {
         let started = Instant::now();
-        one_open(&db);
+        one_open();
         samples.push(started.elapsed().as_secs_f64() * 1e9);
     }
     let ns = common::median(&mut samples);
@@ -224,13 +230,56 @@ fn main() -> ExitCode {
     ALLOCS.with(|c| c.set(0));
     COUNTING.store(true, Ordering::SeqCst);
     for _ in 0..reps {
-        one_open(&db);
+        one_open();
     }
     COUNTING.store(false, Ordering::SeqCst);
     let allocs = ALLOCS.with(|c| c.get()) as f64 / reps as f64;
 
-    println!("opens: {reps}, 4 seeks each");
-    println!("median ns/open: {ns:.1} (min {lo:.1}, max {hi:.1})");
-    println!("allocs/open: {allocs:.2}");
+    println!("{name}: {reps} opens, 4 seeks each");
+    println!("  median ns/open: {ns:.1} (min {lo:.1}, max {hi:.1})");
+    println!("  allocs/open: {allocs:.2}");
+}
+
+/// What publishing one new table costs on a database that already holds many:
+/// an ingest writes nothing but the table's record.
+fn measure_publish(db: &Db, reps: usize) {
+    let staging = common::TempDb::new("iter-open-publish");
+    let o = opts();
+    let paths: Vec<_> = (0..reps as u64)
+        .map(|i| {
+            let lo = 700_000_000_000 + i * 100;
+            write_file(staging.path(), i as usize, lo, lo + 50, &o)
+        })
+        .collect();
+    let mut samples = Vec::with_capacity(reps);
+    for path in &paths {
+        let started = Instant::now();
+        db.ingest_external_files(std::slice::from_ref(path), IngestOptions::default())
+            .wait()
+            .unwrap_or_else(|e| panic!("ingest: {e}"));
+        samples.push(started.elapsed().as_secs_f64() * 1e6);
+    }
+    let us = common::median(&mut samples);
+    let (lo, hi) = common::min_max(&samples);
+    println!("publish one table: {reps} ingests");
+    println!("  median us/ingest: {us:.1} (min {lo:.1}, max {hi:.1})");
+}
+
+fn main() -> ExitCode {
+    let quick = common::args().iter().any(|a| a == "--quick");
+    let reps = if quick { 500 } else { 5_000 };
+    let (_tmp, db) = build("iter-open");
+
+    let read_keys: Vec<Vec<u8>> = (0..4u64)
+        .map(|i| num_key((i + 1) * 10_000_000_000))
+        .collect();
+
+    measure_opens("no range deletes", &db, &read_keys, reps);
+    add_table_deletes(&db);
+    measure_opens("range deletes in tables", &db, &read_keys, reps);
+    db.delete_range(&num_key(810_000_000_000), &num_key(810_000_000_005))
+        .unwrap_or_else(|e| panic!("delete range: {e}"));
+    measure_opens("and one in the memtable", &db, &read_keys, reps);
+    measure_publish(&db, reps / 10);
     ExitCode::SUCCESS
 }
