@@ -394,10 +394,12 @@ loom-locks:
     RUSTFLAGS="--cfg loom" cargo test --release --test loom_locks --no-run
     RUSTFLAGS="--cfg loom" timeout 10m cargo test --release --test loom_locks
 
-# Loom models for the compaction gate (E28) and for a job that parks on its
-# queue instead of waiting for the gate, with three calibrations that must
-# fail: a job that skips the gate, the old writer-preferring gate, and a
-# parked job with no way back to its queue. Release only, like `loom-sync`.
+# Loom models for the compaction gate (E28), for a job that parks on its
+# queue instead of waiting for the gate, and for what the levels owe (#336),
+# with five calibrations that must fail: a job that skips the gate, the old
+# writer-preferring gate, a parked job with no way back to its queue, the debt
+# checked and taken on in two steps, and paid after the install. Release only,
+# like `loom-sync`.
 loom-gate:
     RUSTFLAGS="--cfg loom" cargo test --release --test loom_gate --no-run
     RUSTFLAGS="--cfg loom" timeout 10m cargo test --release --test loom_gate
@@ -1250,6 +1252,23 @@ tla:
     check MC_StallRelief_Red_CommitGivesUp             RED NoLostCommit
     check MC_StallRelief_Green_Commit_InlineOff        GREEN
     check MC_StallRelief_Red_CommitLeftToCaller        RED NoLostCommit
+    # #336, the order levels are compacted in. A level over twice its target
+    # hands on what a pass brought it before the next one may start, a worker
+    # goes past a level another one is on, and an old excess shrinks and is
+    # never waited for as a whole. Lean: Regolith/LevelOrder.lean,
+    # level_bounded, excess_shrinks, wait_bounded, some_level_runs.
+    spec=LevelOrder
+    check MC_LevelOrder_Green                          GREEN
+    check MC_LevelOrder_Green_Deep                     GREEN
+    check MC_LevelOrder_Green_Oversized                GREEN
+    check MC_LevelOrder_Red_TopFirst                   RED LevelsBounded
+    check MC_LevelOrder_Red_LateDebt                   RED LevelsBounded
+    check MC_LevelOrder_Red_LatePayment                RED LevelsBounded
+    check MC_LevelOrder_Red_StopAtBusy                 RED NoIdleWorker
+    check MC_LevelOrder_Red_FirstTable                 RED NoIdleWorker
+    check MC_LevelOrder_Red_DrainFirst                 RED TopWaitBounded
+    check MC_LevelOrder_Red_DebtAlone                  RED NeverStuck
+    check MC_LevelOrder_Red_EvenTrade                  RED OldExcessShrinks
     # E16: with no worker, a write that owes a step of background work and
     # runs it inline runs exactly one, and L0 stays at its compaction trigger
     # (at the stop trigger when every write seals). A writer with a queue

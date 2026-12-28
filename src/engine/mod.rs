@@ -460,6 +460,7 @@ impl EngineOptions {
             universal_compaction_options: self.universal_compaction_options,
             evict_compaction_data_from_page_cache: self.evict_compaction_data_from_page_cache,
             max_background_compactions: self.max_background_compactions,
+            writers_relieve: self.max_background_compactions == 0 && self.inline_compaction,
             partitioned_index: self.partitioned_index,
             metadata_block_size: self.metadata_block_size,
             keyring: self.keyring.clone(),

@@ -93,6 +93,7 @@ fn compaction_does_not_populate_the_foreground_cache() {
                 vec![input],
                 Vec::new(),
                 &SnapshotRegistry::new(),
+                None,
             )
             .unwrap();
             assert_eq!(inspector.calls.load(Ordering::Relaxed), expected.len());

@@ -40,13 +40,16 @@ use super::LiveSst;
 const POOL: usize = 1 << (usize::BITS - 1);
 
 /// What every pass of one engine shares: the claims on tables, whose turn
-/// the next pass is, and the census.
+/// the next pass is, what the levels owe, and the census.
 #[derive(Default)]
 pub(crate) struct Claims {
     word: AtomicUsize,
     /// Whether size-triggered work or a deletion pass goes first
     /// (`deletion.rs`).
     pub(crate) turn: super::deletion::Turn,
+    /// What each level has to hand on before a pass brings it more
+    /// (`debt.rs`).
+    pub(crate) debts: super::debt::Debts,
     /// The count of deletions in tables recorded without one
     /// (`census.rs`).
     pub(crate) census: super::census::Census,
@@ -145,6 +148,12 @@ impl Drop for Claim<'_> {
     }
 }
 
+/// Whether another pass holds `table` now. It may let go at any moment, or
+/// have held it no more by the time this returns: only a claim excludes.
+pub(super) fn is_held(table: &Arc<LiveSst>) -> bool {
+    table.claimed.load(Ordering::Acquire)
+}
+
 /// Whether every table of `claimed` is still in `level`, by identity: read
 /// after the claims are taken (see the module docs).
 pub(crate) fn all_live(level: &[Arc<LiveSst>], claimed: &[Arc<LiveSst>]) -> bool {
@@ -156,39 +165,11 @@ pub(crate) fn all_live(level: &[Arc<LiveSst>], claimed: &[Arc<LiveSst>]) -> bool
 #[cfg(all(test, not(loom)))]
 mod tests {
     use super::*;
-    use crate::engine::sstable::{SsTableMeta, SsTableReader, SsTableWriter};
-    use crate::options::CompressionType;
     use std::sync::atomic::AtomicUsize as StdAtomicUsize;
     use tempfile::TempDir;
 
     fn table(dir: &TempDir, file_id: u64) -> Arc<LiveSst> {
-        let path = dir.path().join(format!("{file_id}.sst"));
-        let mut writer =
-            SsTableWriter::new(&path, 4096, 10, CompressionType::None, None, false, 4096).unwrap();
-        writer
-            .add(
-                &crate::engine::internal_key::encode_internal_key(
-                    b"k",
-                    1,
-                    crate::engine::internal_key::VALUE_TYPE_VALUE,
-                ),
-                b"v",
-            )
-            .unwrap();
-        writer.finish().unwrap().unwrap();
-        LiveSst::new(
-            SsTableMeta {
-                file_id,
-                smallest_key: b"k".to_vec(),
-                largest_key: b"k".to_vec(),
-                file_size: 1,
-                num_entries: 1,
-                global_seq: None,
-                deletions: None,
-            },
-            Arc::new(SsTableReader::open(&path, file_id).unwrap()),
-            1,
-        )
+        super::super::test_tables::table(dir, file_id, "k", "k", 1)
     }
 
     #[test]

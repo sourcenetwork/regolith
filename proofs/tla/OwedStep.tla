@@ -94,7 +94,9 @@
 \*     rotation that would keep more than `max_write_buffer_number`
 \*     memtables flushes the oldest sealed ones first, in the pipeline.
 \*   pick_and_run_level_compaction        src/engine/compaction.rs: a pass
-\*     looks at L0 first, and `compact_l0` merges all of L0 into L1.
+\*     looks at L0 first, and `compact_level` merges all of L0 into L1. While
+\*     another thread is on L0 the walk ends there on a database like this one
+\*     (`writers_relieve`), and what level 1 owes holds nothing back.
 \*   RegolithEngine::relieve_inline       src/engine/mod.rs: a write stopped
 \*     because L0 reached the stop trigger runs steps until the stop clears.
 \*

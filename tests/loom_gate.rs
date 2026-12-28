@@ -1,12 +1,12 @@
-//! Loom models of the compaction gate and of a job parked on its queue
-//! (plan 4.6, E28).
+//! Loom models of the compaction gate, of a job parked on its queue (plan
+//! 4.6, E28), and of what the levels owe (#336).
 //!
 //! ```text
 //! RUSTFLAGS="--cfg loom" cargo test --release --test loom_gate
 //! ```
 //!
-//! The models live in `src/engine/loom_model/gate.rs`, next to the
-//! crate-private types they drive. What each proves:
+//! The models live in `src/engine/loom_model/gate.rs` and `debts.rs`, next to
+//! the crate-private types they drive. What each proves:
 //!
 //! - **A job never overlaps a pass**: a pass takes the gate shared while a
 //!   job takes it alone; the tables they touch are a tracked cell, so a job
@@ -17,15 +17,18 @@
 //! - **No lost retry**: a job parked on its queue, waiting for a gate a pass
 //!   holds, is pushed back to the queue when the gate frees, and its idle
 //!   owner wakes and runs it, once.
+//! - **One pass gets into a level over twice its target**, and what it
+//!   brings is owed in full, whatever a pass out of the level pays meanwhile.
 //!
 //! Each is paired with a calibration that gets the one step wrong and must
 //! fail: a job that skips the gate, the gate this one replaced, whose
-//! waiting exclusive user holds a pass back without bound, and a parked job
-//! stepped with a waker that reaches no queue.
+//! waiting exclusive user holds a pass back without bound, a parked job
+//! stepped with a waker that reaches no queue, the debt read and written in
+//! two steps, and a pass installed before it paid.
 
 #![cfg(loom)]
 
-use regolith::loom_exports::gate;
+use regolith::loom_exports::{debts, gate};
 
 #[test]
 fn a_job_never_overlaps_a_pass() {
@@ -58,4 +61,26 @@ fn a_parked_job_is_pushed_back_when_the_gate_frees() {
 #[should_panic]
 fn calibration_a_parked_job_with_no_way_back_is_never_run() {
     gate::calibration_a_parked_job_with_no_way_back_is_never_run();
+}
+
+#[test]
+fn one_pass_gets_into_an_overfull_level() {
+    debts::one_pass_gets_into_an_overfull_level();
+}
+
+#[test]
+#[should_panic(expected = "both passes got in")]
+fn calibration_a_check_and_a_store_let_both_passes_in() {
+    debts::calibration_a_check_and_a_store_let_both_passes_in();
+}
+
+#[test]
+fn a_payment_never_comes_off_another_passs_debt() {
+    debts::a_payment_never_comes_off_another_passs_debt();
+}
+
+#[test]
+#[should_panic(expected = "a payment came off another pass's debt")]
+fn calibration_an_install_before_the_payment_forgives_a_debt() {
+    debts::calibration_an_install_before_the_payment_forgives_a_debt();
 }

@@ -42,11 +42,15 @@ use kovan_queue::seg_queue::SegQueue;
 
 mod census;
 pub(crate) mod claims;
+pub(crate) mod debt;
 mod deletion;
+mod pick;
 mod retire;
 mod stripes;
 
 pub(crate) use claims::Claims;
+use claims::is_held;
+use debt::Charge;
 
 use retire::Retirement;
 
@@ -481,6 +485,9 @@ pub(crate) struct CompactionOptions {
     pub(crate) universal_compaction_options: crate::options::UniversalCompactionOptions,
     pub(crate) evict_compaction_data_from_page_cache: bool,
     pub(crate) max_background_compactions: usize,
+    /// No worker, and [`crate::Options::inline_compaction`] on: a stopped
+    /// write runs the passes that relieve it itself.
+    pub(crate) writers_relieve: bool,
     pub(crate) partitioned_index: bool,
     pub(crate) metadata_block_size: usize,
     pub(crate) cache_index_and_filter_blocks: bool,
@@ -539,6 +546,7 @@ impl Default for CompactionOptions {
             universal_compaction_options: crate::options::UniversalCompactionOptions::default(),
             evict_compaction_data_from_page_cache: false,
             max_background_compactions: 1,
+            writers_relieve: false,
             partitioned_index: false,
             metadata_block_size: 4096,
             cache_index_and_filter_blocks: false,
@@ -787,8 +795,15 @@ fn run_level_deletion_pass(
     {
         return Ok(CompactionOutcome::Contended);
     }
+    let charge = (!opts.writers_relieve && job.target != job.level).then(|| {
+        let moved = total_size(&job.inputs);
+        claims.debts.charge(job.level, moved, || {
+            debt::is_overfull(&versions.current(), opts, job.target)
+        })
+    });
     perform_compaction_to(
         versions, sst_dir, cache, opts, job.level, job.target, job.inputs, job.below, snapshots,
+        charge,
     )?;
     count_deletion_triggered(opts);
     Ok(CompactionOutcome::DidWork)
@@ -968,6 +983,7 @@ fn perform_universal_merge(
         inputs,
         Vec::new(),
         snapshots,
+        None,
     )
 }
 
@@ -1025,6 +1041,18 @@ pub(crate) fn run_universal_full_compaction(
     perform_universal_merge(versions, sst_dir, cache, opts, l0_files, snapshots)
 }
 
+/// Walk the levels from L0 and run the first size-triggered pass that can
+/// run.
+///
+/// A level that is due but cannot go now does not end the walk: another pass
+/// holds its tables, or the level below has yet to hand on what the last pass
+/// brought it (`debt.rs`). The next one that is due is looked at, so a worker
+/// goes back to sleep only when no level has a pass for it.
+///
+/// It does end it, and no level is held back, where writers relieve their own
+/// stops. A stopped write runs a bounded number of passes and then fails
+/// (`relieve_inline`): one on L0 is what it needs, and while another thread
+/// runs that one it has to wait for it, not spend its passes elsewhere.
 fn pick_and_run_level_compaction(
     versions: &Arc<VersionStore>,
     sst_dir: &Path,
@@ -1033,22 +1061,35 @@ fn pick_and_run_level_compaction(
     snapshots: &SnapshotRegistry,
     claims: &Claims,
 ) -> std::io::Result<CompactionOutcome> {
-    let version = versions.current();
-
-    // Check L0 first
-    if version.l0_count() >= opts.l0_compaction_trigger {
-        return compact_l0(versions, sst_dir, cache, opts, snapshots, claims);
-    }
-
-    // Check other levels
-    for level in 1..MAX_LEVELS - 1 {
-        let target = level_target_size(level, opts);
-        if version.level_size(level) > target {
-            return compact_level(versions, sst_dir, cache, opts, level, snapshots, claims);
+    let mut outcome = CompactionOutcome::Idle;
+    let mut level = 0;
+    while level < MAX_LEVELS - 1 {
+        let version = versions.current();
+        let due = if level == 0 {
+            version.l0_count() >= opts.l0_compaction_trigger
+        } else {
+            version.level_size(level) > level_target_size(level, opts)
+        };
+        if !due {
+            level += 1;
+            continue;
+        }
+        let pass = compact_level(versions, sst_dir, cache, opts, level, snapshots, claims)?;
+        match pass {
+            Some(CompactionOutcome::DidWork) => return Ok(CompactionOutcome::DidWork),
+            Some(CompactionOutcome::Idle) => {}
+            Some(CompactionOutcome::Contended) | None => outcome = CompactionOutcome::Contended,
+        }
+        if opts.writers_relieve {
+            break;
+        }
+        // Beaten to a table, which is another pass's progress: the level is
+        // looked at again, since it may have a table that is free.
+        if pass.is_some() {
+            level += 1;
         }
     }
-
-    Ok(CompactionOutcome::Idle)
+    Ok(outcome)
 }
 
 /// FIFO picker: every flush lands a new L0 file, and regolith never
@@ -1143,26 +1184,10 @@ fn level_target_size(level: usize, opts: &CompactionOptions) -> u64 {
     size
 }
 
-/// Compact all L0 SSTables into L1.
-///
-/// L0 files may overlap each other, so the whole level is one job.
-/// `compact_level` claims it, which is where the contention check for L0
-/// lives: a check here would be a separate critical section from the claim
-/// and so would not exclude anything.
-fn compact_l0(
-    versions: &Arc<VersionStore>,
-    sst_dir: &Path,
-    cache: &BlockCache,
-    opts: &CompactionOptions,
-    snapshots: &SnapshotRegistry,
-    claims: &Claims,
-) -> std::io::Result<CompactionOutcome> {
-    compact_level(versions, sst_dir, cache, opts, 0, snapshots, claims)
-}
-
-/// Compact a level into the next level using the standard size-based
-/// heuristic (all L0 files, or the first file of L1+). Used by the
-/// background scheduler.
+/// Compact a level into the next one: all of L0, since its files may overlap
+/// each other, or the table of a deeper level that costs the least
+/// (`pick.rs`). `None` when another pass took one of its tables between the
+/// pick and the claim.
 fn compact_level(
     versions: &Arc<VersionStore>,
     sst_dir: &Path,
@@ -1171,10 +1196,10 @@ fn compact_level(
     level: usize,
     snapshots: &SnapshotRegistry,
     claims: &Claims,
-) -> std::io::Result<CompactionOutcome> {
+) -> std::io::Result<Option<CompactionOutcome>> {
     let target_level = level + 1;
     if target_level >= MAX_LEVELS {
-        return Ok(CompactionOutcome::Idle);
+        return Ok(Some(CompactionOutcome::Idle));
     }
 
     // Choose the inputs from the current version, skipping what another
@@ -1182,30 +1207,27 @@ fn compact_level(
     let version = versions.current();
     let level_files = &version.levels[level];
     if level_files.is_empty() {
-        return Ok(CompactionOutcome::Idle);
+        return Ok(Some(CompactionOutcome::Idle));
     }
-    let held = |file: &Arc<LiveSst>| file.claimed.load(Ordering::Acquire);
 
-    // L0 files may overlap each other, so the level goes in one job and
-    // any claimed file blocks it. L1+ files do not overlap, so one
-    // unclaimed file at a time is a valid job on its own.
-    let input_files: Vec<Arc<LiveSst>> = if level == 0 {
-        if level_files.iter().any(held) {
-            return Ok(CompactionOutcome::Contended);
+    if !opts.writers_relieve && claims.debts.holds_back(&version, opts, target_level) {
+        return Ok(Some(CompactionOutcome::Contended));
+    }
+
+    let below = &version.levels[target_level];
+    let (input_files, overlap_files) = if level == 0 {
+        let (min_key, max_key) = key_range(level_files);
+        let overlap = overlapping(below, &min_key, &max_key);
+        if level_files.iter().chain(overlap).any(is_held) {
+            return Ok(Some(CompactionOutcome::Contended));
         }
-        level_files.clone()
+        (level_files.clone(), overlap.to_vec())
     } else {
-        match level_files.iter().find(|file| !held(file)) {
-            Some(file) => vec![Arc::clone(file)],
-            None => return Ok(CompactionOutcome::Contended),
+        match pick::cheapest(level_files, below) {
+            Some(choice) => (vec![Arc::clone(choice.table)], choice.overlap.to_vec()),
+            None => return Ok(Some(CompactionOutcome::Contended)),
         }
     };
-
-    let (min_key, max_key) = key_range(&input_files);
-    let overlap_files = find_overlapping(&version.levels[target_level], &min_key, &max_key);
-    if overlap_files.iter().any(held) {
-        return Ok(CompactionOutcome::Contended);
-    }
 
     #[cfg(test)]
     after_pick();
@@ -1222,7 +1244,7 @@ fn compact_level(
             .map(Arc::clone)
             .collect(),
     ) else {
-        return Ok(CompactionOutcome::Contended);
+        return Ok(None);
     };
 
     // The version these were picked from may be behind: a pass that held one
@@ -1235,8 +1257,23 @@ fn compact_level(
     if !claims::all_live(&current.levels[level], &input_files)
         || !claims::all_live(&current.levels[target_level], &overlap_files)
     {
-        return Ok(CompactionOutcome::Contended);
+        return Ok(None);
     }
+
+    let charge = if opts.writers_relieve {
+        None
+    } else {
+        let charge = claims
+            .debts
+            .try_charge(level, total_size(&input_files), || {
+                debt::is_overfull(&versions.current(), opts, target_level)
+            });
+        // Another pass got in first.
+        if charge.is_none() {
+            return Ok(Some(CompactionOutcome::Contended));
+        }
+        charge
+    };
 
     perform_compaction(
         versions,
@@ -1247,8 +1284,9 @@ fn compact_level(
         input_files,
         overlap_files,
         snapshots,
+        charge,
     )?;
-    Ok(CompactionOutcome::DidWork)
+    Ok(Some(CompactionOutcome::DidWork))
 }
 
 #[cfg(test)]
@@ -1328,6 +1366,7 @@ pub(crate) fn run_compact_range(
                 inputs,
                 overlap_files,
                 snapshots,
+                None,
             )?;
 
             // At L0 we handled every range-overlapping file in one
@@ -1387,6 +1426,7 @@ pub(crate) fn reseal_tables(
             vec![file],
             Vec::new(),
             snapshots,
+            None,
         )?;
     }
     Ok(())
@@ -1455,6 +1495,7 @@ fn perform_compaction(
     input_files: Vec<Arc<LiveSst>>,
     overlap_files: Vec<Arc<LiveSst>>,
     snapshots: &SnapshotRegistry,
+    charge: Option<Charge<'_>>,
 ) -> std::io::Result<()> {
     // Leveled callers always push down one level.
     perform_compaction_to(
@@ -1467,6 +1508,7 @@ fn perform_compaction(
         input_files,
         overlap_files,
         snapshots,
+        charge,
     )
 }
 
@@ -1475,7 +1517,8 @@ fn perform_compaction(
 /// the same level (universal in-place merge at L0). `overlap_files`
 /// are read as additional inputs and their version entries at
 /// `output_level` are removed alongside the `input_files` at
-/// `input_level`.
+/// `input_level`. `charge` is what the pass owes for what it moves, `None`
+/// for one a caller asked for or one that moves nothing down (`debt.rs`).
 #[allow(clippy::too_many_arguments)]
 fn perform_compaction_to(
     versions: &Arc<VersionStore>,
@@ -1487,6 +1530,7 @@ fn perform_compaction_to(
     input_files: Vec<Arc<LiveSst>>,
     overlap_files: Vec<Arc<LiveSst>>,
     snapshots: &SnapshotRegistry,
+    charge: Option<Charge<'_>>,
 ) -> std::io::Result<()> {
     let compaction_start = opts.env.now_micros();
 
@@ -1606,6 +1650,9 @@ fn perform_compaction_to(
         }
     }
 
+    let written: u64 = output_file_infos.iter().map(|f| f.file_size).sum();
+    let grown = written.saturating_sub(total_size(&overlap_files));
+
     // Atomically apply the remove / add edits. `SetNextFileId` is not
     // needed here - each output file already advanced it when it was
     // allocated above.
@@ -1682,7 +1729,14 @@ fn perform_compaction_to(
             versions.apply(&rebuilt)
         } else {
             pending.offered_to_manifest();
-            versions.apply(&edits)
+            versions.apply(&edits)?;
+            // The version is published when this section ends, so the debt is
+            // settled before any pass can see the new sizes, and only for an
+            // install that went through.
+            if let Some(charge) = charge {
+                charge.settle(grown);
+            }
+            Ok(())
         }
     })?;
 
@@ -2349,6 +2403,10 @@ fn key_range(files: &[Arc<LiveSst>]) -> (Vec<u8>, Vec<u8>) {
     (min_key, max_key)
 }
 
+fn total_size(files: &[Arc<LiveSst>]) -> u64 {
+    files.iter().map(|file| file.meta.file_size).sum()
+}
+
 fn find_overlapping(files: &[Arc<LiveSst>], min_key: &[u8], max_key: &[u8]) -> Vec<Arc<LiveSst>> {
     overlapping(files, min_key, max_key).to_vec()
 }
@@ -2399,7 +2457,11 @@ mod cache_tests;
 #[cfg(test)]
 mod fifo_order_tests;
 #[cfg(test)]
+mod level_order_tests;
+#[cfg(test)]
 mod retire_tests;
+#[cfg(test)]
+mod test_tables;
 #[cfg(test)]
 mod universal_order_tests;
 
