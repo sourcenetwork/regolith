@@ -19,6 +19,7 @@
 //! 7  tag 1 for an ingested table, with the sequence its entries read at
 //! 8  the deletion counts of a table this manifest lists: file id, point
 //!    deletions, hidden entries, newest point deletion
+//! 12 the blob files a table points into: file id, count, file numbers
 //! ```
 //!
 //! # Tag 8 and older databases
@@ -296,12 +297,7 @@ pub(crate) enum VersionEdit {
         size: u64,
     },
     /// Drop blob file `file_number`: no live table names a record in it.
-    // Nothing constructs this yet: the sweeper that decides a file is dead
-    // and rewrites what survives it is not wired. The record itself is
-    // complete and applied by replay, and `orphan_sweep` already drops a
-    // file no version names at open, so what is missing is a producer.
-    // Remove with the commit that adds one.
-    #[allow(dead_code)]
+    /// Written by the install that drops the last pointer into a file.
     RemoveBlobFile {
         file_number: u64,
     },
@@ -335,6 +331,10 @@ enum ManifestRecord {
     },
     RemoveBlobFile {
         file_number: u64,
+    },
+    TableBlobFiles {
+        file_id: u64,
+        blob_files: Vec<u64>,
     },
     SetLastSeq(u64),
     SetNextFileId(u64),
@@ -382,6 +382,10 @@ const TAG_ADD_BLOB_FILE: u8 = 10;
 /// [`ManifestRecord::RemoveBlobFile`]: a blob file's number. A build that
 /// predates the record cannot meet one, since it writes no blob files.
 const TAG_REMOVE_BLOB_FILE: u8 = 11;
+/// [`ManifestRecord::TableBlobFiles`]: a table's file id, then the count of
+/// blob files it points into and their numbers. Written after the table's
+/// `AddFile` in the same batch, like `TAG_TABLE_COUNTS`.
+const TAG_TABLE_BLOB_FILES: u8 = 12;
 impl VersionEdit {
     /// The records this edit is logged as, appended to `records`.
     fn to_records(&self, records: &mut Vec<ManifestRecord>) {
@@ -429,8 +433,13 @@ fn push_table(records: &mut Vec<ManifestRecord>, level: usize, meta: SsTableMeta
         file_id: meta.file_id,
         deletions,
     });
+    let blob_files = (!meta.blob_files.is_empty()).then(|| ManifestRecord::TableBlobFiles {
+        file_id: meta.file_id,
+        blob_files: meta.blob_files.clone(),
+    });
     records.push(ManifestRecord::AddFile { level, meta });
     records.extend(counts);
+    records.extend(blob_files);
 }
 
 impl ManifestRecord {
@@ -460,6 +469,7 @@ impl ManifestRecord {
             ManifestRecord::SetNextFileId(_)
                 | ManifestRecord::SetMinWalId(_)
                 | ManifestRecord::TableCounts { .. }
+                | ManifestRecord::TableBlobFiles { .. }
                 | ManifestRecord::RangeDeletesChecked
         )
     }
@@ -525,6 +535,17 @@ impl ManifestRecord {
                 buf.push(TAG_REMOVE_BLOB_FILE);
                 buf.extend_from_slice(&file_number.to_le_bytes());
             }
+            ManifestRecord::TableBlobFiles {
+                file_id,
+                blob_files,
+            } => {
+                buf.push(TAG_TABLE_BLOB_FILES);
+                buf.extend_from_slice(&file_id.to_le_bytes());
+                buf.extend_from_slice(&(blob_files.len() as u32).to_le_bytes());
+                for file_number in blob_files {
+                    buf.extend_from_slice(&file_number.to_le_bytes());
+                }
+            }
         }
     }
 
@@ -570,6 +591,7 @@ impl ManifestRecord {
                         num_entries,
                         global_seq,
                         deletions: None,
+                        blob_files: Vec::new(),
                     },
                 }))
             }
@@ -617,6 +639,18 @@ impl ManifestRecord {
             TAG_REMOVE_BLOB_FILE => {
                 let file_number = read_u64(data, pos)?;
                 Ok(Some(ManifestRecord::RemoveBlobFile { file_number }))
+            }
+            TAG_TABLE_BLOB_FILES => {
+                let file_id = read_u64(data, pos)?;
+                let count = read_u32(data, pos)? as usize;
+                let mut blob_files = Vec::with_capacity(count.min(1024));
+                for _ in 0..count {
+                    blob_files.push(read_u64(data, pos)?);
+                }
+                Ok(Some(ManifestRecord::TableBlobFiles {
+                    file_id,
+                    blob_files,
+                }))
             }
             _ => Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -783,6 +817,9 @@ pub(crate) struct VersionSet {
     // reaches the set through the version store's guard.
     current: Arc<Version>,
     manifest_path: PathBuf,
+    /// The database's blob directory, where a blob file dropped from the
+    /// version is unlinked from.
+    blob_dir: PathBuf,
     /// Bytes the manifest holds on disk, tracked rather than stat'ed so
     /// the rewrite check costs nothing on the common path.
     manifest_bytes: u64,
@@ -998,6 +1035,7 @@ impl VersionSet {
         let mut set = Self {
             current: Arc::new(version),
             manifest_path,
+            blob_dir: super::blob::blob_dir_for(sst_dir),
             manifest_bytes,
             manifest_writer: Some(writer),
             env: Arc::clone(env),
@@ -1115,6 +1153,7 @@ impl VersionSet {
         Ok(Self {
             current: Arc::new(replay.version),
             manifest_path,
+            blob_dir: super::blob::blob_dir_for(sst_dir),
             manifest_bytes: replay.valid_len as u64,
             manifest_writer: None,
             env: Arc::clone(env),
@@ -1274,6 +1313,33 @@ impl VersionSet {
             "a level below L0 holds tables that overlap beyond a shared boundary key"
         );
 
+        // A blob file no table in the new version points into is dead: it
+        // leaves the version and the manifest records the removal in this
+        // same batch, so a reopen never names a file nothing reads. A file
+        // added in this batch is kept even if no table points into it yet.
+        let added: std::collections::HashSet<u64> = edits
+            .iter()
+            .filter_map(|edit| match edit {
+                VersionEdit::AddBlobFile { file, .. } => Some(file.file_number()),
+                _ => None,
+            })
+            .collect();
+        let referenced: std::collections::HashSet<u64> = version
+            .levels
+            .iter()
+            .flat_map(|level| level.iter())
+            .flat_map(|file| file.meta.blob_files.iter().copied())
+            .collect();
+        let dead: Vec<u64> = version
+            .blob_files
+            .iter()
+            .map(|file| file.file_number())
+            .filter(|number| !referenced.contains(number) && !added.contains(number))
+            .collect();
+        for file_number in &dead {
+            version.remove_blob_file(*file_number);
+        }
+
         // The move an open made of overlapping levels goes in the same
         // batch, in front: the log then replays to the version the edits
         // were applied to, and a crash keeps both or neither.
@@ -1284,6 +1350,12 @@ impl VersionSet {
             .iter()
             .any(|record| matches!(record, ManifestRecord::RangeDeletesChecked));
         edits.iter().for_each(|edit| edit.to_records(&mut records));
+        for file_number in &dead {
+            VersionEdit::RemoveBlobFile {
+                file_number: *file_number,
+            }
+            .to_records(&mut records);
+        }
         let (encoded, sealed_under) =
             match Self::encode_records(&records, self.manifest_bytes, self.sealing.as_ref()) {
                 Ok(encoded) => encoded,
@@ -1315,6 +1387,17 @@ impl VersionSet {
 
         let live_files: u64 = version.levels.iter().map(|l| l.len() as u64).sum();
         self.current = Arc::new(version);
+        // After the edit is durable: a reader on an older version still
+        // holds the file's reader, which renames it aside instead of
+        // unlinking it (`env::open_file_limit`), so the read still lands.
+        let mut removed_any = false;
+        for file_number in &dead {
+            let path = self.blob_dir.join(super::blob::blob_filename(*file_number));
+            removed_any |= super::remove_file_if_exists(&*self.env, &path);
+        }
+        if removed_any {
+            self.env.sync_dir(&self.blob_dir)?;
+        }
         self.manifest_bytes += encoded.len() as u64;
         self.range_deletes_checked |= records_check;
         if let Some(id) = sealed_under
@@ -1589,6 +1672,8 @@ impl VersionSet {
         // time would fail on the unlinked files even though a later
         // RemoveFile record cancels them out.
         let mut surviving: Vec<Vec<SsTableMeta>> = vec![Vec::new(); MAX_LEVELS];
+        let mut table_blob_files: std::collections::HashMap<u64, Vec<u64>> =
+            std::collections::HashMap::new();
         // The counts each listed table was recorded with, by file id. A
         // table's own record carries none, so they are joined to the
         // survivors at the end, in one lookup each.
@@ -1643,9 +1728,16 @@ impl VersionSet {
                     ManifestRecord::RemoveFile { level, file_id } => {
                         surviving[level].retain(|m| m.file_id != file_id);
                         counts.remove(&file_id);
+                        table_blob_files.remove(&file_id);
                     }
                     ManifestRecord::TableCounts { file_id, deletions } => {
                         counts.insert(file_id, deletions);
+                    }
+                    ManifestRecord::TableBlobFiles {
+                        file_id,
+                        blob_files,
+                    } => {
+                        table_blob_files.insert(file_id, blob_files);
                     }
                     ManifestRecord::SetLastSeq(seq) => {
                         last_seq = raised_last_seq(last_seq, seq);
@@ -1670,6 +1762,7 @@ impl VersionSet {
                             level.clear();
                         }
                         counts.clear();
+                        table_blob_files.clear();
                         live_blob_files.clear();
                         last_seq = 0;
                         next_file_id = reset_next_file_id;
@@ -1703,6 +1796,7 @@ impl VersionSet {
                 meta.deletions = counts
                     .remove(&meta.file_id)
                     .filter(|deletions| deletions.fits(meta.num_entries));
+                meta.blob_files = table_blob_files.remove(&meta.file_id).unwrap_or_default();
                 version.uncounted += usize::from(meta.deletions.is_none());
                 let path = sst_dir.join(sst_filename(meta.file_id));
                 let reader = Arc::new(
@@ -1728,15 +1822,16 @@ impl VersionSet {
         for (file_number, size) in &live_blob_files {
             let blob_dir = super::blob::blob_dir_for(sst_dir);
             let path = blob_dir.join(super::blob::blob_filename(*file_number));
-            let file = BlobReader::open_in(&**env, &blob_dir, *file_number).map_err(|e| {
-                if crate::Error::is_typed(&e) {
-                    return e;
-                }
-                std::io::Error::new(
-                    e.kind(),
-                    format!("open {} named by the manifest: {e}", path.display()),
-                )
-            })?;
+            let file =
+                BlobReader::open_in(&**env, &blob_dir, *file_number, keyring).map_err(|e| {
+                    if crate::Error::is_typed(&e) {
+                        return e;
+                    }
+                    std::io::Error::new(
+                        e.kind(),
+                        format!("open {} named by the manifest: {e}", path.display()),
+                    )
+                })?;
             // The recorded size and the file's own length are what the
             // manifest and the filesystem each say; a disagreement is a
             // truncated file, and a pointer into the missing tail would
@@ -1883,6 +1978,7 @@ mod tests {
                 num_entries: summary.num_entries,
                 global_seq: None,
                 deletions: None,
+                blob_files: Vec::new(),
             },
             reader,
             summary.newest_seq,
@@ -1937,6 +2033,7 @@ mod tests {
             num_entries: 2,
             global_seq: None,
             deletions: None,
+            blob_files: Vec::new(),
         }
     }
 
@@ -2066,6 +2163,7 @@ mod tests {
                     num_entries: 128,
                     global_seq: None,
                     deletions: None,
+                    blob_files: Vec::new(),
                 },
             },
             ManifestRecord::AddFile {
@@ -2078,6 +2176,7 @@ mod tests {
                     num_entries: 3,
                     global_seq: Some(77),
                     deletions: None,
+                    blob_files: Vec::new(),
                 },
             },
             ManifestRecord::RemoveFile {
@@ -2092,6 +2191,10 @@ mod tests {
                 size: 1 << 20,
             },
             ManifestRecord::RemoveBlobFile { file_number: 3 },
+            ManifestRecord::TableBlobFiles {
+                file_id: 99,
+                blob_files: vec![3, 8],
+            },
             ManifestRecord::SetLastSeq(999),
             ManifestRecord::SetNextFileId(42),
             ManifestRecord::SetMinWalId(11),

@@ -29,14 +29,11 @@ struct Sealed {
 fn seal(sst_dir: &Path, number: u64) -> Sealed {
     let env = crate::env::std_env();
     let dir = blob_dir_for(sst_dir);
-    let mut writer = BlobWriter::create_in(&*env, &dir, number, 1 << 20).unwrap();
+    let mut writer = BlobWriter::create_in(&*env, &dir, number, 1 << 20, None).unwrap();
     let key = b"a-separated-value".to_vec();
     let value = vec![7u8; 8 * 1024];
     let pointer = writer.append(&key, &value).unwrap();
-    let size = writer
-        .finish(&*env, &dir)
-        .unwrap()
-        .expect("a file with a record in it is published");
+    let size = writer.finish().unwrap();
     Sealed {
         number,
         size,
@@ -61,7 +58,7 @@ fn database() -> (TempDir, PathBuf) {
 /// Publish `sealed` as a version member, then close the database again.
 fn publish(db: &Path, sst_dir: &Path, sealed: &Sealed, next_file_id: u64) {
     let env = crate::env::std_env();
-    let file = BlobReader::open_in(&*env, &blob_dir_for(sst_dir), sealed.number).unwrap();
+    let file = BlobReader::open_in(&*env, &blob_dir_for(sst_dir), sealed.number, None).unwrap();
     let mut vs = VersionSet::open(db, sst_dir).unwrap();
     vs.apply(&[
         VersionEdit::AddBlobFile {
@@ -252,5 +249,158 @@ fn a_rewritten_manifest_still_names_the_blob_files_its_tables_point_into() {
     assert!(
         !reopened.engine().versions.current().blob_files.is_empty(),
         "the reopened version named no blob file"
+    );
+}
+
+/// The numbers of the blob files in `db_dir`'s `blobs` directory, sorted.
+fn blob_numbers(db_dir: &Path) -> Vec<u64> {
+    let mut numbers: Vec<u64> = std::fs::read_dir(db_dir.join("blobs"))
+        .map(|entries| {
+            entries
+                .map(|entry| {
+                    let name = entry.unwrap().file_name().into_string().unwrap();
+                    name.trim_end_matches(".blob").parse().unwrap()
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    numbers.sort();
+    numbers
+}
+
+/// Every table of the current version, as `(level, blob_files)` pairs.
+fn tables_blob_files(db: &crate::Db) -> Vec<(usize, Vec<u64>)> {
+    let version = db.engine().versions.current();
+    let mut out = Vec::new();
+    for (level, tables) in version.levels.iter().enumerate() {
+        for table in tables {
+            out.push((level, table.meta.blob_files.clone()));
+        }
+    }
+    out
+}
+
+/// A flush that separates values records the blob file its table points into.
+#[test]
+fn a_flush_records_the_blob_file_on_the_table_it_wrote() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = crate::Db::open(
+        dir.path(),
+        crate::engine::flush::separation_tests::separating(),
+    )
+    .unwrap();
+    db.put(b"big", &vec![5u8; 4096]).unwrap();
+    db.put(b"small", b"inline").unwrap();
+    db.flush().unwrap();
+
+    let expected = blob_numbers(dir.path());
+    assert_eq!(expected.len(), 1, "the flush wrote one blob file");
+    assert_eq!(tables_blob_files(&db), [(0, expected.clone())]);
+    assert_eq!(
+        crate::engine::flush::separation_tests::blob_files(dir.path()).len(),
+        1
+    );
+}
+
+/// The table's blob files survive a manifest replay and a manifest rewrite.
+#[test]
+fn the_tables_blob_files_survive_replay_and_rewrite() {
+    let dir = tempfile::tempdir().unwrap();
+    let expected = {
+        let db = crate::Db::open(
+            dir.path(),
+            crate::engine::flush::separation_tests::separating(),
+        )
+        .unwrap();
+        db.put(b"big", &vec![5u8; 4096]).unwrap();
+        db.flush().unwrap();
+        let expected = blob_numbers(dir.path());
+        assert_eq!(tables_blob_files(&db), [(0, expected.clone())]);
+        db.engine().force_manifest_rewrite().unwrap();
+        expected
+    };
+
+    let db = crate::Db::open(
+        dir.path(),
+        crate::Options::default()
+            .max_background_compactions(0)
+            .value_separation(true),
+    )
+    .unwrap();
+    assert_eq!(tables_blob_files(&db), [(0, expected)]);
+}
+
+/// A blob-files record naming a table the manifest does not list is dropped
+/// on replay, and the table it names keeps an empty list.
+#[test]
+fn a_blob_files_record_for_an_unknown_table_is_dropped() {
+    let f = TempDir::new().unwrap();
+    let sst_dir = f.path().join("sst");
+    std::fs::create_dir_all(&sst_dir).unwrap();
+    let table = make_live_sst(&sst_dir, 1, b"a", b"z");
+    let mut vs = VersionSet::open(f.path(), &sst_dir).unwrap();
+    vs.apply(&[VersionEdit::AddFile {
+        level: 0,
+        file: table,
+    }])
+    .unwrap();
+    drop(vs);
+
+    let path = f.path().join("MANIFEST");
+    let before = std::fs::read(&path).unwrap();
+    let records = [
+        ManifestRecord::TableBlobFiles {
+            file_id: 1,
+            blob_files: vec![7],
+        },
+        ManifestRecord::TableBlobFiles {
+            file_id: 99,
+            blob_files: vec![3],
+        },
+    ];
+    let (batch, _) = VersionSet::encode_records(&records, before.len() as u64, None).unwrap();
+    let mut data = before;
+    data.extend_from_slice(&batch);
+    std::fs::write(&path, data).unwrap();
+
+    let vs = VersionSet::open(f.path(), &sst_dir).unwrap();
+    let listed: Vec<(u64, Vec<u64>)> = vs.current().levels[0]
+        .iter()
+        .map(|table| (table.meta.file_id, table.meta.blob_files.clone()))
+        .collect();
+    assert_eq!(listed, [(1, vec![7])]);
+}
+
+/// A compaction's output records the union of its inputs' blob files.
+#[test]
+fn a_compaction_output_records_the_union_of_its_inputs_blob_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = crate::Db::open(
+        dir.path(),
+        crate::engine::flush::separation_tests::separating(),
+    )
+    .unwrap();
+    db.put(b"a", &vec![1u8; 4096]).unwrap();
+    db.flush().unwrap();
+    db.put(b"b", &vec![2u8; 4096]).unwrap();
+    db.flush().unwrap();
+    let before = tables_blob_files(&db);
+    assert_eq!(before.len(), 2, "two flushed tables");
+    let mut expected: Vec<u64> = before.iter().flat_map(|(_, f)| f.clone()).collect();
+    expected.sort();
+    expected.dedup();
+    assert_eq!(expected, blob_numbers(dir.path()));
+
+    db.compact_range(None, None).wait().unwrap();
+
+    let after = tables_blob_files(&db);
+    assert!(!after.is_empty(), "compaction wrote no output");
+    let mut union: Vec<u64> = after.iter().flat_map(|(_, f)| f.clone()).collect();
+    union.sort();
+    union.dedup();
+    assert_eq!(union, expected);
+    assert!(
+        after.iter().all(|(_, files)| !files.is_empty()),
+        "an output table lost its inputs' blob files: {after:?}"
     );
 }

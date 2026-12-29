@@ -405,7 +405,7 @@ fn one_record_version(env: &MemEnv, key: &[u8], value: &[u8]) -> (Version, BlobP
     file.sync_all().unwrap();
 
     let mut version = Version::new();
-    version.add_blob_file(BlobReader::open_in(env, dir, 9).unwrap());
+    version.add_blob_file(BlobReader::open_in(env, dir, 9, None).unwrap());
     let pointer = BlobPointer {
         file_number: 9,
         offset: 0,
@@ -429,7 +429,7 @@ fn a_pointer_resolves_to_the_bytes_it_names() {
             Want::Bytes
         )
         .unwrap(),
-        Body::Bytes(b"the-value".to_vec())
+        Body::Bytes(crate::slice::DbSlice::from_vec(b"the-value".to_vec()))
     );
     assert_eq!(
         blob::resolve::body(
@@ -550,7 +550,10 @@ fn a_record_that_is_not_the_one_the_pointer_names_is_corruption() {
     )
     .unwrap_err();
     assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
-    assert!(err.to_string().contains("holds the key"), "{err}");
+    assert!(err.to_string().contains("not the"), "{err}");
+    // The message names lengths only: a key's bytes must not be printed.
+    assert!(!err.to_string().contains("the-kez"), "{err}");
+    assert!(!err.to_string().contains("the-key"), "{err}");
 
     // A key of another length is caught before the bytes are compared.
     let err = blob::resolve::body(
@@ -603,7 +606,7 @@ fn a_record_whose_bytes_were_damaged_fails_its_checksum() {
     file.sync_all().unwrap();
 
     let mut version = Version::new();
-    version.add_blob_file(BlobReader::open_in(&env, dir, 11).unwrap());
+    version.add_blob_file(BlobReader::open_in(&env, dir, 11, None).unwrap());
     let pointer = BlobPointer {
         file_number: 11,
         offset: 0,
@@ -782,12 +785,99 @@ fn a_compaction_of_a_pointer_table_and_an_inline_one_keeps_the_29_byte_value() {
     assert_eq!(scanned[1].1, vec![b'L'; 4096]);
 }
 
-// The maintainer's repro tests from the review of PR #324, kept as he wrote
-// them: each one checks what he says it checks. Only the flag that became a
-// value type changed shape.
+// Each of these four checks one way a pointer could be read as a value or
+// the other way round.
 
 #[test]
-fn review_reverse_scan_does_not_read_a_shadowed_version() {
+fn a_keys_only_scan_resolves_no_blob_value() {
+    let dir = tempfile::tempdir().unwrap();
+    {
+        let db = Db::open(dir.path(), separating()).unwrap();
+        for key in [b"a".as_slice(), b"b", b"c"] {
+            db.put(key, &vec![b'V'; 4096]).unwrap();
+        }
+        db.flush().unwrap();
+    }
+    // Damage every blob file's record bytes: a keys-only scan that resolves
+    // as it lands would fail, and one that defers cannot notice.
+    let blobs = dir.path().join("blobs");
+    let mut damaged = 0;
+    for entry in std::fs::read_dir(&blobs).unwrap() {
+        let path = entry.unwrap().path();
+        let mut on_disk = std::fs::read(&path).unwrap();
+        for byte in on_disk.iter_mut().skip(RECORD_HEADER_LEN) {
+            *byte ^= 0xff;
+        }
+        std::fs::write(&path, &on_disk).unwrap();
+        damaged += 1;
+    }
+    assert!(damaged > 0, "no blob file was written");
+
+    let db = Db::open(dir.path(), separating()).unwrap();
+    let mut it = db.iter();
+    it.seek_to_first();
+    let mut keys = Vec::new();
+    while it.valid() {
+        keys.push(it.key().unwrap().to_vec());
+        it.status().unwrap();
+        it.next();
+    }
+    assert_eq!(keys.len(), 3, "keys {keys:?}");
+    it.status().unwrap();
+
+    // Reading the value now is what reaches the damaged record.
+    let mut it = db.iter();
+    it.seek_to_first();
+    assert!(it.key().is_some());
+    assert_eq!(it.value(), None);
+    assert!(it.status().is_err(), "a damaged record has no status");
+}
+
+#[test]
+fn a_scan_reads_separated_values_forward_and_in_reverse() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Db::open(dir.path(), separating()).unwrap();
+    let keys: [&[u8]; 3] = [b"a", b"b", b"c"];
+    for (i, key) in keys.iter().enumerate() {
+        db.put(key, &vec![b'F' + i as u8; 4096]).unwrap();
+    }
+    db.flush().unwrap();
+
+    let mut forward = db.iter();
+    forward.seek_to_first();
+    for (i, key) in keys.iter().enumerate() {
+        assert!(forward.valid());
+        assert_eq!(forward.key(), Some(*key));
+        assert_eq!(forward.value(), Some(&vec![b'F' + i as u8; 4096][..]));
+        assert_eq!(
+            forward.value_slice().unwrap().as_slice(),
+            &vec![b'F' + i as u8; 4096][..]
+        );
+        forward.status().unwrap();
+        forward.next();
+    }
+    assert!(!forward.valid());
+    assert!(forward.status().is_ok());
+
+    let mut reverse = db.iter();
+    reverse.seek_to_last();
+    for (i, key) in keys.iter().enumerate().rev() {
+        assert!(reverse.valid());
+        assert_eq!(reverse.key(), Some(*key));
+        assert_eq!(reverse.value(), Some(&vec![b'F' + i as u8; 4096][..]));
+        assert_eq!(
+            reverse.value_slice().unwrap().as_slice(),
+            &vec![b'F' + i as u8; 4096][..]
+        );
+        reverse.status().unwrap();
+        reverse.prev();
+    }
+    assert!(!reverse.valid());
+    assert!(reverse.status().is_ok());
+}
+
+#[test]
+fn reverse_scan_does_not_read_a_shadowed_version() {
     let dir = tempfile::tempdir().unwrap();
     let old = {
         let db = Db::open(dir.path(), separating()).unwrap();
@@ -817,7 +907,7 @@ fn review_reverse_scan_does_not_read_a_shadowed_version() {
 }
 
 #[test]
-fn review_mixed_compaction_keeps_an_inline_29_byte_value() {
+fn mixed_compaction_keeps_an_inline_29_byte_value() {
     let dir = tempfile::tempdir().unwrap();
     let value = vec![b'X'; BLOB_POINTER_LEN];
     {
@@ -833,7 +923,7 @@ fn review_mixed_compaction_keeps_an_inline_29_byte_value() {
 }
 
 #[test]
-fn review_compaction_fold_sees_the_value_not_the_pointer() {
+fn compaction_fold_folds_operands_onto_a_separated_base() {
     let dir = tempfile::tempdir().unwrap();
     let db = Db::open(
         dir.path(),
@@ -852,7 +942,7 @@ fn review_compaction_fold_sees_the_value_not_the_pointer() {
 }
 
 #[test]
-fn review_manifest_rewrite_keeps_blob_files() {
+fn manifest_rewrite_keeps_blob_files() {
     let dir = tempfile::tempdir().unwrap();
     let large = vec![b'L'; 4096];
     {
@@ -960,4 +1050,298 @@ fn a_filter_change_and_a_merge_fold_that_yield_29_bytes_read_back_after_compacti
         ],
         "the reopen's scan disagreed with its point reads"
     );
+}
+
+/// The blob files of `dir`, sorted.
+fn all_blobs(dir: &Path) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(dir.join("blobs"))
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .collect();
+    names.sort();
+    names
+}
+
+#[test]
+fn a_separated_database_with_a_key_provider_round_trips_and_seals_its_blobs() {
+    use crate::engine::blob::sealed::FRAME_PREFIX_LEN;
+    use crate::engine::seal::NONCE_LEN;
+    use crate::engine::seal::test_keys::TestKeys;
+
+    let dir = tempfile::tempdir().unwrap();
+    let keys = || TestKeys::new(&[1, 2]);
+    let opts = || separating().key_provider(keys()).blob_file_size(1024);
+    let values: Vec<(Vec<u8>, Vec<u8>)> = (0..8u8)
+        .map(|i| (format!("k{i}").into_bytes(), vec![b'A' + i; 4096]))
+        .collect();
+    {
+        let db = Db::open(dir.path(), opts()).unwrap();
+        for (key, value) in &values {
+            db.put(key, value).unwrap();
+        }
+        db.flush().unwrap();
+        for (key, value) in &values {
+            assert_eq!(db.get(key).unwrap().as_deref(), Some(&value[..]), "{key:?}");
+        }
+        let pointer = pointer_of(&db, b"k0");
+        let on_disk = std::fs::read(
+            dir.path()
+                .join("blobs")
+                .join(blob_filename(pointer.file_number)),
+        )
+        .unwrap();
+        let needle = vec![b'A'; 32];
+        assert!(
+            !on_disk.windows(needle.len()).any(|w| w == needle),
+            "the blob file holds a value's plaintext"
+        );
+    }
+    let blob_names = all_blobs(dir.path());
+    assert!(
+        blob_names.len() > 1,
+        "expected several blob files: {blob_names:?}"
+    );
+
+    let db = Db::open(dir.path(), opts()).unwrap();
+    for (key, value) in &values {
+        assert_eq!(db.get(key).unwrap().as_deref(), Some(&value[..]), "{key:?}");
+        assert_eq!(db.get_size(key).unwrap(), Some(value.len()), "{key:?}");
+    }
+    let pointer = pointer_of(&db, b"k0");
+    db.flush().unwrap();
+    drop(db);
+
+    // A flipped byte anywhere in the sealed record is refused as corruption.
+    let path = dir
+        .path()
+        .join("blobs")
+        .join(blob_filename(pointer.file_number));
+    let mut on_disk = std::fs::read(&path).unwrap();
+    let at = pointer.offset as usize + FRAME_PREFIX_LEN + NONCE_LEN + 4;
+    on_disk[at] ^= 0xff;
+    std::fs::write(&path, &on_disk).unwrap();
+
+    let db = Db::open(dir.path(), opts()).unwrap();
+    match db.get(b"k0").unwrap_err() {
+        Error::Corruption(source) => {
+            assert_eq!(source.kind(), std::io::ErrorKind::InvalidData);
+        }
+        other => panic!("a flipped blob byte read as {other:?}"),
+    }
+}
+
+#[test]
+fn a_cache_only_read_of_a_separated_value_completes_after_one_would_block() {
+    let dir = tempfile::tempdir().unwrap();
+    let large = vec![b'C'; 4096];
+    {
+        let db = Db::open(dir.path(), separating()).unwrap();
+        db.put(b"a-large", &large).unwrap();
+        db.flush().unwrap();
+        db.close().unwrap();
+    }
+    let db = Db::open(dir.path(), separating()).unwrap();
+    let mut queue = db.io_queue();
+    let snapshot = db
+        .snapshot()
+        .with_read_mode(crate::ReadMode::CacheOnly(queue.id()));
+    let first = snapshot.get(b"a-large");
+    assert!(
+        matches!(first, Err(Error::WouldBlock(crate::WouldBlock::Io(_)))),
+        "{first:?}"
+    );
+    queue.poll(crate::IoBudget::ALL);
+    assert_eq!(
+        snapshot.get(b"a-large").unwrap().as_deref(),
+        Some(large.as_slice())
+    );
+}
+
+type Rows = Vec<(Vec<u8>, Vec<u8>)>;
+
+/// Rows of values stored apart, in a database whose cache is empty.
+fn cold_separated_rows(dir: &Path) -> (Db, Rows) {
+    let rows: Vec<_> = (0..4u8)
+        .map(|i| (vec![b'a' + i], vec![b'A' + i; 4096]))
+        .collect();
+    {
+        let db = Db::open(dir, separating()).unwrap();
+        for (key, value) in &rows {
+            db.put(key, value).unwrap();
+        }
+        db.flush().unwrap();
+        db.close().unwrap();
+    }
+    (Db::open(dir, separating()).unwrap(), rows)
+}
+
+#[test]
+fn a_cache_only_scan_waits_for_each_separated_value_and_misses_none() {
+    for reverse in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let (db, rows) = cold_separated_rows(dir.path());
+        let mut queue = db.io_queue();
+        let snapshot = db
+            .snapshot()
+            .with_read_mode(crate::ReadMode::CacheOnly(queue.id()));
+        let mut entries = if reverse {
+            snapshot.iter().entries_rev()
+        } else {
+            snapshot.iter().entries()
+        };
+        let (mut read, mut waits) = (Vec::new(), 0);
+        for entry in entries.by_ref() {
+            match entry {
+                Ok((key, value)) => read.push((key, value.as_slice().to_vec())),
+                Err(Error::WouldBlock(_)) => {
+                    waits += 1;
+                    assert!(waits < 100, "the scan does not get on");
+                    queue.poll(crate::IoBudget::ALL);
+                }
+                Err(error) => panic!("{error}"),
+            }
+        }
+        entries.status().unwrap();
+        let mut expected = rows.clone();
+        if reverse {
+            expected.reverse();
+        }
+        assert_eq!(read, expected, "reverse: {reverse}");
+        assert!(
+            waits >= rows.len(),
+            "a value was read without waiting: {waits} waits, reverse: {reverse}"
+        );
+    }
+}
+
+#[test]
+fn a_cache_only_cursor_stays_on_the_entry_whose_value_has_to_wait() {
+    let dir = tempfile::tempdir().unwrap();
+    let (db, rows) = cold_separated_rows(dir.path());
+    let mut queue = db.io_queue();
+    let snapshot = db
+        .snapshot()
+        .with_read_mode(crate::ReadMode::CacheOnly(queue.id()));
+    let mut cursor = snapshot.iter();
+    cursor.seek_to_first();
+    while !cursor.valid() {
+        queue.poll(crate::IoBudget::ALL);
+        cursor.resume();
+    }
+    assert!(cursor.value().is_none());
+    assert!(matches!(cursor.status(), Err(Error::WouldBlock(_))));
+
+    queue.poll(crate::IoBudget::ALL);
+    cursor.resume();
+    assert_eq!(cursor.key(), Some(rows[0].0.as_slice()));
+    assert_eq!(cursor.value(), Some(rows[0].1.as_slice()));
+}
+
+#[test]
+fn a_cache_only_transaction_pages_through_separated_values() {
+    use crate::{
+        OptimisticTransactionDb, ReadMode, ScanCheck, ScanDirection, TransactionError, TxnOptions,
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let (db, rows) = cold_separated_rows(dir.path());
+    db.close().unwrap();
+    drop(db);
+    let db = OptimisticTransactionDb::open(dir.path(), separating()).unwrap();
+    let mut queue = db.db().io_queue();
+    let txn = db.begin(&TxnOptions::new().read_mode(ReadMode::CacheOnly(queue.id())));
+    let mut cursor = txn.cursor(None, None, ScanDirection::Forward, ScanCheck::Stretch);
+    let (mut read, mut waits) = (Vec::new(), 0);
+    loop {
+        match cursor.next_page(&txn, 0) {
+            Ok(page) => {
+                let page_rows = page.entries.iter();
+                read.extend(page_rows.map(|(key, value)| (key.clone(), value.as_slice().to_vec())));
+                if page.done {
+                    break;
+                }
+            }
+            Err(TransactionError::WouldBlock(_)) => {
+                waits += 1;
+                assert!(waits < 100, "the scan does not get on");
+                queue.poll(crate::IoBudget::ALL);
+            }
+            Err(error) => panic!("{error}"),
+        }
+    }
+    assert_eq!(read, rows);
+    assert!(waits >= rows.len(), "a value was read without waiting");
+}
+
+#[test]
+fn a_flush_reports_the_bytes_it_wrote_beside_its_table() {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use crate::statistics::{Statistics, Ticker};
+
+    #[derive(Default)]
+    struct Flushed {
+        table: AtomicU64,
+        blobs: AtomicU64,
+    }
+
+    impl crate::EventListener for Flushed {
+        fn on_flush_completed(&self, info: &crate::FlushJobInfo) {
+            self.table.store(info.file_size, Ordering::SeqCst);
+            self.blobs.store(info.blob_bytes, Ordering::SeqCst);
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let stats = Arc::new(Statistics::new());
+    let flushed = Arc::new(Flushed::default());
+    let options = separating()
+        .statistics(Some(Arc::clone(&stats)))
+        .add_listener(Arc::clone(&flushed) as Arc<dyn crate::EventListener>);
+    let db = Db::open(dir.path(), options).unwrap();
+    db.put(b"a-large", &vec![b'C'; 4096]).unwrap();
+    db.flush().unwrap();
+
+    let table = flushed.table.load(Ordering::SeqCst);
+    let blobs = flushed.blobs.load(Ordering::SeqCst);
+    assert!(blobs >= 4096, "{blobs}");
+    assert_eq!(stats.get_ticker(Ticker::FlushBytesWritten), table + blobs);
+}
+
+#[test]
+fn a_batched_read_of_separated_values_waits_once_for_all_of_them() {
+    let dir = tempfile::tempdir().unwrap();
+    let (db, rows) = cold_separated_rows(dir.path());
+    let mut queue = db.io_queue();
+    let snapshot = db
+        .snapshot()
+        .with_read_mode(crate::ReadMode::CacheOnly(queue.id()));
+    // Against the file's order, one key twice and one that is not there.
+    let keys: [&[u8]; 6] = [b"d", b"b", b"none", b"a", b"b", b"c"];
+    let expected: Vec<_> = keys
+        .iter()
+        .map(|key| {
+            let row = rows.iter().find(|(stored, _)| stored == key);
+            row.map(|(_, value)| value.clone())
+        })
+        .collect();
+    let mut waits = 0;
+    let read = loop {
+        match snapshot.multi_get(&keys) {
+            Ok(read) => break read,
+            Err(Error::WouldBlock(_)) => {
+                waits += 1;
+                assert!(waits < 100, "the read does not get on");
+                queue.poll(crate::IoBudget::ALL);
+            }
+            Err(error) => panic!("{error}"),
+        }
+    };
+    let read: Vec<_> = read
+        .into_iter()
+        .map(|value| value.map(|value| value.to_vec()))
+        .collect();
+    assert_eq!(read, expected);
+    // The table's own block may take a wait; the four values share one.
+    assert!(waits <= 2, "{waits} waits");
 }

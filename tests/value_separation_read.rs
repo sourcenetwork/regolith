@@ -126,8 +126,18 @@ fn walk(
     let mut waits = 0;
     let mut out = Vec::new();
     loop {
-        if iter.valid() {
-            out.push((iter.key().unwrap().to_vec(), iter.value().unwrap().to_vec()));
+        let touches = (device.touches(), device.blob_touches());
+        let entry = iter
+            .key()
+            .zip(iter.value())
+            .map(|(key, value)| (key.to_vec(), value.to_vec()));
+        assert_eq!(
+            (device.touches(), device.blob_touches()),
+            touches,
+            "reading an entry touched the device"
+        );
+        if let Some(entry) = entry {
+            out.push(entry);
             let touches = device.touches();
             iter.next();
             assert_eq!(device.touches(), touches, "a step touched the device");
@@ -337,8 +347,18 @@ fn walk_back(
     let mut waits = 0;
     let mut out = Vec::new();
     loop {
-        if iter.valid() {
-            out.push((iter.key().unwrap().to_vec(), iter.value().unwrap().to_vec()));
+        let touches = (device.touches(), device.blob_touches());
+        let entry = iter
+            .key()
+            .zip(iter.value())
+            .map(|(key, value)| (key.to_vec(), value.to_vec()));
+        assert_eq!(
+            (device.touches(), device.blob_touches()),
+            touches,
+            "reading an entry touched the device"
+        );
+        if let Some(entry) = entry {
+            out.push(entry);
             let touches = device.touches();
             iter.prev();
             assert_eq!(device.touches(), touches, "a step touched the device");

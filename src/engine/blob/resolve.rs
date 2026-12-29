@@ -8,6 +8,7 @@ use super::corrupt;
 use super::pointer::BlobPointer;
 use crate::engine::internal_key::VALUE_TYPE_BLOB_INDEX;
 use crate::engine::manifest::Version;
+use crate::slice::DbSlice;
 
 /// What a caller wants out of a body.
 ///
@@ -26,7 +27,7 @@ pub(crate) enum Body {
     /// The caller's own bytes are the value: hand them back with no copy.
     Inline,
     /// The bytes the pointer named, read and checked.
-    Bytes(Vec<u8>),
+    Bytes(DbSlice),
     /// The named value's length, computed without reading it.
     Length(usize),
 }
@@ -64,9 +65,11 @@ pub(crate) fn body(
     let pointer = BlobPointer::decode(value)?;
 
     let file = version.blob_file(pointer.file_number).ok_or_else(|| {
+        // No key bytes here: an error can be logged or handed to a caller.
         corrupt(format!(
-            "the value for {user_key:?} lives in blob file {}, which this version does not name: \
+            "a value of {} bytes lives in blob file {}, which this version does not name: \
              the file was collected while a pointer to it was still live",
+            user_key.len(),
             pointer.file_number
         ))
     })?;
@@ -82,8 +85,8 @@ pub(crate) fn body(
             let len = file.value_len_at(pointer.offset)?;
             if len != pointer.len {
                 return Err(corrupt(format!(
-                    "blob pointer for {user_key:?} says {} bytes but the record at {} in blob \
-                     file {} holds {len}",
+                    "a blob pointer says {} bytes but the record at {} in blob file {} holds \
+                     {len}",
                     pointer.len, pointer.offset, pointer.file_number
                 )));
             }

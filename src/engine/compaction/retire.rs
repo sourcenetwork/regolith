@@ -181,6 +181,7 @@ mod tests {
                 num_entries: 2,
                 global_seq: None,
                 deletions: None,
+                blob_files: Vec::new(),
             },
             Arc::new(SsTableReader::open(&path, file_id).unwrap()),
             1,

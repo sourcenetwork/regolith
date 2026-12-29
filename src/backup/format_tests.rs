@@ -16,6 +16,7 @@ fn entry(file_id: u64, seal_key: Option<KeyId>) -> BackupFileEntry {
         num_entries: 2,
         global_seq: Some(5),
         seal_key,
+        blob_files: Vec::new(),
     }
 }
 
@@ -73,7 +74,13 @@ fn a_version_2_backup_manifest_still_reads() {
     // could have written rather than one this build writes and titles older.
     let mut body = encode(&m, BackupId(1), None).unwrap();
     const BLOB_ENTRY_LEN: usize = 8 + 8 + 16;
-    let trailing = 8 * m.files.len() + 4 + BLOB_ENTRY_LEN * m.blob_files.len() + 8;
+    // Per table, the empty blob list version 5 added.
+    const TABLE_BLOB_COUNT: usize = 4;
+    let trailing = 8 * m.files.len()
+        + TABLE_BLOB_COUNT * m.files.len()
+        + 4
+        + BLOB_ENTRY_LEN * m.blob_files.len()
+        + 8;
     body.truncate(body.len() - trailing);
     let at = MAGIC.len();
     body[at..at + 4].copy_from_slice(&2u32.to_le_bytes());
@@ -92,7 +99,9 @@ fn a_version_2_backup_manifest_still_reads() {
 
 #[test]
 fn a_plaintext_backup_needs_no_key() {
-    let m = manifest(None, None);
+    let mut m = manifest(None, None);
+    // The files a table's pointers name restore with it.
+    m.files[0].blob_files = vec![4, 7];
     let data = encode(&m, BackupId(3), None).unwrap();
     assert_eq!(&data[MAGIC.len()..HEAD_LEN], &VERSION_PLAIN.to_le_bytes());
     assert!(holds(&data, SMALLEST));
@@ -109,7 +118,8 @@ fn a_plaintext_backup_needs_no_key() {
 
 #[test]
 fn a_sealed_backup_round_trips_and_holds_no_key_range_in_plaintext() {
-    let m = manifest(Some(KeyId(4)), Some(KeyId(2)));
+    let mut m = manifest(Some(KeyId(4)), Some(KeyId(2)));
+    m.files[0].blob_files = vec![4];
     let data = sealed(&m, 7, &[2, 4], 4);
     assert_eq!(&data[..MAGIC.len()], &MAGIC);
     assert_eq!(&data[MAGIC.len()..HEAD_LEN], &VERSION_SEALED.to_le_bytes());

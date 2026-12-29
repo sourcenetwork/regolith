@@ -36,6 +36,21 @@
 \* record and puts the pointer in the table, then carries the AddBlobFile edit
 \* in front of the AddFile edit of the table that points into it.
 \*
+\* WHAT A SEALED BLOB FILE SAYS ABOUT ITSELF. On an encrypted database the
+\* blob file is sealed with the same AEAD frames the tables and the log use,
+\* under a domain of its own (src/engine/blob/sealed.rs). Its header carries
+\* the key id and a random salt, and each record is one frame whose associated
+\* data names the domain, the salt and the record's offset: the plaintext is
+\* the record this module already models (header, key and value), so a
+\* pointer's offset and length still name the same bytes and one read opens
+\* only the record it names. A flipped byte fails the tag and is corruption;
+\* a record copied to another offset fails its tag as well. The seal changes
+\* no lifetime rule this module checks: the file is still created, finished,
+\* synced and published in the same order, and the key id is in the header so
+\* a file rotates keys with the tables. What the model does not say, the
+\* tests of `src/engine/blob/resolve_tests.rs` do: plaintext never reaches the
+\* disk, and a damaged byte is refused rather than returned.
+\*
 \* WHAT A SEPARATED ENTRY SAYS ABOUT ITSELF. Every table entry is a user key, a
 \* sequence number and a value type byte (src/engine/internal_key.rs). A
 \* separated value's entry carries the blob-index type,
@@ -140,9 +155,11 @@
 \* byte of the entry, so no table-level fact is needed.
 \*
 \* THE FIXES THIS STAGE MADE, and where they show here.
-\*   Create now syncs the `blobs` directory on every call, not only on the
-\*   call that made it (write.rs, BlobWriter::create_in), so a file's entry
-\*   reaches the disk before any batch can name the file. DirEntriesDurable.
+\*   Every flush that separates syncs the `blobs` directory once its files are
+\*   finished, and the directory's own entry with its first file, whoever made
+\*   the directory (separation.rs, Separation::finish and append), so a file's
+\*   entry reaches the disk before any batch can name the file.
+\*   DirEntriesDurable.
 \*   Replay now opens every file the manifest names and adds each to the
 \*   version (manifest.rs, after the tables are repaired). Without it the
 \*   replayed version names nothing, every pointer reads as corruption, and
@@ -154,57 +171,57 @@
 \*   the conditions it must respect. It is NOT CollectFile: the sweep runs
 \*   after the reopen, tests the replayed version rather than the manifest,
 \*   leaves the manifest alone, and takes the bytes away. CollectFile is the
-\*   manifest-based collector, whose record (RemoveBlobFile) has no producer
-\*   yet, so it is modelled and checked but never runs in the code.
+\*   manifest-based collector, which drops a file as the edit that removes the
+\*   last table pointing into it is applied (RemoveBlobFile, manifest.rs).
 \*
 \* CORRESPONDENCE. Every action, variable and invariant, and the Rust it
 \* mirrors. Line numbers are at this change.
-\*   Init          Version::new, src/engine/manifest.rs:116
-\*   AppendValue   BlobWriter::append + sync, src/engine/blob/write.rs:111,122
+\*   Init          Version::new, src/engine/manifest.rs:119
+\*   AppendValue   BlobWriter::append + sync, src/engine/blob/write.rs:118,155
 \*   DurableDirEntry
-\*                 sync_parent_dir of the `blobs` directory, the second one in
-\*                 BlobWriter::create_in, src/engine/blob/write.rs:66; the
-\*                 first (:63) is the create's own entry into the database
-\*                 directory, which the model does not distinguish
-\*   PublishFile   Separation::finish, src/engine/blob/separation.rs:102, then
+\*                 the sync of the `blobs` directory in Separation::finish,
+\*                 src/engine/blob/separation.rs:127; the sync of the directory's
+\*                 own entry into the database directory, in
+\*                 Separation::append (:107), is not told apart by the model
+\*   PublishFile   Separation::finish, src/engine/blob/separation.rs:124, then
 \*                 VersionEdit::AddBlobFile in the flush's batch,
-\*                 src/engine/flush.rs:447-453
+\*                 src/engine/flush.rs:476
 \*   WritePointer  the flush's AddFile record in that same batch,
-\*                 src/engine/flush.rs:454, for the entries whose body was
+\*                 src/engine/flush.rs:481, for the entries whose body was
 \*                 separated; the `pointers` entries a durable table holds.
 \*                 No log record carries a pointer, so the batch is the only
 \*                 way a pointer reaches the disk. The entry it writes
 \*                 carries VALUE_TYPE_BLOB_INDEX, the re-encoded key of the
 \*                 `writer.add` on the separating arm (src/engine/flush.rs:
-\*                 369-372, src/engine/internal_key.rs:
+\*                 382, src/engine/internal_key.rs:
 \*                 VALUE_TYPE_BLOB_INDEX). Which bodies take that arm is
-\*                 Separation::separates, src/engine/blob/separation.rs:57:
+\*                 Separation::separates, src/engine/blob/separation.rs:73:
 \*                 a VALUE_TYPE_VALUE body at or above the threshold, never
 \*                 an operand's.
 \*   WriteInline   the flush's other arm, `_ => writer.add(internal_key,
-\*                 value)`, src/engine/flush.rs:374: the entry carries the
+\*                 value)`, src/engine/flush.rs:385: the entry carries the
 \*                 type the memtable gave it, VALUE_TYPE_VALUE for a value and
 \*                 VALUE_TYPE_MERGE for an operand, whatever the body's
 \*                 length, so a body of the pointer's own width keeps the
 \*                 type that says it is a value.
 \*   TakeSnapshot  the Arc<BlobReader> list a pinned Version carries,
-\*                 Version::add_blob_file, src/engine/manifest.rs:102,144
+\*                 Version::add_blob_file, src/engine/manifest.rs:105,143
 \*   DropSnapshot  those Arcs going away with the Version that held them,
-\*                 src/engine/manifest.rs:102
+\*                 src/engine/manifest.rs:105
 \*   StartCompaction, EndCompaction
 \*                 a compaction reading the tables' blob files, from the
-\*                 version it started on: src/engine/manifest.rs:1111, and
-\*                 src/engine/compaction.rs:713
+\*                 version it started on: Stripes::resolve_base,
+\*                 src/engine/compaction/stripes.rs:186
 \*   DropPointers  the last table holding a pointer being compacted away
 \*   CollectFile   VersionSet::apply of RemoveBlobFile,
-\*                 src/engine/manifest.rs:1198. Gap, explained: nothing
-\*                 constructs that edit yet (src/engine/manifest.rs:301-307),
-\*                 so the action models the machinery, not a call site.
+\*                 src/engine/manifest.rs:1230. The same function adds that
+\*                 edit (:1354) once no table of the version points into the
+\*                 file; when the bytes go is modelled in BlobReclaim.tla.
 \*   SweepFile     sweep_unreferenced_blob_files, src/engine/orphan_sweep.rs:116,
 \*                 whose removal is sweep's unlink at :170; called from the
-\*                 open at src/engine/manifest.rs:882, which is after replay.
-\*   Replay        VersionSet::open_with_policy, src/engine/manifest.rs:841,
-\*                 opening each named file at :1686 and adding it at :1711
+\*                 open at src/engine/manifest.rs:952, which is after replay.
+\*   Replay        VersionSet::open_with_policy, src/engine/manifest.rs:911,
+\*                 opening each named file at :1826 and adding it at :1848
 \*   RewriteManifest
 \*                 the manifest rewriting its records as one image of the
 \*                 live files rather than appending another edit: the
@@ -221,6 +238,9 @@
 \*   ReadReverse   Iterator::prev and materialize_prev_visible, which build
 \*                 the group's raw bodies and resolve only the terminator
 \*                 they return, src/engine/iterator.rs
+\*   ReadHidden    a get, a merge read or a batched read of an entry at or
+\*                 below its covering range tombstone's sequence, answered
+\*                 before the body is resolved, src/engine/mod.rs
 \*   CacheRead     a read under ReadMode::CacheOnly answering from the landed
 \*                 table or parking on the caller's IoQueue,
 \*                 src/engine/blob/file.rs, BlobReader::read, which hands a
@@ -233,24 +253,24 @@
 \*                 record only if replay named its file,
 \*                 src/engine/manifest.rs and src/engine/blob/resolve.rs
 \*   onDisk        the `.blob` files the blob directory holds
-\*                 (blob_dir_for, src/engine/blob/mod.rs:94)
+\*                 (blob_dir_for, src/engine/blob/mod.rs:82)
 \*   pointers      the entries durable tables hold that point into a blob
 \*                 file, each a `<<file, type>>` pair (BLOB_POINTER_LEN,
-\*                 src/engine/blob/mod.rs:76; VALUE_TYPE_BLOB_INDEX,
+\*                 src/engine/blob/mod.rs:67; VALUE_TYPE_BLOB_INDEX,
 \*                 src/engine/internal_key.rs)
 \*   inline        the entries durable tables hold whose body is the value
 \*                 itself, each a `<<key, type>>` pair under
 \*                 VALUE_TYPE_VALUE or VALUE_TYPE_MERGE
 \*                 (src/engine/internal_key.rs)
-\*   manifest      the AddBlobFile records, src/engine/manifest.rs:296
-\*   snapFiles     Version::blob_files, src/engine/manifest.rs:102
+\*   manifest      the AddBlobFile records, src/engine/manifest.rs:328
+\*   snapFiles     Version::blob_files, src/engine/manifest.rs:105
 \*   compacting    the files a running compaction's inputs point into
 \*   replayFiles   Version::add_blob_file from replay,
-\*                 src/engine/manifest.rs:1711
+\*                 src/engine/manifest.rs:1848
 \*   swept         the entries the sweep's directory walk saw, before any of
-\*                 them is unlinked, src/engine/orphan_sweep.rs:154
+\*                 them is unlinked, src/engine/orphan_sweep.rs:153
 \*   dirDurable    the entries a sync of the `blobs` directory put on the disk,
-\*                 src/engine/blob/write.rs:66
+\*                 src/engine/blob/separation.rs:127
 \*   replayed      RegolithEngine::open having returned
 \*   SeparateValue the flush's separating arm writing the pointer under
 \*                 VALUE_TYPE_BLOB_INDEX (src/engine/blob/separation.rs,
@@ -284,7 +304,7 @@
 \*   reverseRead   what a reverse scan handed back per key, from the group it
 \*                 built and the one version it resolves
 \*                 (src/engine/iterator.rs)
-\*   NextFileId    Version::next_file_id, src/engine/manifest.rs:103, the
+\*   NextFileId    Version::next_file_id, src/engine/manifest.rs:106, the
 \*                 value the sweep tests against at orphan_sweep.rs:164
 \*   TypeOK, PointerIsTagged, InlineNeverTagged, PointerHasBytes,
 \*   PointersArePublished, SnapshotFilesKept, ReplayKeepsFiles,
@@ -292,7 +312,7 @@
 \*   DirEntriesDurable, ReadReturnsValue, InlineStaysInline,
 \*   MergeNeverFoldsPointer, FilterNeverSeesPointer, FilterJudgedCompacted,
 \*   RewriteKeepsFiles, ReverseReturnsNewest, CacheOnlyReadsNothing,
-\*   ReplayReadSucceeds
+\*   HiddenNeverRead, ReplayReadSucceeds
 \*                 properties of the state above; none is a separate check in
 \*                 the code, each is the contract the code above must keep.
 \*
@@ -356,9 +376,9 @@
 \*     `replayed`, because a reopen is not atomic with respect to a crash.
 \*   - The id arithmetic of `next_file_id`: it is a constant here, not a
 \*     counter, because a `take_file_id` and the record it raises are one
-\*     atomic step in the code (src/engine/version_store.rs:122) and no
+\*     atomic step in the code (src/engine/version_store.rs) and no
 \*     invariant below reads the intermediate value. What matters is only
-\*     the test the sweep makes against it (orphan_sweep.rs:164).
+\*     the test the sweep makes against it (orphan_sweep.rs).
 \*   - A snapshot taken before any file is published: its version names no
 \*     blob file, so no guard here can see it, and TakeSnapshot leaves that
 \*     reader out. The other reader, one that pins a version naming a file
@@ -398,6 +418,9 @@
 \*                                                record on the caller's own
 \*                                                thread: CacheOnlyReadsNothing
 \*                                                fails.
+\*   MC_ValueSeparation_Red_ReadHiddenValue       a read fetches the record of
+\*                                                a value a range delete hides:
+\*                                                HiddenNeverRead fails.
 \*   MC_ValueSeparation_Red_ReplayReadFails       replay names no blob file, so
 \*                                                a read after the reopen reports
 \*                                                corruption: ReplayReadSucceeds
@@ -419,7 +442,7 @@ CONSTANTS
   Snaps,
   \* The user keys a flush may write. In the code: the entries a flush walks
   \* out of the frozen memtable, each one taken by one of the two arms below
-  \* (src/engine/flush.rs:359-374). The bodies are not modelled (WHAT THE MODEL
+  \* (src/engine/flush.rs). The bodies are not modelled (WHAT THE MODEL
   \* LEAVES OUT, below): what matters here is only the value type an entry
   \* carries, and that a body of the pointer's own width may go either way.
   Keys,
@@ -427,9 +450,9 @@ CONSTANTS
   Mutant,
   \* The id the open hands file ids out from: the last `SetNextFileId` the
   \* manifest recorded. In the code: `version.next_file_id` as the sweep sees
-  \* it (src/engine/manifest.rs:882 passes the replayed version straight to
+  \* it (src/engine/manifest.rs passes the replayed version straight to
   \* `sweep_unreferenced_blob_files`), which the open only afterwards raises
-  \* past every file it kept (src/engine/manifest.rs:900,
+  \* past every file it kept (src/engine/manifest.rs,
   \* orphan_sweep::next_id_past_tables). A blob file numbered at or above it
   \* was never allocated by this database, or its record was lost, so the
   \* sweep keeps it as well as one the version names.
@@ -442,7 +465,7 @@ ASSUME Mutant \in
    "GcDuringCompaction", "SweepNamedFile", "SweepForeignFile",
    "UnsyncedDirEntry", "ReadLeaksPointer", "ResolveByLength", "FoldPointer",
    "FilterSeesPointer", "SkipFilter", "RewriteDropsBlobFiles",
-   "ReadShadowedVersion", "CacheOnlyReadsDevice"}
+   "ReadShadowedVersion", "CacheOnlyReadsDevice", "ReadHiddenValue"}
 
 \* The two value types an entry may carry. In the code: the last byte of an
 \* internal key, VALUE_TYPE_BLOB_INDEX for a pointer and VALUE_TYPE_VALUE or
@@ -474,7 +497,7 @@ VARIABLES
   pointers,
   \* The entries a durable table holds whose body is the value itself: a
   \* `<<key, type>>` pair. In the code: the flush's other arm, `_ =>
-  \* writer.add(internal_key, value)` (src/engine/flush.rs:374), which copies
+  \* writer.add(internal_key, value)` (src/engine/flush.rs), which copies
   \* the type the memtable gave the entry. Bodies are not modelled (WHAT THE
   \* MODEL LEAVES OUT, below), so a key here may stand for a body of any
   \* length, the pointer's own width included: the type byte is what tells a
@@ -500,16 +523,15 @@ VARIABLES
   \* reopen found on disk at the instant of the power cut. In the code: the
   \* entries `env.read_dir` returns to
   \* `sweep_unreferenced_blob_files`, before any of them is unlinked
-  \* (src/engine/orphan_sweep.rs:154).
+  \* (src/engine/orphan_sweep.rs).
   swept,
   \* The blob files whose NAME is durable, which is a different thing from
   \* their bytes: a file's bytes can be synced while the directory entry
   \* naming it is still only in the OS cache, and a power cut then loses the
   \* whole file. In the code: the entry that reaches the disk when
-  \* `sync_parent_dir` fsyncs the `blobs` directory
-  \* (src/engine/blob/write.rs:66), which is also the call that makes the
-  \* `blobs` directory's own entry in the database directory durable on the
-  \* path that creates it (src/engine/blob/write.rs:61-63).
+  \* `sync_dir` fsyncs the `blobs` directory (Separation::finish,
+  \* src/engine/blob/separation.rs). The directory's own entry in the database
+  \* directory is synced with the flush's first blob file (Separation::append).
   dirDurable,
   \* TRUE once a power cut has happened and the reopen has replayed the
   \* manifest. In the code: the state RegolithEngine::open returns in.
@@ -561,7 +583,7 @@ VARIABLES
 \* parked on the record, or, the bug, that it read the record itself.
 ReadAnswers ==
   \* The six answers, as one set.
-  {"unread", "value", "pointer", "error", "parked", "device"}
+  {"unread", "value", "pointer", "error", "parked", "device", "absent", "deadRead"}
 
 \* Every variable, so a step that changes none of them is a stutter.
 vars == <<onDisk, pointers, inline, manifest, snapFiles, compacting, replayFiles,
@@ -640,14 +662,13 @@ AppendValue(f) ==
                  replayed, dirDurable, mixed, separated, inlineBody, read, foldInput,
                  filterInput, compacted, shadowed, reverseRead>>
 
-\* Blob file f's directory entry is made durable: `sync_parent_dir` fsyncs the
+\* Blob file f's directory entry is made durable: `sync_dir` fsyncs the
 \* `blobs` directory, which is what puts the entry naming f on the disk. The
 \* bytes may already be durable (`AppendValue`) while the name is not. A sync
-\* that fails is not retried: the error propagates out of create_in
-\* (src/engine/blob/write.rs:63) and the create is abandoned, so no batch ever
+\* that fails is not retried: the error fails the flush, so no batch ever
 \* publishes f and no state of its own needs modelling. Every state here is
-\* one where the sync returned Ok. In the code: the second `sync_parent_dir`
-\* in BlobWriter::create_in (src/engine/blob/write.rs:66).
+\* one where the sync returned Ok. In the code: the `sync_dir` in
+\* Separation::finish (src/engine/blob/separation.rs).
 DurableDirEntry(f) ==
   \* When: no power cut has happened yet,
   /\ ~replayed
@@ -846,12 +867,10 @@ DropPointers(f) ==
                  filterInput, compacted, shadowed, reverseRead>>
 
 \* The collector drops blob file f: the manifest stops naming it. This is
-\* NOT the sweep that runs at open. It is manifest-based collection, whose
-\* producer is not wired: `VersionEdit::RemoveBlobFile` is applied by replay
-\* (src/engine/manifest.rs:1198) and nothing constructs it yet
-\* (src/engine/manifest.rs:300-305), so the sweeper that would decide a file
-\* is dead has no call site. The action is here because the machinery is here
-\* and the two conditions it must respect (SnapshotFilesKept,
+\* NOT the sweep that runs at open. It is manifest-based collection: applying
+\* an edit that leaves no table pointing into f adds a RemoveBlobFile for it
+\* (VersionSet::apply, src/engine/manifest.rs). BlobReclaim.tla follows the
+\* bytes from there. The action is here because the two conditions it must respect (SnapshotFilesKept,
 \* NoGcDuringCompaction) are conditions on the manifest the version holds.
 \* The file stays in `onDisk`: a snapshot's reader holds it open, so removing
 \* the name does not take the bytes away from that reader. The open-time sweep
@@ -899,14 +918,14 @@ RewriteManifest ==
                  filterInput, compacted, shadowed, reverseRead>>
 
 \* The open-time orphan sweep removes blob file f from the disk. This is
-\* `sweep_unreferenced_blob_files` (src/engine/orphan_sweep.rs:116), called
+\* `sweep_unreferenced_blob_files` (src/engine/orphan_sweep.rs), called
 \* from the open AFTER the manifest has been replayed
-\* (src/engine/manifest.rs:882). Its four properties, each a conjunct below:
+\* (src/engine/manifest.rs). Its four properties, each a conjunct below:
 \* the reopen happened first; f was allocated by this database, so its id is
-\* below the `next_file_id` the reopen hands out from (orphan_sweep.rs:164);
+\* below the `next_file_id` the reopen hands out from (orphan_sweep.rs);
 \* the version the reopen BUILT does not name it (that is the membership test,
 \* and it is not the manifest's); and the removal is physical, the file is
-\* unlinked (orphan_sweep.rs:170) and no manifest edit is written. The bytes
+\* unlinked (orphan_sweep.rs) and no manifest edit is written. The bytes
 \* go away, unlike CollectFile's. The mutant "SweepNamedFile" removes a file
 \* the replayed version names, which is the bug that would break every
 \* separated value in it.
@@ -1033,6 +1052,29 @@ ReadValue(k) ==
   /\ k \in separated \cup inlineBody
   \* The caller is handed what ReadOf says.
   /\ read' = [read EXCEPT ![k] = ReadOf(k)]
+  \* Nothing else changes.
+  /\ UNCHANGED <<onDisk, pointers, inline, manifest, snapFiles, compacting,
+                 replayFiles, swept, dirDurable, replayed, separated, inlineBody,
+                 mixed, foldInput, filterInput, compacted, shadowed, reverseRead>>
+
+\* A read of key k at a snapshot a RANGE DELETE hides the key from. In the
+\* design the delete is compared with the entry's sequence first, and the read
+\* says the key is absent without looking at its body. The mutant
+\* "ReadHiddenValue" resolves the body first: it reads the dead value's record,
+\* so the read waits for the device, and fails if that record is damaged,
+\* although the answer needs neither. In the code: the comparison with the
+\* covering range tombstone in front of every resolve of a get, a merge read
+\* and a batched read, src/engine/mod.rs.
+ReadHidden(k) ==
+  \* When: no power cut has happened yet,
+  /\ ~replayed
+  \* and k's value was separated, so its body is a pointer to a record,
+  /\ k \in separated
+  \* and this read has not answered yet.
+  /\ read[k] = "unread"
+  \* The design answers without the record; the mutant reads it.
+  /\ read' = [read EXCEPT ![k] =
+                IF Mutant = "ReadHiddenValue" THEN "deadRead" ELSE "absent"]
   \* Nothing else changes.
   /\ UNCHANGED <<onDisk, pointers, inline, manifest, snapFiles, compacting,
                  replayFiles, swept, dirDurable, replayed, separated, inlineBody,
@@ -1287,6 +1329,8 @@ Next ==
   \/ \E k \in Keys : CompactMixed(k)
   \* or a caller reads a key's value back,
   \/ \E k \in Keys : ReadValue(k)
+  \* or a caller reads a key a range delete hides,
+  \/ \E k \in Keys : ReadHidden(k)
   \* or a merge operand is folded onto its base,
   \/ \E k \in Keys : MergeInto(k)
   \* or a compaction filter judges an entry,
@@ -1345,8 +1389,10 @@ TypeOK ==
   /\ mixed \subseteq Keys
   \* A read reports one of the four things any read reports, or - under
   \* CacheOnly - the two more only it can: that it parked the caller on the
-  \* record, or, the bug, that it read the record off the device itself, and
-  \* every key of the run has been handed one of those six.
+  \* record, or, the bug, that it read the record off the device itself. A
+  \* read of a key under a range delete says the key is absent, or, the bug,
+  \* that it read the dead value's record first. Every key of the run has been
+  \* handed one of those eight.
   /\ \A k \in Keys : read[k] \in ReadAnswers
   \* A fold was handed a value, a pointer's bytes, or nothing yet.
   /\ \A k \in Keys : foldInput[k] \in {"unread", "value", "pointer"}
@@ -1366,7 +1412,7 @@ TypeOK ==
 \* read side hands the caller a record offset as its own bytes. The program
 \* needs this because `VALUE_TYPE_BLOB_INDEX` is the only mark a separated
 \* entry carries (src/engine/internal_key.rs): the flush re-encodes the key it
-\* writes under it (src/engine/flush.rs:369-372) and nothing else in the entry
+\* writes under it (src/engine/flush.rs) and nothing else in the entry
 \* says "this is a pointer". A build before the type wrote the pointer as a
 \* plain value, which is the mutant UntaggedPointer.
 PointerIsTagged ==
@@ -1379,7 +1425,7 @@ PointerIsTagged ==
 \* up in a blob file that has no such record. The program needs this because
 \* the body's length says nothing about what the body is: the flush's other
 \* arm copies the key unchanged, so the type the memtable gave the entry, a
-\* value or an operand, is what a reader sees (src/engine/flush.rs:374).
+\* value or an operand, is what a reader sees (src/engine/flush.rs).
 InlineNeverTagged ==
   \* No durable entry whose body is the value itself carries that type.
   \A e \in inline : e[2] # "blobindex"
@@ -1399,7 +1445,7 @@ PointerHasBytes ==
 \* a table holding a pointer to a record in blob file 1 becomes durable while no
 \* record names file 1: the reopen does not open it, and every value in it reads
 \* as corruption. The program needs this because the flush mints the pointer and
-\* names the file in one edit batch (src/engine/flush.rs:447-454), so the two
+\* names the file in one edit batch (src/engine/flush.rs), so the two
 \* are durable together or not at all.
 PointersArePublished ==
   \* Every blob file a durable table entry points into is one the manifest names,
@@ -1462,7 +1508,7 @@ SweepKeepsNamedFiles ==
 \* 3, and the sweep unlinks it because no version names it, destroying a file
 \* the manifest may simply have failed to record. The program needs this
 \* because the id test is the sweep's only evidence that a file is this
-\* database's to delete (src/engine/orphan_sweep.rs:164).
+\* database's to delete (src/engine/orphan_sweep.rs).
 SweepKeepsForeignFiles ==
   \* Either no power cut has happened yet, so no sweep has run,
   \/ ~replayed
@@ -1477,8 +1523,8 @@ SweepKeepsForeignFiles ==
 \* bytes are synced, the flush's batch naming it becomes durable, the power
 \* fails, and the reopen refuses to open because blob file 1 is gone.
 \* The program needs this because the entry is only made durable by a sync of
-\* the `blobs` directory, which nothing but BlobWriter::create_in does
-\* (src/engine/blob/write.rs:66).
+\* the `blobs` directory, which nothing but Separation::finish does
+\* (src/engine/blob/separation.rs).
 DirEntriesDurable ==
   \* Either no power cut has happened yet,
   \/ ~replayed
@@ -1510,7 +1556,8 @@ ReadReturnsValue ==
 InlineStaysInline ==
   \* A caller's 29-byte value that has been read hands that value back, and one
   \* that has not been read yet is no evidence either way.
-  \A k \in inlineBody : read[k] \in {"unread", "value"}
+  \* (A read under a range delete hands back no value at all.)
+  \A k \in inlineBody : read[k] \in {"unread", "value", "absent"}
 
 \* THE THIRTEENTH GUARD. A merge operator is handed bytes, never a pointer, so
 \* a chain whose base was separated folds onto the value. Example ruled out: a
@@ -1537,7 +1584,7 @@ FilterNeverSeesPointer ==
 
 \* The witness for the OTHER side of that boundary, which the guard must not
 \* make vacuous: a file BELOW the id and named by no replayed version IS the
-\* sweep's to remove (src/engine/orphan_sweep.rs:170). Stated as the claim
+\* sweep's to remove (src/engine/orphan_sweep.rs). Stated as the claim
 \* that the sweep never removes such a file, which the design's sweep breaks:
 \* AppendValue(2), Replay, SweepFile(2) with NextFileId = 3. A sweep that
 \* simply kept everything would pass SweepKeepsForeignFiles and fail this.
@@ -1624,5 +1671,15 @@ ReplayReadSucceeds ==
   \* points into a file the version it read through names, before the cut and
   \* after it.
   \A k \in separated : read[k] # "error"
+
+\* THE SEVENTEENTH GUARD. A read never fetches the record of a value a range
+\* delete hides. Example ruled out: a range of large values is deleted, one of
+\* their records is damaged, and reading that deleted key reports corruption
+\* instead of saying the key is not there. The program needs this because a
+\* body is resolved only once the entry is known to be visible
+\* (src/engine/mod.rs).
+HiddenNeverRead ==
+  \* No read fetched a hidden value's record.
+  \A k \in Keys : read[k] # "deadRead"
 
 ====

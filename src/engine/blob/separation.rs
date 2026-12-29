@@ -18,7 +18,9 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use crate::engine::pending_outputs::PendingOutputs;
-use crate::env::Env;
+use crate::engine::seal::Keyring;
+use crate::engine::version_store::VersionStore;
+use crate::env::{Env, sync_parent_dir};
 
 use super::BLOB_POINTER_LEN;
 use super::file::BlobReader;
@@ -31,19 +33,33 @@ pub(crate) struct Separation {
     dir: PathBuf,
     threshold: usize,
     target_size: u64,
+    /// The number of the first file, taken with the table's.
+    first: Option<u64>,
+    dir_entry_synced: bool,
     writer: Option<BlobWriter>,
     sealed: Vec<Arc<BlobReader>>,
+    keyring: Option<Arc<Keyring>>,
 }
 
 impl Separation {
-    pub(crate) fn new(env: Arc<dyn Env>, dir: PathBuf, threshold: usize, target_size: u64) -> Self {
+    pub(crate) fn new(
+        env: Arc<dyn Env>,
+        dir: PathBuf,
+        threshold: usize,
+        target_size: u64,
+        keyring: Option<Arc<Keyring>>,
+        first: u64,
+    ) -> Self {
         Self {
             env,
             dir,
             threshold,
             target_size,
+            first: Some(first),
+            dir_entry_synced: false,
             writer: None,
             sealed: Vec::new(),
+            keyring,
         }
     }
 
@@ -70,17 +86,27 @@ impl Separation {
         key: &[u8],
         value: &[u8],
         pending: &mut PendingOutputs,
-        next_file_id: impl FnOnce() -> std::io::Result<u64>,
+        versions: &VersionStore,
     ) -> std::io::Result<[u8; BLOB_POINTER_LEN]> {
         if self.writer.is_none() {
-            let file_number = next_file_id()?;
+            let file_number = match self.first.take() {
+                Some(number) => number,
+                None => versions.take_file_id()?,
+            };
             pending.track(self.dir.join(super::blob_filename(file_number)));
             self.writer = Some(BlobWriter::create_in(
                 &*self.env,
                 &self.dir,
                 file_number,
                 self.target_size,
+                self.keyring.as_deref(),
             )?);
+            // On every flush, not only the one that made the directory: that
+            // one may have failed before its sync.
+            if !self.dir_entry_synced {
+                sync_parent_dir(&*self.env, &self.dir)?;
+                self.dir_entry_synced = true;
+            }
         }
         let writer = self
             .writer
@@ -97,6 +123,9 @@ impl Separation {
     /// file-number order, each synced and ready to be published.
     pub(crate) fn finish(&mut self) -> std::io::Result<Vec<Arc<BlobReader>>> {
         self.seal()?;
+        if !self.sealed.is_empty() {
+            self.env.sync_dir(&self.dir)?;
+        }
         Ok(std::mem::take(&mut self.sealed))
     }
 
@@ -107,13 +136,12 @@ impl Separation {
         };
         let file_number = writer.file_number();
         // `finish` syncs, so the bytes are durable before the reader that
-        // serves them is published. A file that took no record is removed
-        // and published not at all.
-        if let Some(len) = writer.finish(&*self.env, &self.dir)? {
-            let reader = BlobReader::open_in(&*self.env, &self.dir, file_number)?;
-            reader.set_len(len);
-            self.sealed.push(reader);
-        }
+        // serves them is published.
+        let len = writer.finish()?;
+        let reader =
+            BlobReader::open_in(&*self.env, &self.dir, file_number, self.keyring.as_deref())?;
+        reader.set_len(len);
+        self.sealed.push(reader);
         Ok(())
     }
 }

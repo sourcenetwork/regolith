@@ -103,7 +103,7 @@ pub enum Ticker {
     CompactionBytesWritten = 13,
     /// Number of compaction jobs that have run.
     CompactionCount = 14,
-    /// Bytes written by the flush path (output SSTable size).
+    /// Bytes written by the flush path: the SSTable and any blob files.
     FlushBytesWritten = 15,
     /// Number of memtable → L0 flushes.
     FlushCount = 16,

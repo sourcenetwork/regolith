@@ -577,8 +577,8 @@ mod tests {
         );
     }
 
-    /// The `blobs` directory entry is synced on every `create_in`, not only
-    /// on the call that created it: a crash between the create and that sync
+    /// The `blobs` directory entry is synced by every flush that separates,
+    /// not only by the one that created it: a crash between the create and that sync
     /// leaves the directory in the OS cache, and no later call would ever
     /// make it durable, so a power loss after a published batch could take
     /// the directory that batch names with it.
@@ -630,5 +630,42 @@ mod tests {
             named + 1,
             "the second flush published no new blob file"
         );
+    }
+    #[test]
+    fn a_flush_of_several_blob_files_syncs_their_directory_once() {
+        let (env, shared) = shim();
+        let dir = std::path::Path::new("/db");
+        // Every value fills a file of its own.
+        let db = Db::open(dir, separating(env.clone()).blob_file_size(1024)).unwrap();
+
+        shared.watch();
+        for key in [b"a", b"b", b"c"] {
+            db.put(key, &large()).unwrap();
+        }
+        db.flush().unwrap();
+
+        let steps = shared.journal();
+        let count = |wanted| steps.iter().filter(|step| **step == wanted).count();
+        assert_eq!(named_blob_files(&db), 3);
+        assert_eq!(count(Step::BlobSync), 3, "{steps:?}");
+        assert_eq!(count(Step::BlobDirSync), 1, "{steps:?}");
+        // After the last file, or that file's own entry is not durable.
+        let last_file = steps.iter().rposition(|step| *step == Step::BlobSync);
+        let directory = steps.iter().position(|step| *step == Step::BlobDirSync);
+        assert!(last_file < directory, "{steps:?}");
+    }
+
+    #[test]
+    fn separating_a_value_costs_a_flush_no_extra_manifest_batch() {
+        let batches = |separate: bool| {
+            let (env, shared) = shim();
+            let dir = std::path::Path::new("/db");
+            let db = Db::open(dir, separating(env).value_separation(separate)).unwrap();
+            shared.watch();
+            db.put(b"large", &large()).unwrap();
+            db.flush().unwrap();
+            shared.manifest_writes.load(Ordering::SeqCst)
+        };
+        assert_eq!(batches(true), batches(false));
     }
 }

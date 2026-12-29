@@ -76,9 +76,9 @@ pub const DEFAULT_BLOB_FILE_SIZE: u64 = 256 * 1024 * 1024;
 /// amplification it adds rivals the rewriting the separation exists to
 /// avoid.
 ///
-/// Nothing reads this yet: the sweeper that would decide a file is dead and
-/// rewrite what survives it is not wired, so setting this percentage starts
-/// no sweep. The value lives in this process's [`Options`] only; nothing
+/// Nothing reads this yet: no sweeper decides that a file's dead share
+/// justifies rewriting what survives it, so setting this percentage starts
+/// no work. The value lives in this process's [`Options`] only; nothing
 /// records it, so a reopen starts from the default again.
 pub const DEFAULT_BLOB_GC_AGE_PERCENT: u32 = 25;
 
@@ -918,6 +918,8 @@ pub struct Options {
     pub(crate) value_separation: bool,
     pub(crate) value_separation_threshold: usize,
     pub(crate) blob_file_size: u64,
+    /// Not used yet: no sweeper rewrites the live bytes of a partly dead
+    /// blob file. A blob file is freed once no table points into it.
     pub(crate) blob_garbage_collection_age_percent: u32,
 }
 
@@ -1496,20 +1498,6 @@ impl Options {
                     "must be <= 100, a share of a blob file's bytes",
                 );
             }
-            // A blob file is written through `Env::open_write`, which is
-            // the plain filesystem: the sealed format, and the keyring that
-            // unwraps it, reach the tables, the log and the manifest, and
-            // nothing else. Leaving this combination open would store the
-            // very values `key_provider` exists to encrypt as plaintext in
-            // the blob directory, so it is refused until a blob file can be
-            // sealed.
-            if self.key_provider.is_some() {
-                return invalid_option(
-                    "value_separation",
-                    "cannot be combined with `key_provider` yet: blob files are not sealed, so \
-                     separated values would be written to disk in plaintext",
-                );
-            }
         }
 
         if !(1..=MAX_BLOOM_BITS_PER_KEY).contains(&self.bloom_bits_per_key) {
@@ -1849,7 +1837,7 @@ mod tests {
     /// values encryption exists to hide. The combination is refused rather
     /// than silently downgrading the store.
     #[test]
-    fn value_separation_with_a_key_provider_is_refused() {
+    fn value_separation_combines_with_a_key_provider() {
         struct Seven;
         impl crate::KeyProvider for Seven {
             fn current(&self) -> crate::KeyId {
@@ -1860,20 +1848,8 @@ mod tests {
             }
         }
 
-        let err = Options::default()
-            .key_provider(Arc::new(Seven))
-            .value_separation(true)
-            .validate()
-            .unwrap_err();
-        assert!(err.to_string().contains("value_separation"), "{err}");
-        assert!(err.to_string().contains("plaintext"), "{err}");
-
-        // Either one alone is fine: the refusal is the combination.
         Options::default()
             .key_provider(Arc::new(Seven))
-            .validate()
-            .unwrap();
-        Options::default()
             .value_separation(true)
             .validate()
             .unwrap();

@@ -35,7 +35,7 @@ impl MergeOperator for Append {
 /// Small enough that every value these tests call large is separated.
 const THRESHOLD: usize = 64;
 
-fn separating() -> Options {
+pub(crate) fn separating() -> Options {
     Options::default()
         .max_background_compactions(0)
         .value_separation(true)
@@ -74,7 +74,7 @@ fn type_of(entries: &[(Vec<u8>, Vec<u8>)], user_key: &[u8]) -> u8 {
 }
 
 /// The blob files in the database directory's `blobs`, as file names.
-fn blob_files(db_dir: &Path) -> Vec<String> {
+pub(crate) fn blob_files(db_dir: &Path) -> Vec<String> {
     let mut names: Vec<String> = match std::fs::read_dir(db_dir.join("blobs")) {
         Ok(entries) => entries
             .map(|entry| entry.unwrap().file_name().into_string().unwrap())

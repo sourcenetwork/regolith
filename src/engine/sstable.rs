@@ -408,6 +408,9 @@ pub(crate) struct SsTableMeta {
     /// without a read of every entry. The census counts it later
     /// (`compaction::census`).
     pub(crate) deletions: Option<Deletions>,
+    /// Blob files this table's separated values point into, sorted and
+    /// deduplicated. Empty for a table holding no separated values.
+    pub(crate) blob_files: Vec<u64>,
 }
 
 /// A live SSTable: metadata plus an already-opened reader. Held by
@@ -558,6 +561,10 @@ pub(crate) enum Materialize {
     Value,
     /// Hand back the value's length and nothing else.
     LengthOnly(Option<usize>),
+    /// Hand back the stored body with its value type, unresolved: a
+    /// separated value comes back as its pointer, so a caller that can
+    /// answer from the pointer reads no blob file.
+    RawBody,
 }
 
 /// The body a length-only lookup found.
@@ -595,6 +602,9 @@ pub(crate) enum PointValue {
     Value(DbSlice),
     /// The value's length, requested under [`Materialize::LengthOnly`].
     Length(usize),
+    /// The stored body and its value type, requested under
+    /// [`Materialize::RawBody`].
+    Raw { value_type: u8, body: DbSlice },
 }
 
 impl PointValue {
@@ -603,6 +613,10 @@ impl PointValue {
         match materialize {
             Materialize::Value => Self::Value(value),
             Materialize::LengthOnly(_) => Self::Length(value.len()),
+            Materialize::RawBody => Self::Raw {
+                value_type: crate::engine::internal_key::VALUE_TYPE_VALUE,
+                body: value,
+            },
         }
     }
 
@@ -611,6 +625,7 @@ impl PointValue {
         match self {
             Self::Value(value) => value.len(),
             Self::Length(len) => *len,
+            Self::Raw { body, .. } => body.len(),
         }
     }
 }
@@ -641,6 +656,8 @@ pub(crate) struct SsTableWriteSummary {
     pub(crate) num_entries: u64,
     /// The deletions among the entries written and what they hide.
     pub(crate) deletions: Deletions,
+    /// Blob files the table's separated values point into, sorted.
+    pub(crate) blob_files: Vec<u64>,
 }
 
 fn encode_index_block(entries: &[(Vec<u8>, BlockHandle)]) -> Vec<u8> {
@@ -902,6 +919,8 @@ pub(crate) struct SsTableWriter {
     frame: Vec<u8>,
     /// The deletions among the entries added so far.
     deletions: DeletionCounter,
+    /// The blob files the separated values added so far point into.
+    blob_files: std::collections::BTreeSet<u64>,
 }
 
 impl SsTableWriter {
@@ -951,6 +970,7 @@ impl SsTableWriter {
             seal,
             frame: Vec::new(),
             deletions: DeletionCounter::default(),
+            blob_files: std::collections::BTreeSet::new(),
         })
     }
 
@@ -1006,6 +1026,10 @@ impl SsTableWriter {
         self.newest_seq = self.newest_seq.max(seq);
         let first_of_key = user_key != self.last_bloom_user_key.as_slice();
         self.deletions.see(user_key, seq, value_type, first_of_key);
+        if value_type == VALUE_TYPE_BLOB_INDEX {
+            let pointer = super::blob::pointer::BlobPointer::decode(value)?;
+            self.blob_files.insert(pointer.file_number);
+        }
 
         // Only add each distinct user key to the bloom filter once.
         if first_of_key {
@@ -1225,6 +1249,7 @@ impl SsTableWriter {
             largest_user_key,
             num_entries: self.num_entries,
             deletions: self.deletions.counted(),
+            blob_files: std::mem::take(&mut self.blob_files).into_iter().collect(),
         }))
     }
 

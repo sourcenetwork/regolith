@@ -627,6 +627,7 @@ impl RegolithEngine {
                     ..deletions
                 }),
                 // An ingested table is copied as it came: no blob pointers.
+                blob_files: Vec::new(),
             },
             Arc::new(reader),
             seq,

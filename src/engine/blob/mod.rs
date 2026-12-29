@@ -58,6 +58,7 @@ pub(crate) mod pointer;
 
 pub(crate) mod record;
 pub(crate) mod resolve;
+pub(crate) mod sealed;
 pub(crate) mod separation;
 pub(crate) mod write;
 
@@ -65,13 +66,8 @@ pub(crate) mod write;
 /// version, three 8-byte numbers, and a 4-byte checksum over the first 25.
 pub(crate) const BLOB_POINTER_LEN: usize = 29;
 
-/// Lower bound on a blob file's size. A file smaller than this would be
-/// sealed by nearly every workload before it held enough records to make
-/// a sequential scan worth it.
-// For the blob sweeper, which has no caller yet.
-#[allow(dead_code)]
-pub(crate) const MIN_BLOB_FILE_SIZE: u64 = 1024 * 1024;
-
+// No min-size clamp: sealing at the configured size lets a small
+// workload reclaim its blob files at compaction.
 /// Name of a blob file inside the database's blob directory.
 pub(crate) fn blob_filename(file_number: u64) -> String {
     format!("{file_number:06}.blob")
@@ -91,8 +87,6 @@ pub(crate) fn blob_dir_for(sst_dir: &Path) -> PathBuf {
 }
 
 /// The file number `name` names, or `None` when it is not a blob file.
-// For the blob sweeper, which has no caller yet.
-#[allow(dead_code)]
 pub(crate) fn blob_file_number(name: &str) -> Option<u64> {
     name.strip_suffix(".blob")?.parse().ok()
 }
@@ -106,6 +100,10 @@ pub(crate) fn blob_file_number(name: &str) -> Option<u64> {
 pub(crate) fn corrupt(message: impl Into<String>) -> std::io::Error {
     std::io::Error::new(std::io::ErrorKind::InvalidData, message.into())
 }
+
+#[cfg(test)]
+#[path = "reclaim_tests.rs"]
+mod reclaim_tests;
 
 #[cfg(test)]
 mod tests {

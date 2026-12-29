@@ -553,7 +553,12 @@ fn a_source_holding_a_blob_pointer_is_refused() {
     writer
         .add(
             &encode_internal_key(&key, 5, VALUE_TYPE_BLOB_INDEX),
-            &[0u8; 29],
+            &crate::engine::blob::pointer::BlobPointer {
+                file_number: 1,
+                offset: 0,
+                len: 8,
+            }
+            .encode(),
         )
         .unwrap();
     writer.finish().unwrap().unwrap();

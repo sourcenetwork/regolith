@@ -38,7 +38,7 @@ impl RegolithEngine {
                 })?;
                 Ok(Some(u64::from_be_bytes(bytes)))
             }
-            Some(PointValue::Length(_)) => Err(io::Error::other(
+            Some(PointValue::Length(_)) | Some(PointValue::Raw { .. }) => Err(io::Error::other(
                 "point lookup produced a length where a value was requested",
             )),
         }

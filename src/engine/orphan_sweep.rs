@@ -196,10 +196,15 @@ fn sweep(
 }
 
 fn file_id(path: &Path, kind: Kind) -> Option<u64> {
-    if path.extension()? != kind.extension() {
-        return None;
+    match kind {
+        Kind::Blobs => crate::engine::blob::blob_file_number(path.file_name()?.to_str()?),
+        Kind::Tables => {
+            if path.extension()? != kind.extension() {
+                return None;
+            }
+            path.file_stem()?.to_str()?.parse().ok()
+        }
     }
-    path.file_stem()?.to_str()?.parse().ok()
 }
 
 #[cfg(test)]
@@ -218,7 +223,7 @@ mod tests {
     /// replayed one does.
     fn version_naming_blob_file(dir: &Path, next_file_id: u64, file_number: u64) -> Version {
         let mut version = version_with_next_id(next_file_id);
-        let file = BlobReader::open_in(&*std_env(), dir, file_number).unwrap();
+        let file = BlobReader::open_in(&*std_env(), dir, file_number, None).unwrap();
         version.add_blob_file(file);
         version
     }

@@ -335,6 +335,15 @@ pub(crate) fn read_whole(file: &dyn ReadFile, path: &Path) -> io::Result<Vec<u8>
     Ok(buf)
 }
 
+/// Read exactly `len` bytes at `offset` into a fresh buffer of that size.
+pub(crate) fn read_exact_vec(file: &dyn ReadFile, offset: u64, len: usize) -> io::Result<Vec<u8>> {
+    // `vec!` of zeros allocates through `alloc_zeroed`, so a large buffer
+    // gets fresh zero pages instead of a fill. Callers bound `len` by the file.
+    let mut buf = vec![0u8; len];
+    file.read_exact_at(offset, &mut buf)?;
+    Ok(buf)
+}
+
 /// A file opened for reading.
 ///
 /// Positional only. regolith never relies on a shared cursor, so an

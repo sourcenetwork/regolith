@@ -60,19 +60,13 @@ pub(crate) struct BlobRecordRef<'a> {
 
 impl BlobRecordRef<'_> {
     /// Bytes this record occupies in its file.
+    #[cfg(test)]
     pub(crate) fn encoded_len(&self) -> u64 {
         (RECORD_HEADER_LEN + self.key.len() + self.value.len()) as u64
     }
 
-    /// Append this record to `out`.
-    ///
-    /// The lengths come off a live write rather than the disk, and the tree
-    /// refuses a key or a value past their bounds long before a blob is
-    /// written, so neither failure below is reachable through
-    /// [`crate::Db::put`]. They are reported rather than asserted: this is
-    /// the encode path of an on-disk format, and a wrong length written here
-    /// would be read back as another record's bytes.
-    pub(crate) fn encode(&self, out: &mut Vec<u8>) -> std::io::Result<()> {
+    /// The record's header: checksum, key length and value length.
+    pub(crate) fn header(&self) -> std::io::Result<[u8; RECORD_HEADER_LEN]> {
         let key_len = u32::try_from(self.key.len()).map_err(|_| {
             corrupt(format!(
                 "a {}-byte blob record key is longer than the {MAX_RECORD_KEY_LEN}-byte limit \
@@ -87,10 +81,26 @@ impl BlobRecordRef<'_> {
             ))
         })?;
         let sum = crate::engine::checksum::blob_record(self.key, self.value);
+        let mut out = [0u8; RECORD_HEADER_LEN];
+        out[0..4].copy_from_slice(&sum.to_le_bytes());
+        out[4..8].copy_from_slice(&key_len.to_le_bytes());
+        out[8..16].copy_from_slice(&value_len.to_le_bytes());
+        Ok(out)
+    }
+
+    /// Append this record to `out`.
+    ///
+    /// The lengths come off a live write rather than the disk, and the tree
+    /// refuses a key or a value past their bounds long before a blob is
+    /// written, so neither failure below is reachable through
+    /// [`crate::Db::put`]. They are reported rather than asserted: this is
+    /// the encode path of an on-disk format, and a wrong length written here
+    /// would be read back as another record's bytes.
+    #[cfg(test)]
+    pub(crate) fn encode(&self, out: &mut Vec<u8>) -> std::io::Result<()> {
+        let header = self.header()?;
         out.reserve(RECORD_HEADER_LEN + self.key.len() + self.value.len());
-        out.extend_from_slice(&sum.to_le_bytes());
-        out.extend_from_slice(&key_len.to_le_bytes());
-        out.extend_from_slice(&value_len.to_le_bytes());
+        out.extend_from_slice(&header);
         out.extend_from_slice(self.key);
         out.extend_from_slice(self.value);
         Ok(())
@@ -179,8 +189,19 @@ impl BlobRecordHeader {
     /// the wrong offset, and a record whose checksum does not cover the
     /// bytes on disk means the record was damaged.
     pub(crate) fn verify(&self, body: &[u8], key: &[u8], at: u64) -> std::io::Result<()> {
-        let expected =
-            self.key_len as usize + usize::try_from(self.value_len).unwrap_or(usize::MAX);
+        // A length that does not fit this target cannot be a body the caller
+        // holds, so it is reported rather than clamped to one it might match.
+        let value_len = usize::try_from(self.value_len).map_err(|_| {
+            corrupt(format!(
+                "blob record at offset {at} names a {}-byte value, past what this target can hold",
+                self.value_len
+            ))
+        })?;
+        let expected = (self.key_len as usize).checked_add(value_len).ok_or_else(|| {
+            corrupt(format!(
+                "blob record at offset {at} names a key and value longer than this target can hold"
+            ))
+        })?;
         if body.len() < expected {
             return Err(corrupt(format!(
                 "blob record at offset {at} holds {} bytes after its header but describes {expected}",
@@ -190,8 +211,10 @@ impl BlobRecordHeader {
         let stored_key = &body[..self.key_len as usize];
         if stored_key != key {
             return Err(corrupt(format!(
-                "blob record at offset {at} holds the key {stored_key:?} but was read for {key:?}, \
-                 so its pointer names the wrong record"
+                "blob record at offset {at} holds a {}-byte key that is not the {}-byte key it was \
+                 read for, so its pointer names the wrong record",
+                stored_key.len(),
+                key.len()
             )));
         }
         let value = &body[self.key_len as usize..expected];

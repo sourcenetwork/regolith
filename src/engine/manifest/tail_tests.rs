@@ -173,6 +173,7 @@ fn every_record_but_reservations_and_retirements_needs_a_sync() {
         num_entries: 1,
         global_seq: None,
         deletions: None,
+        blob_files: Vec::new(),
     };
     let needs = [
         ManifestRecord::AddFile { level: 0, meta },
@@ -189,6 +190,14 @@ fn every_record_but_reservations_and_retirements_needs_a_sync() {
     assert!(needs.iter().all(ManifestRecord::requires_sync));
     assert!(!ManifestRecord::SetNextFileId(1).requires_sync());
     assert!(!ManifestRecord::SetMinWalId(1).requires_sync());
+    // Always written in the batch holding its table's `AddFile`, which is synced.
+    assert!(
+        !ManifestRecord::TableBlobFiles {
+            file_id: 3,
+            blob_files: vec![1],
+        }
+        .requires_sync()
+    );
 }
 
 /// A sealed manifest under key 1 of `ring`: its stamp, then each batch of

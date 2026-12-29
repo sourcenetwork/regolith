@@ -331,6 +331,14 @@ impl MemTable {
         Some((seq, value))
     }
 
+    /// [`MemTable::get`] with the value's type, for a caller that must tell a
+    /// pointer from the bytes it names.
+    pub(crate) fn get_typed(&self, lk: &LookupKey) -> Option<(u64, u8, Option<DbSlice>)> {
+        let (node, seq, value_type) = self.newest_visible(lk)?;
+        let value = (value_type != VALUE_TYPE_DELETION).then(|| self.value_slice(&node));
+        Some((seq, value_type, value))
+    }
+
     /// [`MemTable::get`] without the value: the sequence and value type of
     /// the newest entry of any kind (value, tombstone or merge operand) for
     /// `lk`'s key at or below its snapshot. No arena `Arc` is cloned and no

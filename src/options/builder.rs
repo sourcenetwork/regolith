@@ -710,9 +710,11 @@ impl Options {
     /// **Off in every profile.** Separation pays off when values are
     /// large and the store rewrites them many times over; it costs an
     /// extra file to keep, an extra read per large value, and the space
-    /// dead bytes hold until the file is rewritten. A workload of small
-    /// values pays all of that and gains nothing. It is `false` in
-    /// [`Options::default`], [`Options::embedded`], [`Options::wasm`] and
+    /// dead bytes hold in a blob file a table still points into, which is
+    /// freed whole once no table points into it and is never rewritten
+    /// meanwhile. A workload of small values pays all of that and gains
+    /// nothing. It is `false` in [`Options::default`], [`Options::embedded`],
+    /// [`Options::wasm`] and
     /// [`Options::memory`], and each of them stays that way until a
     /// workload measures it on. Turn it on and measure:
     ///
@@ -792,11 +794,12 @@ impl Options {
     /// only while value separation is on: with separation off this
     /// percentage is not checked.
     ///
-    /// **Nothing reads this yet.** The sweeper that would make that
-    /// decision is not wired, so setting this starts no sweep: what runs at
-    /// open is the orphan sweep, which removes blob files no version names
-    /// and rewrites nothing. The value lives in this process's [`Options`]
-    /// only; nothing records it, so a reopen starts from the default again.
+    /// **Nothing reads this yet.** A blob file is removed when no version
+    /// names it, which reclaims a file whole and rewrites nothing; nothing
+    /// yet rewrites the live bytes of a file the dead share of which would
+    /// justify it, so setting this percentage starts no work. The value
+    /// lives in this process's [`Options`] only; nothing records it, so a
+    /// reopen starts from the default again.
     ///
     /// Default: 25.
     #[must_use]

@@ -57,8 +57,11 @@ pub struct FlushJobInfo {
     pub file_id: u64,
     /// Path of the produced SSTable.
     pub file_path: PathBuf,
-    /// File size on disk, in bytes.
+    /// Size of the SSTable on disk, in bytes.
     pub file_size: u64,
+    /// Bytes the flush wrote to blob files, for the values it stored apart
+    /// from the table.
+    pub blob_bytes: u64,
     /// Number of point entries in the flushed SSTable.
     pub num_entries: u64,
     /// Lower bound of the file in storage order. A table holds entries of
@@ -409,6 +412,7 @@ mod tests {
             file_id: 1,
             file_path: PathBuf::from("/tmp/x.sst"),
             file_size: 1024,
+            blob_bytes: 0,
             num_entries: 10,
             smallest_key: b"a".to_vec(),
             largest_key: b"z".to_vec(),

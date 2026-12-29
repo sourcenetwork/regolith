@@ -78,6 +78,7 @@
 //! handle open for the reader's lifetime, so even if compaction unlinks
 //! the path the OS preserves the bytes via file-descriptor refcounting.
 
+use std::cell::OnceCell;
 use std::io;
 use std::ops::Bound;
 use std::sync::Arc;
@@ -88,7 +89,8 @@ use super::block::{Block, decode_entry_at};
 use super::block_cache::BlockCache;
 use super::internal_key::{
     INTERNAL_KEY_SUFFIX_LEN, VALUE_TYPE_BLOB_INDEX, VALUE_TYPE_DELETION, VALUE_TYPE_MERGE,
-    compare_internal_keys, decode_internal_key, encode_internal_key, is_live_value, user_key_of,
+    VALUE_TYPE_VALUE, compare_internal_keys, decode_internal_key, encode_internal_key,
+    is_live_value, user_key_of,
 };
 use super::lookup_key::LookupKey;
 use super::manifest::Version;
@@ -98,6 +100,7 @@ use super::prefix_call::PrefixProbe;
 use super::range_tombstone::{RangeTombstone, RangeTombstoneSet};
 use super::sstable::{LiveSst, SsTableBlockCursor, SsTableReader};
 use crate::DbSlice;
+use crate::io_queue::wait::is_would_block;
 use crate::options::MergeOperator;
 use crate::options::PrefixExtractor;
 
@@ -1321,14 +1324,15 @@ pub(crate) struct RegolithIterator {
     /// whole value. A reverse scan over large rows is exactly the read
     /// shape chosen to avoid materialising, so paying a copy per row
     /// here would defeat the reason the caller asked for it.
-    reverse_curr: Option<(Vec<u8>, DbSlice)>,
+    reverse_curr: Option<(Vec<u8>, u8, DbSlice)>,
     /// Owned storage for the rare merge-result case, where the
     /// value is computed rather than borrowed from a block.
     merge_result: Option<(Vec<u8>, Vec<u8>)>,
 
-    /// The current entry's value when it had to be resolved out of a blob
-    /// file: `None` whenever the cursor's own bytes are the value.
-    resolved_value: Option<DbSlice>,
+    /// The current entry's value when it lives in a blob file, resolved on
+    /// the first read of the entry and kept until the cursor lands on the
+    /// next one. Empty while the entry's own bytes are the value.
+    resolved_value: OnceCell<io::Result<DbSlice>>,
     /// Snapshot of every range tombstone the iterator must honor, indexed
     /// once at construction so per-key visibility checks do not re-lock
     /// memtables or scan unrelated ranges.
@@ -1523,7 +1527,7 @@ impl RegolithIterator {
             curr_user_key: Vec::new(),
             reverse_curr: None,
             merge_result: None,
-            resolved_value: None,
+            resolved_value: OnceCell::new(),
             range_tombstones: RangeTombstoneSet::from_vec(range_tombstones),
             _version: version,
             error: None,
@@ -1549,9 +1553,7 @@ impl RegolithIterator {
 
     /// The last operation stopped on a `WouldBlock`.
     fn blocked(&self) -> bool {
-        self.error
-            .as_ref()
-            .is_some_and(crate::io_queue::wait::is_would_block)
+        self.error.as_ref().is_some_and(is_would_block)
     }
 
     /// When the operation that just ran stopped on a `WouldBlock`, keep what
@@ -1579,6 +1581,16 @@ impl RegolithIterator {
     /// would have left it. Does nothing when the last operation did not stop
     /// on a `WouldBlock`.
     pub(crate) fn resume(&mut self) {
+        // A value that had to wait is read again when it is asked for: the
+        // cursor never left its entry.
+        if self
+            .resolved_value
+            .get()
+            .is_some_and(|value| value.as_ref().is_err_and(is_would_block))
+        {
+            self.resolved_value.take();
+            return;
+        }
         if !self.blocked() {
             return;
         }
@@ -1923,7 +1935,7 @@ impl RegolithIterator {
     }
 
     pub(crate) fn valid(&self) -> bool {
-        if self.error.is_some() {
+        if self.error.is_some() || self.resolved_failed() {
             return false;
         }
         match self.direction {
@@ -1943,7 +1955,7 @@ impl RegolithIterator {
                 }
                 self.inner.key().map(user_key_of)
             }
-            Direction::Reverse => self.reverse_curr.as_ref().map(|(k, _)| k.as_slice()),
+            Direction::Reverse => self.reverse_curr.as_ref().map(|(k, _, _)| k.as_slice()),
         }
     }
 
@@ -1956,12 +1968,24 @@ impl RegolithIterator {
                 if !self.valid_entry {
                     return None;
                 }
-                if let Some(resolved) = &self.resolved_value {
-                    return Some(resolved.as_slice());
+                match self.resolved_body() {
+                    Some(body) => match body {
+                        Ok(bytes) => Some(bytes.as_slice()),
+                        Err(_) => None,
+                    },
+                    None => self.inner.value(),
                 }
-                self.inner.value()
             }
-            Direction::Reverse => self.reverse_curr.as_ref().map(|(_, v)| v.as_slice()),
+            Direction::Reverse => {
+                let (_, vt, body) = self.reverse_curr.as_ref()?;
+                if *vt != VALUE_TYPE_BLOB_INDEX {
+                    return Some(body.as_slice());
+                }
+                match self.resolved_reverse() {
+                    Ok(bytes) => Some(bytes.as_slice()),
+                    Err(_) => None,
+                }
+            }
         }
     }
 
@@ -1978,20 +2002,73 @@ impl RegolithIterator {
                 if !self.valid_entry {
                     return None;
                 }
-                if let Some(resolved) = &self.resolved_value {
-                    return Some(resolved.clone());
+                match self.resolved_body() {
+                    Some(Ok(bytes)) => Some(bytes.clone()),
+                    Some(Err(_)) => None,
+                    None => self.inner.value_slice(),
                 }
-                self.inner.value_slice()
             }
-            Direction::Reverse => self.reverse_curr.as_ref().map(|(_, v)| v.clone()),
+            Direction::Reverse => {
+                let (_, vt, body) = self.reverse_curr.as_ref()?;
+                if *vt != VALUE_TYPE_BLOB_INDEX {
+                    return Some(body.clone());
+                }
+                match self.resolved_reverse() {
+                    Ok(bytes) => Some(bytes.clone()),
+                    Err(_) => None,
+                }
+            }
         }
     }
 
-    pub(crate) fn status(&self) -> io::Result<()> {
-        match &self.error {
-            Some(e) => Err(crate::Error::clone_io(e)),
-            None => Ok(()),
+    /// The forward entry's value when it is a blob pointer, resolved on the
+    /// first read of the entry and kept until the cursor moves. `None` when
+    /// the entry's own bytes are the value, so no cache is touched on the
+    /// hot inline path.
+    fn resolved_body(&self) -> Option<&io::Result<DbSlice>> {
+        let ik = self.inner.key()?;
+        let (uk, _, vt) = decode_internal_key(ik);
+        if vt != VALUE_TYPE_BLOB_INDEX {
+            return None;
         }
+        Some(self.resolved_value.get_or_init(|| {
+            let body = self.inner.value_slice().unwrap_or_else(DbSlice::empty);
+            match self.resolve_body(uk, vt, body.as_slice())? {
+                Some(bytes) => Ok(bytes),
+                None => Ok(body),
+            }
+        }))
+    }
+
+    /// The reverse entry's value when it is a blob pointer, resolved on the
+    /// first read of the entry and kept until the cursor moves.
+    fn resolved_reverse(&self) -> &io::Result<DbSlice> {
+        self.resolved_value.get_or_init(|| {
+            let Some((group, vt, body)) = self.reverse_curr.as_ref() else {
+                return Ok(DbSlice::empty());
+            };
+            match self.resolve_body(group, *vt, body.as_slice())? {
+                Some(bytes) => Ok(bytes),
+                None => Ok(body.clone()),
+            }
+        })
+    }
+
+    /// Whether the current entry's lazy resolve failed.
+    fn resolved_failed(&self) -> bool {
+        matches!(self.resolved_value.get(), Some(Err(_)))
+    }
+
+    pub(crate) fn status(&self) -> io::Result<()> {
+        if let Some(e) = &self.error {
+            return Err(crate::Error::clone_io(e));
+        }
+        // A lazy resolve's failure is only reached by reading the value, and
+        // is reported here as a block read's failure is.
+        if let Some(Err(e)) = self.resolved_value.get() {
+            return Err(crate::Error::clone_io(e));
+        }
+        Ok(())
     }
 
     pub(crate) fn set_error(&mut self, err: io::Error) {
@@ -2056,32 +2133,18 @@ impl RegolithIterator {
     /// body is the value itself, which is every body whose entry is not a
     /// blob index.
     fn resolve_current_body(&self, user_key: &[u8], value_type: u8) -> io::Result<Option<DbSlice>> {
-        Ok(self
-            .resolve_current_body_vec(user_key, value_type)?
-            .map(DbSlice::from_vec))
-    }
-
-    /// [`Self::resolve_current_body`] for a fold that wants the bytes alone: a
-    /// slice here would only be unwrapped again, boxing an `Arc` for nothing.
-    fn resolve_current_body_vec(
-        &self,
-        user_key: &[u8],
-        value_type: u8,
-    ) -> io::Result<Option<Vec<u8>>> {
         let Some(value) = self.inner.value_slice() else {
             return Ok(None);
         };
-        self.resolve_body_vec(user_key, value_type, value.as_slice())
+        self.resolve_body(user_key, value_type, value.as_slice())
     }
 
-    /// [`Self::resolve_current_body_vec`] for a body the caller already holds,
-    /// so a walk that has moved past the entry can still resolve it.
-    fn resolve_body_vec(
+    fn resolve_body(
         &self,
         user_key: &[u8],
         value_type: u8,
         value: &[u8],
-    ) -> io::Result<Option<Vec<u8>>> {
+    ) -> io::Result<Option<DbSlice>> {
         if value_type != VALUE_TYPE_BLOB_INDEX {
             return Ok(None);
         }
@@ -2097,24 +2160,15 @@ impl RegolithIterator {
             // A `Bytes` request never answers with a length: reading one as
             // the value would hand back the pointer's 29 bytes.
             super::blob::resolve::Body::Length(len) => Err(super::blob::corrupt(format!(
-                "the body for {user_key:?} resolved to {len} bytes instead of its bytes"
+                "the body for a {}-byte key resolved to {len} bytes instead of its bytes",
+                user_key.len()
             ))),
         }
     }
 
-    fn resolve_body(
-        &self,
-        user_key: &[u8],
-        value_type: u8,
-        value: &[u8],
-    ) -> io::Result<Option<DbSlice>> {
-        Ok(self
-            .resolve_body_vec(user_key, value_type, value)?
-            .map(DbSlice::from_vec))
-    }
-
     fn materialize_next_visible(&mut self) {
         self.valid_entry = false;
+        self.resolved_value.take();
         loop {
             let Some(ik) = self.inner.key() else {
                 return;
@@ -2198,20 +2252,9 @@ impl RegolithIterator {
                         }
                     }
                 }
-                vt => {
-                    // Resolved here, before the entry is published, so a scan
-                    // hands back the bytes a point `get` of the key does.
-                    self.resolved_value = if vt == VALUE_TYPE_BLOB_INDEX {
-                        match self.resolve_current_body(uk, vt) {
-                            Ok(resolved) => resolved,
-                            Err(e) => {
-                                self.error = Some(e);
-                                return;
-                            }
-                        }
-                    } else {
-                        None
-                    };
+                _vt => {
+                    // A pointer's bytes are resolved on the first read of the
+                    // entry, so a keys-only scan reads no blob file.
                     // Zero-copy hot path: record the user key for
                     // consume/dedup logic and mark the entry valid.
                     // key()/value() delegate to self.inner.
@@ -2296,8 +2339,8 @@ impl RegolithIterator {
             // A merge operator may not fold a pointer's 29 bytes in place of
             // the value it names, so a base is resolved before it joins.
             let value = if vt == VALUE_TYPE_BLOB_INDEX {
-                match self.resolve_current_body_vec(uk, vt) {
-                    Ok(Some(resolved)) => resolved,
+                match self.resolve_current_body(uk, vt) {
+                    Ok(Some(resolved)) => resolved.into_vec(),
                     Ok(None) => self.inner.value().map(|s| s.to_vec()).unwrap_or_default(),
                     // The caller reads the error off `self`, as it does for
                     // every other failure inside this walk.
@@ -2358,6 +2401,7 @@ impl RegolithIterator {
     /// and the operands folded onto it, are resolved out of their blob
     /// files, so a version something newer shadows is never read.
     fn materialize_prev_visible(&mut self) {
+        self.resolved_value.take();
         loop {
             let Some(ik) = self.inner.key() else {
                 self.reverse_curr = None;
@@ -2401,12 +2445,29 @@ impl RegolithIterator {
             }
 
             let (base, operand_range_start) = match terminator_idx {
-                Some(i) if is_live_value(collected[i].1) => {
-                    // The one version the scan returns: the only body whose
-                    // blob record is read.
+                Some(i) if is_live_value(collected[i].1) => (Some(i), i + 1),
+                Some(i) => (None, i + 1),
+                None => (None, 0),
+            };
+
+            let operand_slice = &collected[operand_range_start..];
+            if operand_slice.is_empty() {
+                // The one version the scan returns keeps its stored body; a
+                // pointer is resolved on the first read of the entry.
+                match base {
+                    Some(i) => {
+                        self.reverse_curr = Some((group, collected[i].1, collected[i].2.clone()));
+                        return;
+                    }
+                    None => continue,
+                }
+            }
+
+            let base = match base {
+                Some(i) => {
                     match self.resolve_body(&group, collected[i].1, collected[i].2.as_slice()) {
-                        Ok(Some(resolved)) => (Some(resolved), i + 1),
-                        Ok(None) => (Some(collected[i].2.clone()), i + 1),
+                        Ok(Some(resolved)) => Some(resolved),
+                        Ok(None) => Some(collected[i].2.clone()),
                         Err(e) => {
                             self.error = Some(e);
                             self.reverse_curr = None;
@@ -2414,20 +2475,8 @@ impl RegolithIterator {
                         }
                     }
                 }
-                Some(i) => (None, i + 1),
-                None => (None, 0),
+                None => None,
             };
-
-            let operand_slice = &collected[operand_range_start..];
-            if operand_slice.is_empty() {
-                match base {
-                    Some(value) => {
-                        self.reverse_curr = Some((group, value));
-                        return;
-                    }
-                    None => continue,
-                }
-            }
 
             let Some(merge_op) = self.merge_operator.clone() else {
                 continue;
@@ -2451,7 +2500,7 @@ impl RegolithIterator {
             let base_bytes = base.as_ref().map(DbSlice::as_slice);
             match apply_merge(merge_op.as_ref(), &group, base_bytes, &operand_refs) {
                 Ok(v) => {
-                    self.reverse_curr = Some((group, DbSlice::from_vec(v)));
+                    self.reverse_curr = Some((group, VALUE_TYPE_VALUE, DbSlice::from_vec(v)));
                     return;
                 }
                 Err(declined) => {
@@ -2498,7 +2547,7 @@ impl RegolithIterator {
     /// level forward to just past the last version of `curr_user` so the
     /// next forward step lands on the immediately following user key.
     fn flip_to_forward(&mut self) {
-        let Some((uk, _)) = &self.reverse_curr else {
+        let Some((uk, _, _)) = &self.reverse_curr else {
             return;
         };
         let probe = above_all_versions(uk);

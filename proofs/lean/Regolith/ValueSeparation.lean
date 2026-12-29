@@ -767,7 +767,7 @@ The section above follows a pointer. This one follows a record: the framed
 chunk a blob file holds, a 16-byte header then the key then the value (the
 table at the top of `src/engine/blob/record.rs`). Two checks decide whether a
 record may be used, and both are `BlobRecordHeader::end`
-(`src/engine/blob/record.rs:101`):
+(`src/engine/blob/record.rs:120`):
 
 * the sum `key_len + value_len + RECORD_HEADER_LEN` must not wrap, which is
 the `checked_add` chain that reports "longer than the address space", and
@@ -788,9 +788,9 @@ What must never happen: a refused record handed on as if it ended somewhere
 short, apparently valid, extent, and a walk that stands still on a record it
 accepted, which on a damaged file would loop for ever.
 
-The callers are `BlobReader::read` (`src/engine/blob/file.rs:178`), which
+The callers are `BlobReader::read` (`src/engine/blob/file.rs:191`), which
 passes the file's length less the offset as the available bytes, and
-`BlobReader::walk` (`src/engine/blob/file.rs:326`), which does the same and
+`BlobReader::walk` (`src/engine/blob/file.rs:450`), which does the same and
 moves its offset to the end the record is given. The two lemmas
 `recordEnd_advances` and `walk_remaining_shrinks` are what makes that loop finish.
 -/
@@ -854,7 +854,7 @@ theorem recordLen_none_of_wrap (h : Extent)
   simp [recordLen, show ¬ encodedLen h.keyLen h.valueLen ≤ maxU64 by omega]
 
 /-- Offset one past a record, or `none` when the record cannot end there. This
-is `BlobRecordHeader::end` (`src/engine/blob/record.rs:101`), with `available`
+is `BlobRecordHeader::end` (`src/engine/blob/record.rs:120`), with `available`
 the bytes the file holds from `offset` onwards. -/
 def recordEnd (h : Extent) (offset available : Nat) : Option Nat :=
   -- The declared lengths must fit in a `u64` before anything is added,
@@ -991,6 +991,126 @@ theorem walk_remaining_shrinks {h : Extent} {offset len e : Nat}
   have hup : offset < e := recordEnd_advances hend
   -- so less of the file is left than before.
   omega
+
+/-! ## Comparing two stored values without reading them
+
+A transaction that read a key asks at commit whether the value changed. Reading
+both values from their blob files would answer it, and would hold up every
+commit behind it, so `ReadRules::same_bytes` (`src/engine/commit/read_rules.rs`)
+looks at the pointers first. Example: a key is rewritten with the same 5000
+bytes. The new record sits elsewhere, so the pointers differ although the value
+does not, and only the bytes can say so. -/
+
+/-- What an entry stores for its value. -/
+inductive Body where
+  /-- The value itself. -/
+  | inline (bytes : List Nat)
+  /-- A pointer to the record that holds it. -/
+  | separated (p : Pointer)
+
+/-- The value a stored body stands for. `read` fetches a record, and never
+answers differently for one pointer, because a blob file is written once. -/
+def valueOf (read : Pointer → List Nat) : Body → List Nat
+  -- An inline body is the value.
+  | .inline bytes => bytes
+  -- A pointer's value is its record's.
+  | .separated p => read p
+
+/-- `ReadRules::same_bytes`: whether two stored bodies hold the same value,
+decided from the pointers wherever they are enough. -/
+def sameBytes (read : Pointer → List Nat) : Body → Body → Bool
+  -- Two inline bodies: compare them.
+  | .inline a, .inline b => a == b
+  -- Two pointers: the same record is the same value, other lengths are other
+  -- values, and only what is left is read.
+  | .separated p, .separated q =>
+      -- The one record, then the lengths, then the bytes.
+      if p = q then true else if p.len ≠ q.len then false else read p == read q
+  -- One of each: the lengths first, and the record only when they agree.
+  | .inline a, .separated p =>
+      -- The inline value's length against the pointer's.
+      if p.len ≠ a.length then false else a == read p
+  -- The same, the other way round.
+  | .separated p, .inline a =>
+      -- The pointer's length against the inline value's.
+      if p.len ≠ a.length then false else read p == a
+
+/-- **The short cuts never change the answer.** The comparison says two stored
+bodies are the same exactly when their values are. -/
+theorem sameBytes_iff (read : Pointer → List Nat)
+    -- A record holds as many bytes as its pointer says; a read checks that.
+    (hlen : ∀ p, (read p).length = p.len) (a b : Body) :
+    -- The statement: the comparison and the values agree.
+    sameBytes read a b = true ↔ valueOf read a = valueOf read b := by
+  -- Every pairing of an inline body and a pointer.
+  cases a with
+  -- The first body is inline.
+  | inline a =>
+    -- The second one either way.
+    cases b with
+    -- Two inline bodies are compared as they are.
+    | inline b => simp [sameBytes, valueOf]
+    -- An inline body against a pointer.
+    | separated p =>
+      -- Do the lengths agree?
+      by_cases h : p.len = a.length
+      -- They do: the bytes are compared.
+      · simp [sameBytes, valueOf, h]
+      -- They do not: equal values would have equal lengths.
+      · simp only [sameBytes, valueOf, ne_eq, h, not_false_eq_true, ite_true]
+        -- So "changed" is right: suppose the values were equal.
+        constructor
+        -- The comparison never says "same" here.
+        · intro hf; cases hf
+        -- And equal values would have made the lengths equal.
+        · intro heq; exact absurd (by rw [heq, hlen]) h
+  -- The first body is a pointer.
+  | separated p =>
+    -- The second one either way.
+    cases b with
+    -- A pointer against an inline body.
+    | inline a =>
+      -- Do the lengths agree?
+      by_cases h : p.len = a.length
+      -- They do: the bytes are compared.
+      · simp [sameBytes, valueOf, h]
+      -- They do not: equal values would have equal lengths.
+      · simp only [sameBytes, valueOf, ne_eq, h, not_false_eq_true, ite_true]
+        -- So "changed" is right: suppose the values were equal.
+        constructor
+        -- The comparison never says "same" here.
+        · intro hf; cases hf
+        -- And equal values would have made the lengths equal.
+        · intro heq; exact absurd (by rw [← heq, hlen]) h
+    -- Two pointers.
+    | separated q =>
+      -- Is it one record?
+      by_cases hpq : p = q
+      -- It is: one record, one value.
+      · simp [sameBytes, valueOf, hpq]
+      -- It is not: do the lengths agree?
+      · by_cases h : p.len = q.len
+        -- They do: the bytes are compared.
+        · simp [sameBytes, valueOf, hpq, h]
+        -- They do not: equal values would have equal lengths.
+        · simp only [sameBytes, valueOf, ne_eq, hpq, h, not_false_eq_true, ite_true, ite_false]
+          -- So "changed" is right: suppose the values were equal.
+          constructor
+          -- The comparison never says "same" here.
+          · intro hf; cases hf
+          -- And equal values would have made the lengths equal.
+          · intro heq; exact absurd (by rw [← hlen p, heq, hlen]) h
+
+/-- **RED: comparing the pointers alone.** The same two bytes written twice, at
+offsets 0 and 40 of file 1, are the same value under two pointers. A
+comparison of the pointers would fail a transaction nobody interfered with. -/
+theorem pointers_alone_see_a_change :
+    -- The pointers differ...
+    (⟨1, 0, 2⟩ : Pointer) ≠ ⟨1, 40, 2⟩ ∧
+    -- ...and the comparison the engine makes says the value is the same.
+    sameBytes (fun _ => [7, 7]) (.separated ⟨1, 0, 2⟩) (.separated ⟨1, 40, 2⟩) = true :=
+  -- Both are evaluations Lean can run.
+  ⟨by decide, by decide⟩
 
 -- End of the namespace opened at the top.
 end Regolith.ValueSeparation

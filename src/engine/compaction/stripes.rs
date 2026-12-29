@@ -19,12 +19,13 @@ use std::io;
 
 use crate::engine::internal_key::{
     VALUE_TYPE_BLOB_INDEX, VALUE_TYPE_DELETION, VALUE_TYPE_MERGE, VALUE_TYPE_VALUE,
-    decode_internal_key, encode_internal_key,
+    decode_internal_key, encode_internal_key, user_key_of,
 };
 use crate::engine::manifest::Version;
 use crate::engine::range_tombstone::RangeTombstoneSet;
 use crate::engine::{blob, filter_call, merge_call};
 use crate::options::{CompactionDecision, CompactionFilter, MergeOperator};
+use crate::slice::DbSlice;
 
 /// An internal key and its value.
 type Entry = (Vec<u8>, Vec<u8>);
@@ -109,8 +110,11 @@ impl<'a> Stripes<'a> {
         if let Some(terminator) = kept.get_mut(operands) {
             self.filter_value(terminator)?;
         }
-        match self.merge.and_then(|op| fold(op, kept, operands)) {
-            Some(folded) => out.push(folded),
+        match self.merge {
+            Some(op) => match self.fold(op, kept, operands)? {
+                Some(folded) => out.push(folded),
+                None => out.extend(kept.iter_mut().map(std::mem::take)),
+            },
             None => out.extend(kept.iter_mut().map(std::mem::take)),
         }
         Ok(())
@@ -129,7 +133,7 @@ impl<'a> Stripes<'a> {
         };
         let (key, value) = entry;
         let (user_key, seq, value_type) = decode_internal_key(key);
-        let resolved: Vec<u8>;
+        let resolved: DbSlice;
         let body: &[u8] = match value_type {
             VALUE_TYPE_VALUE => value,
             VALUE_TYPE_BLOB_INDEX => {
@@ -149,12 +153,14 @@ impl<'a> Stripes<'a> {
                     blob::resolve::Body::Bytes(bytes) => bytes,
                     other => {
                         return Err(blob::corrupt(format!(
-                            "the body for {user_key:?} resolved to {} bytes instead of its bytes",
+                            "a compaction filter read a {} byte body as {} bytes instead of a \
+                             value",
+                            value.len(),
                             other.len(value.len())
                         )));
                     }
                 };
-                &resolved
+                resolved.as_slice()
             }
             _ => return Ok(()),
         };
@@ -173,53 +179,99 @@ impl<'a> Stripes<'a> {
             }
         }
     }
-}
 
-/// The one entry `merge` folds a stripe's leading `operands` into, along
-/// with the value or deletion under them when `kept` ends in one. `None`
-/// when there is nothing to fold or the operator declines, in which case
-/// the stripe stays as written.
-fn fold(merge: &dyn MergeOperator, kept: &[Entry], operands: usize) -> Option<Entry> {
-    if operands == 0 {
-        return None;
+    /// The bytes a blob-index body points at: the value an operand folds
+    /// onto, so operands over a separated value collapse here rather than on
+    /// every read.
+    fn resolve_base(&self, key: &[u8], value: &[u8]) -> io::Result<DbSlice> {
+        let Some(version) = self.version else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "a compaction fold met a blob index with no version to resolve it",
+            ));
+        };
+        let user_key = user_key_of(key);
+        match blob::resolve::body(
+            version,
+            user_key,
+            VALUE_TYPE_BLOB_INDEX,
+            value,
+            blob::resolve::Want::Bytes,
+        )? {
+            blob::resolve::Body::Bytes(bytes) => Ok(bytes),
+            other => Err(blob::corrupt(format!(
+                "a compaction fold read a {} byte body as {} bytes instead of a base",
+                value.len(),
+                other.len(value.len())
+            ))),
+        }
     }
-    // The entry takes the newest operand's sequence. `DefraLevel`'s blind
-    // merge check is unaffected: a fold yields a value above a
-    // transaction's snapshot only when a put or delete landed in that same
-    // stripe, which the check already counts as a replacement; an
-    // operand-only stripe stays operands; and no fold moves the key's
-    // newest sequence, so read validation sees the same newest write.
-    let (user_key, newest_seq, _) = decode_internal_key(&kept[0].0);
-    // Oldest first, the order both operator methods take.
-    let mut oldest_first = kept[..operands]
-        .iter()
-        .rev()
-        .map(|(_, operand)| operand.as_slice());
-    match kept.get(operands) {
-        Some((key, value)) => {
-            let base = match decode_internal_key(key).2 {
-                VALUE_TYPE_VALUE => Some(value.as_slice()),
-                VALUE_TYPE_DELETION => None,
-                _ => return None,
-            };
-            let operands: Vec<&[u8]> = oldest_first.collect();
-            let merged = merge_call::full_merge(merge, user_key, base, &operands)?;
-            Some((
-                encode_internal_key(user_key, newest_seq, VALUE_TYPE_VALUE),
-                merged,
-            ))
+
+    /// The one entry `merge` folds a stripe's leading `operands` into, along
+    /// with the value or deletion under them when `kept` ends in one. `None`
+    /// when there is nothing to fold or the operator declines, in which case
+    /// the stripe stays as written.
+    fn fold(
+        &self,
+        merge: &dyn MergeOperator,
+        kept: &[Entry],
+        operands: usize,
+    ) -> io::Result<Option<Entry>> {
+        if operands == 0 {
+            return Ok(None);
         }
-        None if operands > 1 => {
-            let oldest = oldest_first.next()?.to_vec();
-            let folded = oldest_first.try_fold(oldest, |folded, next| {
-                merge_call::partial_merge(merge, user_key, &folded, next)
-            })?;
-            Some((
-                encode_internal_key(user_key, newest_seq, VALUE_TYPE_MERGE),
-                folded,
-            ))
+        // The entry takes the newest operand's sequence. `DefraLevel`'s blind
+        // merge check is unaffected: a fold yields a value above a
+        // transaction's snapshot only when a put or delete landed in that same
+        // stripe, which the check already counts as a replacement; an
+        // operand-only stripe stays operands; and no fold moves the key's
+        // newest sequence, so read validation sees the same newest write.
+        let (user_key, newest_seq, _) = decode_internal_key(&kept[0].0);
+        // Oldest first, the order both operator methods take.
+        let mut oldest_first = kept[..operands]
+            .iter()
+            .rev()
+            .map(|(_, operand)| operand.as_slice());
+        match kept.get(operands) {
+            Some((key, value)) => {
+                let resolved: DbSlice;
+                let base: Option<&[u8]> = match decode_internal_key(key).2 {
+                    VALUE_TYPE_VALUE => Some(value),
+                    VALUE_TYPE_DELETION => None,
+                    VALUE_TYPE_BLOB_INDEX => {
+                        resolved = self.resolve_base(key, value)?;
+                        Some(&resolved)
+                    }
+                    // A type this build does not know is left as written.
+                    _ => return Ok(None),
+                };
+                let operands: Vec<&[u8]> = oldest_first.collect();
+                let merged = merge_call::full_merge(merge, user_key, base, &operands);
+                Ok(merged.map(|merged| {
+                    (
+                        encode_internal_key(user_key, newest_seq, VALUE_TYPE_VALUE),
+                        merged,
+                    )
+                }))
+            }
+            None if operands > 1 => {
+                let Some(oldest) = oldest_first.next() else {
+                    return Ok(None);
+                };
+                let folded = oldest_first
+                    .try_fold(oldest.to_vec(), |folded, next| {
+                        merge_call::partial_merge(merge, user_key, &folded, next)
+                    })
+                    .map(|folded| {
+                        (
+                            encode_internal_key(user_key, newest_seq, VALUE_TYPE_MERGE),
+                            folded,
+                        )
+                    });
+                Ok(folded)
+            }
+            None => Ok(None),
         }
-        None => None,
     }
 }
 

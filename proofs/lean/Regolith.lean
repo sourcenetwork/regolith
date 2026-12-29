@@ -137,6 +137,10 @@ import Regolith.CompactionGate
 -- tag covers and writes a sealed MANIFEST last. Backs
 -- `proofs/tla/BackupSeal.tla`.
 import Regolith.BackupSeal
+-- Value separation: a sealed blob file binds its salt and each record's
+-- offset into the tag, and its magic is no record header. Models
+-- `src/engine/blob/sealed.rs`.
+import Regolith.BlobSeal
 -- 4.6, Phase 7b: the wait-free read view. A reader never holds a freed
 -- view nor one older than what was published when its load began, and the
 -- compare-and-swap publication loses no publication. Backs

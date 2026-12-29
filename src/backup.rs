@@ -223,6 +223,9 @@ impl BackupEngine {
                         num_entries: file.meta.num_entries,
                         global_seq: file.meta.global_seq,
                         seal_key: file.reader.seal_key(),
+                        // The files this table's pointers name, so the
+                        // restored manifest names them against the table.
+                        blob_files: file.meta.blob_files.clone(),
                     });
                 }
             }
@@ -364,6 +367,18 @@ impl BackupEngine {
                 crate::engine::sstable::authenticate_footer(&*self.env, &src, Some(ring))
                     .map_err(Error::from)?;
             }
+        }
+        // A blob file keeps the key it was written under when a compaction
+        // moves its tables to a newer one, so its own header has to answer.
+        for b in &manifest.blob_files {
+            let src = self.shared_dir.join(shared_filename(b.hash));
+            crate::engine::blob::file::authenticate_header(
+                &*self.env,
+                &src,
+                b.file_number,
+                keyring.as_deref(),
+            )
+            .map_err(Error::from)?;
         }
 
         let target_sst = target_dir.join("sst");
@@ -695,6 +710,10 @@ fn encode_engine_manifest(
                     // Not in a backup's metadata: counted again after the
                     // restored database opens (`compaction::census`).
                     deletions: None,
+                    // The files this table's pointers name: the restored
+                    // version must publish them or every pointer in the
+                    // table reads as damage.
+                    blob_files: f.blob_files.clone(),
                 },
             )
         }),

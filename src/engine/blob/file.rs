@@ -23,67 +23,65 @@
 //! device. The cache the queues live in is attached by whoever publishes the
 //! reader, since only a read path that may queue needs it.
 
-use std::cell::Cell;
 use std::io;
+use std::ops::Range;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
 
-use crate::env::{Env, ReadFile};
+use crate::env::{Env, ReadFile, read_exact_vec};
 
 use super::corrupt;
 use super::record::{BlobRecordHeader, RECORD_HEADER_LEN};
+use super::sealed::{self, BlobSeal, FRAME_PREFIX_LEN, MAGIC};
 use crate::engine::block_cache::BlockCache;
 use crate::engine::io::Landed;
 use crate::engine::io::scope;
 use crate::engine::io::unit::UnitKey;
+use crate::engine::seal::Keyring;
+use crate::slice::DbSlice;
 
-/// The unit-key guard of a header-only read.
-///
-/// A header read lands a record's first 16 bytes and a full read lands the
-/// whole record, so the two must never share one unit: the guard is what
-/// tells their keys apart.
-const HEADER_ONLY: usize = usize::MAX;
-
-/// Largest record buffer a thread keeps between reads. A separated value is
-/// large by definition, so a one-off huge one must not stay resident.
-const SCRATCH_KEEP: usize = 1024 * 1024;
-
-thread_local! {
-    /// Per-thread buffer a blocking record read is landed in, so the record's
-    /// key and value cost no allocation and the check that reads them both
-    /// sees them contiguous.
-    static RECORD_SCRATCH: Cell<Vec<u8>> = const { Cell::new(Vec::new()) };
+/// The seal of the blob file `file`, or `None` when it is not sealed.
+fn open_seal(
+    file: &dyn ReadFile,
+    len: u64,
+    file_number: u64,
+    keyring: Option<&Keyring>,
+) -> io::Result<Option<BlobSeal>> {
+    if len < MAGIC.len() as u64 {
+        return Ok(None);
+    }
+    let mut head = [0u8; sealed::HEADER_LEN];
+    let got = usize::try_from(len).map_or(head.len(), |len| len.min(head.len()));
+    file.read_exact_at(0, &mut head[..got])?;
+    if head[..MAGIC.len()] != MAGIC {
+        return Ok(None);
+    }
+    BlobSeal::open_header(keyring, &head[..got], file_number).map(Some)
 }
 
-/// Run `f` with this thread's record buffer.
-///
-/// The buffer is taken out of the thread-local rather than borrowed, so a
-/// re-entrant read (a merge operator that calls back into the database)
-/// allocates its own buffer instead of panicking on a double borrow.
-fn with_record_scratch<R>(f: impl FnOnce(&mut Vec<u8>) -> R) -> R {
-    let mut buf = RECORD_SCRATCH.with(|slot| slot.take());
-    let out = f(&mut buf);
-    // Keep the length, so a steady stream of reads never zero-fills again.
-    if buf.capacity() > SCRATCH_KEEP {
-        buf = Vec::new();
-    }
-    RECORD_SCRATCH.with(|slot| slot.set(buf));
-    out
+/// Authenticate the header of the blob file at `path` under the key it names.
+/// A restore checks this before it writes, as it does each table's footer.
+pub(crate) fn authenticate_header(
+    env: &dyn Env,
+    path: &std::path::Path,
+    file_number: u64,
+    keyring: Option<&Keyring>,
+) -> io::Result<()> {
+    let file = env.open_read(path)?;
+    open_seal(&*file, file.len()?, file_number, keyring).map(drop)
 }
 
 /// One open blob file, read at offsets.
 pub(crate) struct BlobReader {
     file: Box<dyn ReadFile>,
     /// Cached length, which a pointer's bounds check runs against on every
-    /// read. A file that is a sealed version member never changes length
-    /// again, so the cache is exact. The file the writer is appending to
-    /// does: it starts empty and grows with every record, and the writer
-    /// publishes each new length here before the pointer that names bytes
-    /// inside it can reach a reader. That ordering is what makes the
-    /// bounds check safe on a growing file: a reader never sees a pointer
-    /// past the length it reads.
+    /// read. A reader is opened on a finished file and the file never
+    /// changes length again, so the cache is exact.
     len: AtomicU64,
     file_number: u64,
+    /// The seal every record of this file was written under, when the file is
+    /// sealed.
+    seal: Option<BlobSeal>,
     /// The cache whose queues a `CacheOnly` read is met on, and this reader
     /// itself, so the unit a miss queues can run later from them. Both are
     /// absent until a read path that may queue publishes the reader.
@@ -110,14 +108,17 @@ impl BlobReader {
         env: &dyn Env,
         dir: &std::path::Path,
         file_number: u64,
+        keyring: Option<&Keyring>,
     ) -> io::Result<Arc<Self>> {
         let path = dir.join(super::blob_filename(file_number));
         let file = env.open_read(&path)?;
         let len = file.len()?;
+        let seal = open_seal(&*file, len, file_number, keyring)?;
         Ok(Arc::new(Self {
             file,
             len: AtomicU64::new(len),
             file_number,
+            seal,
             cache: OnceLock::new(),
             me: OnceLock::new(),
         }))
@@ -157,12 +158,11 @@ impl BlobReader {
         self.len.load(Ordering::Acquire)
     }
 
-    /// Record that the file now holds `len` bytes.
+    /// Record that the file holds `len` bytes.
     ///
-    /// Only the writer of the file the engine is appending to calls this,
-    /// after a record's bytes are durable and before the pointer that
-    /// names them can be read. A published, sealed file's length is never
-    /// restated: it cannot change.
+    /// Only the flush that finished the file calls this, once its bytes are
+    /// durable and before the reader is published: the reader is opened on the
+    /// path, which reports the length it wrote with no read.
     pub(crate) fn set_len(&self, len: u64) {
         self.len.store(len, Ordering::Release);
     }
@@ -170,78 +170,206 @@ impl BlobReader {
     /// Read the record at `offset`, which must be the record `key` names,
     /// and hand back the value's bytes.
     ///
-    /// `expected_len` is the value length the pointer recorded. The
-    /// record's own header is checked against it, so a pointer whose
-    /// length was damaged is refused before its bytes are returned. The
-    /// whole record must fit in the file, which is what bounds the buffer
-    /// it is landed in.
-    pub(crate) fn read(&self, key: &[u8], offset: u64, expected_len: u64) -> io::Result<Vec<u8>> {
-        // A queued read lands the whole record as one unit, since a retry has
-        // to find every byte it checks. A blocking read has no retry to serve,
-        // so it lands the record in this thread's buffer and copies out the
-        // value alone: one allocation per resolved value.
+    /// `expected_len` is the value length the pointer recorded. The key the
+    /// caller holds and that length give the record's exact extent, so one
+    /// read lands the whole record and the header it carries is checked
+    /// against the pointer before its value is handed back.
+    pub(crate) fn read(&self, key: &[u8], offset: u64, expected_len: u64) -> io::Result<DbSlice> {
+        let extent = self.record_extent(key.len(), expected_len, offset)?;
         if scope::current().is_some() {
-            return self.read_queued(key, offset, expected_len);
+            return self.read_queued(key, offset, expected_len, extent);
         }
-        self.check_header_available(offset)?;
-        let mut header_bytes = [0u8; RECORD_HEADER_LEN];
-        self.file.read_exact_at(offset, &mut header_bytes)?;
-        let header = BlobRecordHeader::parse(&header_bytes, offset)?;
-        let total = self.checked_total(key, offset, expected_len, &header)?;
-        with_record_scratch(|buf| {
-            // The buffer keeps its high-water length, so this fill costs the
-            // thread once rather than once per read.
-            if buf.len() < total {
-                buf.resize(total, 0);
-            }
-            let record = &mut buf[..total];
-            self.file.read_exact_at(offset, record)?;
-            let body = &record[RECORD_HEADER_LEN..];
-            header.verify(body, key, offset)?;
-            Ok(body[header.key_len as usize..].to_vec())
+        if let Some(seal) = &self.seal {
+            return self.read_sealed_blocking(seal, key, offset, expected_len, extent);
+        }
+        if self.len().saturating_sub(offset) < extent as u64 {
+            return self.report_short_file(key, offset, expected_len);
+        }
+        let record = read_exact_vec(&*self.file, offset, extent)?;
+        let header = BlobRecordHeader::parse(&record, offset)?;
+        self.check_header(&header, key, offset, expected_len)?;
+        header.verify(&record[RECORD_HEADER_LEN..], key, offset)?;
+        let value = RECORD_HEADER_LEN + key.len()..extent;
+        narrow(DbSlice::from_vec(record), value, offset)
+    }
+
+    /// Exact bytes the record at `offset` spans, from the pointer's lengths:
+    /// header, key and value, plus the frame's prefix, nonce and tag when the
+    /// file is sealed. Every sum is checked, so a damaged pointer is refused
+    /// before it can ask for the memory it names.
+    fn record_extent(&self, key_len: usize, expected_len: u64, offset: u64) -> io::Result<usize> {
+        let plain = (RECORD_HEADER_LEN as u64)
+            .checked_add(key_len as u64)
+            .and_then(|n| n.checked_add(expected_len))
+            .ok_or_else(|| {
+                corrupt(format!(
+                    "a blob pointer for a {key_len}-byte key says {expected_len} bytes at {offset} \
+                     in blob file {}, a record longer than the address space",
+                    self.file_number
+                ))
+            })?;
+        let plain = usize::try_from(plain).map_err(|_| {
+            corrupt(format!(
+                "the blob record at {offset} in blob file {} is longer than this target can read",
+                self.file_number
+            ))
+        })?;
+        if self.seal.is_none() {
+            return Ok(plain);
+        }
+        sealed::frame_len(plain).ok_or_else(|| {
+            corrupt(format!(
+                "the blob record at {offset} in blob file {} is longer than the address space",
+                self.file_number
+            ))
         })
     }
 
-    /// [`Self::read`] for a call that may queue: the header and the record are
-    /// each one unit, so the retry of this read never touches the device.
-    fn read_queued(&self, key: &[u8], offset: u64, expected_len: u64) -> io::Result<Vec<u8>> {
-        let header = self.read_header(offset)?;
-        // The whole record, header included, so the unit's outcome is
-        // everything the retry of this read checks and needs.
-        let total = self.checked_total(key, offset, expected_len, &header)?;
-        let landed = self.bytes_at(offset, total, total)?;
-        let body = &landed[RECORD_HEADER_LEN..];
-        header.verify(body, key, offset)?;
-        Ok(body[header.key_len as usize..].to_vec())
-    }
-
-    /// Bytes the record at `offset` spans, after checking it is the record the
-    /// pointer named and that it fits in its file.
-    fn checked_total(
+    /// Check a record header against the pointer that named its record: the
+    /// value length must be the pointer's, and the key length the caller's.
+    fn check_header(
         &self,
+        header: &BlobRecordHeader,
         key: &[u8],
         offset: u64,
         expected_len: u64,
-        header: &BlobRecordHeader,
-    ) -> io::Result<usize> {
+    ) -> io::Result<()> {
         if header.value_len != expected_len {
             return Err(corrupt(format!(
-                "blob pointer for {key:?} says {} bytes but the record at {} in blob file {} \
-                 holds {}",
-                expected_len, offset, self.file_number, header.value_len
+                "a blob pointer says {} bytes but the record at {offset} in blob file {} holds {}",
+                expected_len, self.file_number, header.value_len
             )));
         }
         if header.key_len as usize != key.len() {
             return Err(corrupt(format!(
                 "blob record at {offset} in blob file {} holds a {}-byte key but was read for \
-                 the {}-byte key {key:?}",
+                 the {}-byte key",
                 self.file_number,
                 header.key_len,
                 key.len()
             )));
         }
-        let end = header.end(offset, self.len().saturating_sub(offset))?;
-        Ok(usize::try_from(end - offset).unwrap_or(usize::MAX))
+        Ok(())
+    }
+
+    /// Why a file that ends before the record `offset` names is refused.
+    fn short_file(&self, offset: u64, extent: usize) -> io::Error {
+        let available = self.len().saturating_sub(offset);
+        corrupt(format!(
+            "blob record at {offset} needs {extent} bytes but blob file {} has {available} bytes \
+             left",
+            self.file_number
+        ))
+    }
+
+    /// Refuse a read the file is too short to serve, after checking the
+    /// header it does hold, so a damaged pointer length is reported as that
+    /// rather than as a short file.
+    fn report_short_file(&self, key: &[u8], offset: u64, expected_len: u64) -> io::Result<DbSlice> {
+        let extent = self.record_extent(key.len(), expected_len, offset)?;
+        self.check_header_available(offset)?;
+        let mut bytes = [0u8; RECORD_HEADER_LEN];
+        self.file.read_exact_at(offset, &mut bytes)?;
+        let header = BlobRecordHeader::parse(&bytes, offset)?;
+        self.check_header(&header, key, offset, expected_len)?;
+        header.end(offset, self.len().saturating_sub(offset))?;
+        Err(self.short_file(offset, extent))
+    }
+
+    /// A sealed file's record at `offset`, landed in one buffer.
+    fn read_sealed_blocking(
+        &self,
+        seal: &BlobSeal,
+        key: &[u8],
+        offset: u64,
+        expected_len: u64,
+        extent: usize,
+    ) -> io::Result<DbSlice> {
+        self.check_prefix_available(offset)?;
+        if self.len().saturating_sub(offset) < extent as u64 {
+            return Err(self.short_file(offset, extent));
+        }
+        let mut frame = read_exact_vec(&*self.file, offset, extent)?;
+        let value = self.open_frame(seal, &mut frame, key, offset, expected_len)?;
+        narrow(DbSlice::from_vec(frame), value, offset)
+    }
+
+    /// [`Self::read`] for a call that may queue: the whole record is one unit,
+    /// sized from the pointer, so a miss waits once.
+    fn read_queued(
+        &self,
+        key: &[u8],
+        offset: u64,
+        expected_len: u64,
+        extent: usize,
+    ) -> io::Result<DbSlice> {
+        let available = self.len().saturating_sub(offset);
+        if let Some(seal) = &self.seal {
+            self.check_prefix_available(offset)?;
+            if available < extent as u64 {
+                return Err(self.short_file(offset, extent));
+            }
+            let landed = self.bytes_at(offset, extent)?;
+            // The frame opens in place, and the landed bytes are shared, so
+            // the one record read is sealed into a buffer of its own.
+            let mut frame = landed.to_vec();
+            let value = self.open_frame(seal, &mut frame, key, offset, expected_len)?;
+            return narrow(DbSlice::from_vec(frame), value, offset);
+        }
+        if available < extent as u64 {
+            return Err(self.short_file(offset, extent));
+        }
+        let landed = self.bytes_at(offset, extent)?;
+        let header = BlobRecordHeader::parse(&landed, offset)?;
+        self.check_header(&header, key, offset, expected_len)?;
+        header.verify(&landed[RECORD_HEADER_LEN..], key, offset)?;
+        let value = RECORD_HEADER_LEN + key.len()..extent;
+        narrow(DbSlice::from_arc_bytes(landed), value, offset)
+    }
+
+    /// Open the frame at `offset` in place and check the plaintext it holds is
+    /// the record `key` names, handing back where the value sits in `frame`.
+    fn open_frame(
+        &self,
+        seal: &BlobSeal,
+        frame: &mut [u8],
+        key: &[u8],
+        offset: u64,
+        expected_len: u64,
+    ) -> io::Result<Range<usize>> {
+        // The frame is exactly as long as the pointer's lengths say, so the
+        // prefix has to declare the plaintext those lengths do too.
+        let ext = sealed::frame_extent(
+            &frame[..FRAME_PREFIX_LEN],
+            offset,
+            self.file_number,
+            self.len().saturating_sub(offset),
+        )?;
+        if ext.total != frame.len() {
+            return Err(corrupt(format!(
+                "blob record at offset {offset} in blob file {} describes {} bytes but its frame \
+                 holds {}",
+                self.file_number,
+                ext.total,
+                frame.len()
+            )));
+        }
+        let plain = open_sealed(seal, frame, offset, ext, self.file_number)?;
+        let value = verify_plain(&frame[plain.clone()], key, offset, expected_len)?;
+        Ok(plain.start + value.start..plain.start + value.end)
+    }
+
+    /// Refuse an offset with fewer than a frame prefix's bytes left.
+    fn check_prefix_available(&self, offset: u64) -> io::Result<()> {
+        let available = self.len().saturating_sub(offset);
+        if available < FRAME_PREFIX_LEN as u64 {
+            return Err(corrupt(format!(
+                "blob record at {offset} needs {FRAME_PREFIX_LEN} prefix bytes but blob file {} \
+                 has {available} bytes left",
+                self.file_number
+            )));
+        }
+        Ok(())
     }
 
     /// Length of the value the record at `offset` holds, without reading
@@ -250,7 +378,40 @@ impl BlobReader {
     /// This is what a length-only read pays: one 16-byte read, no
     /// allocation for the value.
     pub(crate) fn value_len_at(&self, offset: u64) -> io::Result<u64> {
+        if let Some(seal) = &self.seal {
+            // One frame is the unit of authentication, so the length is read
+            // from the opened record rather than from bytes no tag covers.
+            let record = self.open_sealed_at(seal, offset)?;
+            return Ok(BlobRecordHeader::parse(&record, offset)?.value_len);
+        }
         Ok(self.read_header(offset)?.value_len)
+    }
+
+    /// The plaintext record at `offset` in a sealed file, opened and returned.
+    fn open_sealed_at(&self, seal: &BlobSeal, offset: u64) -> io::Result<Vec<u8>> {
+        let ext = self.sealed_extent_at(offset)?;
+        let mut frame = vec![0u8; ext.total];
+        self.file.read_exact_at(offset, &mut frame)?;
+        let plain = open_sealed(seal, &mut frame, offset, ext, self.file_number)?;
+        Ok(frame[plain].to_vec())
+    }
+
+    /// What the frame prefix at `offset` in a sealed file declares.
+    fn sealed_extent_at(&self, offset: u64) -> io::Result<sealed::FrameExtent> {
+        self.check_prefix_available(offset)?;
+        let prefix = if scope::current().is_none() {
+            let mut bytes = [0u8; FRAME_PREFIX_LEN];
+            self.file.read_exact_at(offset, &mut bytes)?;
+            bytes.to_vec()
+        } else {
+            self.bytes_at(offset, FRAME_PREFIX_LEN)?.to_vec()
+        };
+        sealed::frame_extent(
+            &prefix,
+            offset,
+            self.file_number,
+            self.len().saturating_sub(offset),
+        )
     }
 
     fn read_header(&self, offset: u64) -> io::Result<BlobRecordHeader> {
@@ -264,7 +425,7 @@ impl BlobReader {
             self.file.read_exact_at(offset, &mut header_bytes)?;
             return BlobRecordHeader::parse(&header_bytes, offset);
         }
-        let buf = self.bytes_at(offset, RECORD_HEADER_LEN, HEADER_ONLY)?;
+        let buf = self.bytes_at(offset, RECORD_HEADER_LEN)?;
         BlobRecordHeader::parse(&buf, offset)
     }
 
@@ -287,10 +448,10 @@ impl BlobReader {
     /// table block's, queued on the caller's queue as a unit, and the call is
     /// handed the `WouldBlock` that records it. The retry runs this again and
     /// finds what landed for its queue, keyed by this file's number and
-    /// `offset`, so the device is read once. `guard` keeps a header read and
-    /// a whole-record read of one offset apart, since they land different
-    /// lengths under the same offset.
-    fn bytes_at(&self, offset: u64, len: usize, guard: usize) -> io::Result<Arc<[u8]>> {
+    /// `offset`, so the device is read once. The guard is the length read, so
+    /// a header read and a whole-record read of one offset don't share a unit,
+    /// and neither shares one with a block read, whose guard is `None`.
+    fn bytes_at(&self, offset: u64, len: usize) -> io::Result<Arc<[u8]>> {
         let Some(queue) = scope::current() else {
             return self.fill(offset, len);
         };
@@ -298,7 +459,7 @@ impl BlobReader {
         let key = UnitKey {
             file_id: self.file_number,
             offset,
-            guard: Some(guard),
+            guard: Some(len),
         };
         cache
             .io()
@@ -329,6 +490,24 @@ impl BlobReader {
     {
         let mut offset = 0u64;
         let len = self.len();
+        if let Some(seal) = &self.seal {
+            while offset < len {
+                let record = self.open_sealed_at(seal, offset)?;
+                let header = BlobRecordHeader::parse(&record, offset)?;
+                let end = header.end(offset, record.len() as u64)?;
+                if end != offset + record.len() as u64 {
+                    return Err(corrupt(format!(
+                        "blob record at offset {offset} in blob file {} does not end where its \
+                         frame does",
+                        self.file_number
+                    )));
+                }
+                let key = &record[RECORD_HEADER_LEN..RECORD_HEADER_LEN + header.key_len as usize];
+                visit(key, offset, header.value_len);
+                offset = end;
+            }
+            return Ok(());
+        }
         while offset < len {
             let header = self.read_header(offset)?;
             // The record's extent is checked before its key is read or
@@ -346,6 +525,73 @@ impl BlobReader {
         }
         Ok(())
     }
+}
+
+/// Narrow `record` to the value's range, refusing a record too short to hold
+/// the value its lengths named.
+fn narrow(record: DbSlice, value: Range<usize>, offset: u64) -> io::Result<DbSlice> {
+    let len = record.len();
+    record.try_subslice(value).ok_or_else(|| {
+        corrupt(format!(
+            "the blob record at {offset} landed {len} bytes, too short for the value it names"
+        ))
+    })
+}
+
+/// Decrypt the sealed frame `frame`, read at `offset`, in place and hand back
+/// where its plaintext record sits.
+fn open_sealed(
+    seal: &BlobSeal,
+    frame: &mut [u8],
+    offset: u64,
+    ext: sealed::FrameExtent,
+    file_number: u64,
+) -> io::Result<std::ops::Range<usize>> {
+    let (_, rest) = frame.split_at_mut(FRAME_PREFIX_LEN);
+    let range = seal.open_frame(offset, rest, file_number)?;
+    if range.len() as u64 != ext.plain_len {
+        return Err(corrupt(format!(
+            "blob record at offset {offset} in blob file {file_number} opened to {} bytes, not \
+             the {} its prefix declares",
+            range.len(),
+            ext.plain_len
+        )));
+    }
+    Ok(FRAME_PREFIX_LEN + range.start..FRAME_PREFIX_LEN + range.end)
+}
+
+/// Check the plaintext record at `offset` is the record `key` names and holds
+/// `expected_len` value bytes, and hand back the value's slice.
+fn verify_plain(
+    record: &[u8],
+    key: &[u8],
+    offset: u64,
+    expected_len: u64,
+) -> io::Result<Range<usize>> {
+    let header = BlobRecordHeader::parse(record, offset)?;
+    if header.value_len != expected_len {
+        return Err(corrupt(format!(
+            "a blob pointer says {expected_len} bytes but the record at {offset} holds {}",
+            header.value_len
+        )));
+    }
+    if header.key_len as usize != key.len() {
+        return Err(corrupt(format!(
+            "blob record at {offset} holds a {}-byte key but was read for the {}-byte key",
+            header.key_len,
+            key.len()
+        )));
+    }
+    let end = header.end(offset, record.len() as u64)?;
+    if end != offset + record.len() as u64 {
+        return Err(corrupt(format!(
+            "blob record at offset {offset} describes {} bytes but its frame holds {}",
+            end - offset,
+            record.len()
+        )));
+    }
+    header.verify(&record[RECORD_HEADER_LEN..], key, offset)?;
+    Ok(RECORD_HEADER_LEN + header.key_len as usize..record.len())
 }
 
 /// The writer's own framing, so a test writes the bytes the reader checks.
@@ -380,9 +626,9 @@ mod tests {
         let dir = std::path::Path::new("/blob");
         env.create_dir_all(dir).unwrap();
         write_file(&env, dir, 3, &[(b"a", b"alpha"), (b"b", b"beta")]);
-        let reader = BlobReader::open_in(&env, dir, 3).unwrap();
+        let reader = BlobReader::open_in(&env, dir, 3, None).unwrap();
         let offset_b = 16 + 1 + 5;
-        assert_eq!(reader.read(b"b", offset_b, 4).unwrap(), b"beta");
+        assert_eq!(reader.read(b"b", offset_b, 4).unwrap().as_slice(), b"beta");
         assert_eq!(reader.value_len_at(offset_b).unwrap(), 4);
     }
 
@@ -392,7 +638,7 @@ mod tests {
         let dir = std::path::Path::new("/blob");
         env.create_dir_all(dir).unwrap();
         write_file(&env, dir, 4, &[(b"a", b"alpha")]);
-        let reader = BlobReader::open_in(&env, dir, 4).unwrap();
+        let reader = BlobReader::open_in(&env, dir, 4, None).unwrap();
         let err = reader.read(b"a", 8192, 5).unwrap_err();
         assert!(err.to_string().contains("bytes left"), "{err}");
     }
@@ -403,9 +649,20 @@ mod tests {
         let dir = std::path::Path::new("/blob");
         env.create_dir_all(dir).unwrap();
         write_file(&env, dir, 5, &[(b"a", b"alpha")]);
-        let reader = BlobReader::open_in(&env, dir, 5).unwrap();
+        let reader = BlobReader::open_in(&env, dir, 5, None).unwrap();
         let err = reader.read(b"a", 0, 6).unwrap_err();
         assert!(err.to_string().contains("holds 5"), "{err}");
+    }
+
+    #[test]
+    fn a_pointer_length_that_overflows_the_record_is_corruption() {
+        let env = MemEnv::new();
+        let dir = std::path::Path::new("/blob");
+        env.create_dir_all(dir).unwrap();
+        write_file(&env, dir, 9, &[(b"a", b"alpha")]);
+        let reader = BlobReader::open_in(&env, dir, 9, None).unwrap();
+        let err = reader.read(b"a", 0, u64::MAX).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
     }
 
     #[test]
@@ -419,7 +676,7 @@ mod tests {
             6,
             &[(b"a", b"1"), (b"bb", b"22"), (b"ccc", b"333")],
         );
-        let reader = BlobReader::open_in(&env, dir, 6).unwrap();
+        let reader = BlobReader::open_in(&env, dir, 6, None).unwrap();
         let mut seen = Vec::new();
         reader
             .walk(|key, offset, len| seen.push((key.to_vec(), offset, len)))
@@ -451,7 +708,7 @@ mod tests {
         file.write_all(&buf).unwrap();
         file.sync_all().unwrap();
 
-        let reader = BlobReader::open_in(&env, dir, 8).unwrap();
+        let reader = BlobReader::open_in(&env, dir, 8, None).unwrap();
         let mut walked = 0;
         let err = reader
             .walk(|_, _, _| walked += 1)
@@ -469,7 +726,7 @@ mod tests {
         let dir = std::path::Path::new("/blob");
         env.create_dir_all(dir).unwrap();
         write_file(&env, dir, 7, &[]);
-        let reader = BlobReader::open_in(&env, dir, 7).unwrap();
+        let reader = BlobReader::open_in(&env, dir, 7, None).unwrap();
         let mut count = 0;
         reader.walk(|_, _, _| count += 1).unwrap();
         assert_eq!(count, 0);

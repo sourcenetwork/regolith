@@ -141,26 +141,44 @@ const SEPARATED_BYTES: usize = 16 * MIB;
 
 struct SeparatedResult {
     kib: usize,
+    separated: bool,
+    write_secs: f64,
+    compact_secs: f64,
     keys: usize,
     len: usize,
     get_hit_secs: Vec<f64>,
     get_miss_secs: Vec<f64>,
+    multi_get_secs: Vec<f64>,
     scan_secs: Vec<f64>,
+    key_scan_secs: Vec<f64>,
 }
+
+/// Keys one batched read asks for.
+const BATCH: usize = 16;
+/// Lookups of a missing key one sample times.
+const MISSES: usize = 1024;
 
 impl SeparatedResult {
     fn json(&mut self) -> String {
         let hit = common::median(&mut self.get_hit_secs);
         let miss = common::median(&mut self.get_miss_secs);
+        let multi_get = common::median(&mut self.multi_get_secs);
+        let key_scan = common::median(&mut self.key_scan_secs);
         let scan: f64 = self.scan_secs.iter().sum();
         let scan_bytes = (self.keys * self.len * self.scan_secs.len()) as f64;
         format!(
-            "{{\"value_kib\":{},\"keys\":{},\"get_hit_samples\":{},\
+            "{{\"value_kib\":{},\"separated\":{},\"keys\":{},\
+             \"write_secs\":{:.4},\"compact_secs\":{:.4},\
+             \"multi_get_{BATCH}_median_secs\":{multi_get:.9},\
+             \"key_scan_median_secs\":{key_scan:.9},\"get_hit_samples\":{},\
              \"get_hit_median_secs\":{hit:.9},\"get_hit_mib_per_s\":{:.1},\
              \"get_miss_samples\":{},\"get_miss_median_secs\":{miss:.9},\
              \"scan_secs\":{scan:.4},\"scan_mib_per_s\":{:.1}}}",
             self.kib,
+            self.separated,
             self.keys,
+            self.write_secs,
+            self.compact_secs,
             self.get_hit_secs.len(),
             self.len as f64 / MIB as f64 / hit,
             self.get_miss_secs.len(),
@@ -169,25 +187,31 @@ impl SeparatedResult {
     }
 }
 
-/// Fill, compact, then read back: every value of `kib` KiB is separated, so
-/// each point read and each scan step reads from a blob file.
-fn run_separated(kib: usize, reps: usize) -> SeparatedResult {
+/// Fill, compact, then read back values of `kib` KiB, every one of them in a
+/// blob file when `separated`, and in the tables otherwise.
+fn run_separated(kib: usize, reps: usize, separated: bool) -> SeparatedResult {
     let len = kib * 1024;
     let keys = (SEPARATED_BYTES / len).max(8);
     let opts = common::default_opts()
-        .value_separation(true)
+        .value_separation(separated)
         .value_separation_threshold(len);
     let (_tmp, db) = common::open(&format!("separated-{kib}kib"), opts);
     let mut rng = common::Rng::new(0x5E9A_0000 ^ kib as u64);
     let value = common::rand_value(&mut rng, len);
     let keys: Vec<Vec<u8>> = (0..keys as u64).map(common::key).collect();
+    let started = Instant::now();
     for key in &keys {
         db.put(key, &value)
             .unwrap_or_else(|e| panic!("put {kib} KiB separated value: {e}"));
     }
+    db.flush()
+        .unwrap_or_else(|e| panic!("flush {kib} KiB separated values: {e}"));
+    let write_secs = secs(started);
+    let started = Instant::now();
     db.compact_range(None, None)
         .wait()
         .unwrap_or_else(|e| panic!("compact {kib} KiB separated values: {e}"));
+    let compact_secs = secs(started);
     // One full pass first, so the pointer blocks are cached and what is timed
     // is the blob read alone.
     for key in &keys {
@@ -202,8 +226,10 @@ fn run_separated(kib: usize, reps: usize) -> SeparatedResult {
 
     let missing = common::key(u64::MAX);
     let mut get_hit_secs = Vec::with_capacity(reps * keys.len());
-    let mut get_miss_secs = Vec::with_capacity(reps * keys.len());
+    let mut get_miss_secs = Vec::with_capacity(reps);
+    let mut multi_get_secs = Vec::new();
     let mut scan_secs = Vec::with_capacity(reps);
+    let mut key_scan_secs = Vec::with_capacity(reps);
     for _ in 0..reps {
         for key in &keys {
             let started = Instant::now();
@@ -213,14 +239,42 @@ fn run_separated(kib: usize, reps: usize) -> SeparatedResult {
             get_hit_secs.push(secs(started));
             assert!(got.is_some_and(|v| v.len() == len), "a get missed");
         }
-        for _ in 0..keys.len() {
-            let started = Instant::now();
+        // Timed together: one miss can be shorter than a tick of the clock.
+        let started = Instant::now();
+        for _ in 0..MISSES {
             let got = db
                 .get(&missing)
                 .unwrap_or_else(|e| panic!("miss {kib} KiB separated value: {e}"));
-            get_miss_secs.push(secs(started));
             assert!(got.is_none(), "a key nothing wrote was found");
         }
+        get_miss_secs.push(secs(started) / MISSES as f64);
+        for batch in keys.chunks_exact(BATCH.min(keys.len())) {
+            // Against the order the values were written in.
+            let asked: Vec<&[u8]> = batch.iter().rev().map(Vec::as_slice).collect();
+            let started = Instant::now();
+            let got = db
+                .multi_get(&asked)
+                .unwrap_or_else(|e| panic!("multi_get {kib} KiB values: {e}"));
+            multi_get_secs.push(secs(started));
+            assert!(
+                got.iter()
+                    .all(|v| v.as_ref().is_some_and(|v| v.len() == len)),
+                "a batched read missed"
+            );
+        }
+        let started = Instant::now();
+        let mut it = db.iter();
+        it.seek_to_first();
+        let mut listed = 0usize;
+        while it.valid() {
+            assert!(it.key().is_some(), "a scan step has no key");
+            listed += 1;
+            it.next();
+        }
+        it.status()
+            .unwrap_or_else(|e| panic!("scan the keys of {kib} KiB values: {e}"));
+        key_scan_secs.push(secs(started));
+        assert_eq!(listed, keys.len(), "the key scan skipped a key");
         let started = Instant::now();
         let mut it = db.iter();
         it.seek_to_first();
@@ -241,11 +295,16 @@ fn run_separated(kib: usize, reps: usize) -> SeparatedResult {
 
     SeparatedResult {
         kib,
+        separated,
+        write_secs,
+        compact_secs,
         keys: keys.len(),
         len,
         get_hit_secs,
         get_miss_secs,
+        multi_get_secs,
         scan_secs,
+        key_scan_secs,
     }
 }
 
@@ -261,26 +320,40 @@ fn main() {
 
     println!("large_value bench: default max_value_size is 64 MiB, the sweep runs up to it");
     let mut sizes = Vec::with_capacity(SIZES_MIB.len());
+    // The separated sweep alone, for comparing it with the inline one.
+    let only_separated = std::env::args().any(|a| a == "--separated");
     for mib in SIZES_MIB {
+        if only_separated {
+            break;
+        }
         let mut result = run_size(mib, reps, common::default_opts());
         sizes.push(report(&mut result));
     }
 
-    let mut separated = Vec::with_capacity(SEPARATED_KIB.len());
-    for kib in SEPARATED_KIB {
-        let mut result = run_separated(kib, reps);
+    let mut separated = Vec::with_capacity(2 * SEPARATED_KIB.len());
+    for (kib, apart) in SEPARATED_KIB
+        .into_iter()
+        .flat_map(|kib| [(kib, false), (kib, true)])
+    {
+        let mut result = run_separated(kib, reps, apart);
         let hit = common::median(&mut result.get_hit_secs);
         let miss = common::median(&mut result.get_miss_secs);
         let scan: f64 = result.scan_secs.iter().sum();
         let steps = (result.keys * result.scan_secs.len()) as f64;
         println!(
-            "{:>5} KiB separated  {} keys  get {:.3} us ({:.1} MiB/s)  miss {:.3} us  \
-             scan {:.3} us/key ({:.1} MiB/s)",
+            "{:>5} KiB {}  {} keys  write {:.1} ms  compact {:.1} ms  \
+             get {:.3} us ({:.1} MiB/s)  miss {:.3} us  multi_get({BATCH}) {:.3} us  \
+             key scan {:.3} us/key  scan {:.3} us/key ({:.1} MiB/s)",
             result.kib,
+            if apart { "separated" } else { "inline   " },
             result.keys,
+            result.write_secs * 1e3,
+            result.compact_secs * 1e3,
             hit * 1e6,
             result.len as f64 / MIB as f64 / hit,
             miss * 1e6,
+            common::median(&mut result.multi_get_secs) * 1e6,
+            common::median(&mut result.key_scan_secs) / result.keys as f64 * 1e6,
             scan / steps * 1e6,
             (steps * result.len as f64) / MIB as f64 / scan
         );

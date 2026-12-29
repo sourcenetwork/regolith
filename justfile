@@ -830,6 +830,8 @@ tla:
     check MC_BackupSeal_Red_OverDatabase               RED FaithfulRestore
     check MC_BackupSeal_Red_CheckAfterCopy             RED RefusalWritesNothing
     check MC_BackupSeal_Red_FooterUnchecked            RED RestoredOpens
+    check MC_BackupSeal_Red_BlobKeyUnchecked           RED RestoredOpens
+    check MC_BackupSeal_Red_GcSkipsBlobs               RED ListedRestores
     check MC_BackupSeal_Red_GcSkipsSealed              RED ListedRestores
     check MC_BackupSeal_Red_GcSkipsUnreadable          RED ListedRestores
     check MC_BackupSeal_Red_SyncOnlyRemoved            RED ListedRestores
@@ -1651,6 +1653,22 @@ tla:
     check MC_ValueSeparation_Red_RewriteDropsBlobFiles RED RewriteKeepsFiles
     check MC_ValueSeparation_Red_ReadShadowedVersion   RED ReverseReturnsNewest
     check MC_ValueSeparation_Red_CacheOnlyReadsDevice  RED CacheOnlyReadsNothing
+    check MC_ValueSeparation_Red_ReadHiddenValue       RED HiddenNeverRead
+    # A blob file goes once no table of the new version points into it: the
+    # collector's id set is collected from every table of the new version
+    # (VersionSet::apply, src/engine/manifest.rs), the RemoveBlobFile record
+    # joins the same batch as the edit that dropped the last pointer, and the
+    # file is unlinked only after the batch is synced; the unlink goes through
+    # the environment, which renames it aside to a grave while a version or a
+    # reader still holds a handle (OpenFileLimit::retire_path,
+    # src/env/open_file_limit/mod.rs), so a pinned reader keeps reading the
+    # bytes. The three RED rows plant: an unlink before the sync, a missing
+    # no-table-points-into-it check, and a direct unlink with no grave.
+    spec=BlobReclaim
+    check MC_BlobReclaim_Green                         GREEN
+    check MC_BlobReclaim_Red_UnlinkBeforeDurable       RED ReplayNamesOnDisk
+    check MC_BlobReclaim_Red_NoPointedCheck            RED VersionNamesPointed
+    check MC_BlobReclaim_Red_UnlinkDirect              RED PinnedVersionReads
     wait
     rm -rf ./*_TTrace_*.tla ./*_TTrace_*.bin
     cat "$results"/*.out

@@ -314,7 +314,10 @@ impl Flusher {
             return Ok(true);
         }
 
-        let file_id = self.versions.take_file_id()?;
+        // The first blob file's number comes with the table's, so the common
+        // flush writes one number record.
+        let separates = self.options.value_separation;
+        let file_id = self.versions.take_file_ids(1 + u64::from(separates))?;
 
         let sst_path = self.sst_dir.join(sst_filename(file_id));
         // Until the edit below is offered to the manifest, nothing else
@@ -346,12 +349,14 @@ impl Flusher {
 
         // Off means no blob state is touched at all: no directory is
         // created, no file is opened and no option is read again.
-        let mut separation = self.options.value_separation.then(|| {
+        let mut separation = separates.then(|| {
             Separation::new(
                 Arc::clone(&self.env),
                 blob_dir_for(&self.sst_dir),
                 self.options.value_separation_threshold,
                 self.options.blob_file_size,
+                self.options.keyring.clone(),
+                file_id + 1,
             )
         });
 
@@ -364,9 +369,7 @@ impl Flusher {
             memtable.try_for_each_entry(|internal_key, value| match separation.as_mut() {
                 Some(sep) if sep.separates(internal_key.last(), value) => {
                     let (user_key, seq, _) = decode_internal_key(internal_key);
-                    let pointer = sep.append(user_key, value, &mut pending, || {
-                        self.versions.take_file_id()
-                    })?;
+                    let pointer = sep.append(user_key, value, &mut pending, &self.versions)?;
                     debug_assert!(
                         matches!(
                             BlobPointer::decode(&pointer),
@@ -421,13 +424,18 @@ impl Flusher {
         };
 
         let file_size = self.env.metadata(&sst_path)?.len;
+        let blob_bytes: u64 = blobs.iter().map(|blob| blob.len()).sum();
+        let bytes_written = file_size + blob_bytes;
         let num_entries = summary.num_entries;
 
         // Throttle background I/O so bursts of flush writes don't
         // starve foreground traffic: on a worker only, never on a
         // caller's call. Rate-limiting is opt-in via
         // `Options::rate_limiter`; a `None` limiter is a no-op.
-        crate::rate_limiter::throttle_background(self.options.rate_limiter.as_ref(), file_size)?;
+        crate::rate_limiter::throttle_background(
+            self.options.rate_limiter.as_ref(),
+            bytes_written,
+        )?;
 
         let reader = Arc::new(SsTableReader::open_with(
             &self.env,
@@ -445,7 +453,7 @@ impl Flusher {
                 num_entries,
                 global_seq: None,
                 deletions: Some(summary.deletions),
-                // The option the flush separated under is the flag its readers need.
+                blob_files: summary.blob_files,
             },
             reader,
             summary.newest_seq,
@@ -496,7 +504,7 @@ impl Flusher {
         // already see the updated tickers.
         if let Some(s) = self.options.statistics.as_deref() {
             s.add(crate::statistics::Ticker::FlushCount, 1);
-            s.add(crate::statistics::Ticker::FlushBytesWritten, file_size);
+            s.add(crate::statistics::Ticker::FlushBytesWritten, bytes_written);
             if s.timed()
                 && let Some(micros) = crate::env::elapsed_micros(&*self.env, flush_start)
             {
@@ -540,6 +548,7 @@ impl Flusher {
                 file_id,
                 file_path: sst_path.clone(),
                 file_size,
+                blob_bytes,
                 num_entries,
                 smallest_key: smallest,
                 largest_key: largest,
@@ -596,7 +605,7 @@ mod window_tests;
 
 #[cfg(test)]
 #[path = "flush_separation_tests.rs"]
-mod separation_tests;
+pub(crate) mod separation_tests;
 
 #[cfg(test)]
 #[path = "flush_separation_sync_tests.rs"]

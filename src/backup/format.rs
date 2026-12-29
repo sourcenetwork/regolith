@@ -17,10 +17,11 @@
 //! ```
 //!
 //! Version 2 is version 3 without the ingest sequence, and still reads.
-//! Versions 3 and 4 recorded no blob file, so a backup of a database with
+//! Versions 2, 3 and 4 recorded no blob file, so a backup of a database with
 //! value separation could not be restored from one: `blob count` is absent
-//! there and reads as zero. **Version 5** is the plaintext version that adds
-//! them, and 3 still reads.
+//! there and reads as zero. **Version 5** is the plaintext version that
+//! records the blob files a backup holds and, per table, which of them its
+//! pointers name; 2 and 3 still read.
 //!
 //! **Version 4** is written for a database encrypted at rest. It keeps in
 //! plaintext only the listing, which `shared/` shows anyway (each shared
@@ -41,8 +42,8 @@
 //! A blob file's number is sealed with the tables' keys, because a pointer
 //! names its file by number; only its content id and size are clear, so a
 //! collection can strike it without a key. **Version 6** is the sealed
-//! version that adds blob files; 4 still reads, and its listing held no
-//! blob count.
+//! version that records blob files beside the tables' keys; 4 still reads,
+//! and its listing held no blob count.
 //!
 //! Listing, deleting and purging backups read only the listing, so they
 //! need no key and count every backup's shared objects, sealed or not. The
@@ -84,6 +85,11 @@ pub(super) struct BackupFileEntry {
     /// and for every table of a version 2 or 3 backup, which never
     /// recorded it.
     pub(super) seal_key: Option<KeyId>,
+    /// The blob files the table's separated values point into. The restored
+    /// manifest records them against the table, so the restored version
+    /// names the files its pointers land in; empty for every table of an
+    /// older backup, which never recorded them.
+    pub(super) blob_files: Vec<u64>,
 }
 
 /// One blob file a backup captured: the separated values its tables point at
@@ -138,8 +144,8 @@ pub(super) const MAGIC: [u8; 8] = *b"REGOMBKP";
 
 /// The version written for a database without a key provider. Version 3
 /// adds each table's ingest sequence, 0 for none, to version 2; version 5
-/// adds the blob files the tables point into, which version 3 never
-/// recorded and so never held.
+/// adds the blob files the backup holds and, per table, the blob files that
+/// table's pointers name, which a restore needs to name them at all.
 pub(super) const VERSION_PLAIN: u32 = 5;
 
 /// The version written for a database encrypted at rest.
@@ -148,9 +154,8 @@ pub(super) const VERSION_SEALED: u32 = 6;
 /// The sealed version before blob files were recorded.
 const VERSION_SEALED_WITHOUT_BLOBS: u32 = 4;
 
-/// Whether version `version`'s metadata is sealed. Only two versions were
-/// ever sealed, 4 and 6; the plaintext line ran 2, 3 and then 5 beside
-/// them, so every other version this build reads is plaintext.
+/// Whether version `version`'s metadata is sealed: plain line 2, 3, 5;
+/// sealed line 4, 6.
 fn is_sealed(version: u32) -> bool {
     version == VERSION_SEALED || version == VERSION_SEALED_WITHOUT_BLOBS
 }
@@ -232,6 +237,10 @@ fn encode_plain(m: &BackupManifest, out: &mut Vec<u8>) -> io::Result<()> {
         put_var_bytes(out, &f.smallest_key)?;
         put_var_bytes(out, &f.largest_key)?;
         out.extend_from_slice(&f.global_seq.unwrap_or(0).to_le_bytes());
+        out.extend_from_slice(&count_field(f.blob_files.len())?.to_le_bytes());
+        for number in &f.blob_files {
+            out.extend_from_slice(&number.to_le_bytes());
+        }
     }
     out.extend_from_slice(&count_field(m.blob_files.len())?.to_le_bytes());
     for b in &m.blob_files {
@@ -275,6 +284,12 @@ fn encode_sealed(
         contents.extend_from_slice(&f.seal_key.map_or(0, |k| k.0).to_le_bytes());
         put_var_bytes(&mut contents, &f.smallest_key)?;
         put_var_bytes(&mut contents, &f.largest_key)?;
+        // The table's own files, sealed with its keys: a pointer in the
+        // table names them by number, so the restored manifest must.
+        contents.extend_from_slice(&count_field(f.blob_files.len())?.to_le_bytes());
+        for number in &f.blob_files {
+            contents.extend_from_slice(&number.to_le_bytes());
+        }
     }
     // The numbers are what a pointer names, so they are sealed with the keys.
     contents.extend_from_slice(&count_field(m.blob_files.len())?.to_le_bytes());
@@ -350,6 +365,16 @@ pub(super) fn decode(
         };
         let smallest_key = read_var_bytes(contents, &mut q)?;
         let largest_key = read_var_bytes(contents, &mut q)?;
+        let blob_files = if version > VERSION_LAST_WITHOUT_BLOBS {
+            let count = read_u32(contents, &mut q)? as usize;
+            let mut blob_files = Vec::with_capacity(count.min(1024));
+            for _ in 0..count {
+                blob_files.push(read_u64(contents, &mut q)?);
+            }
+            blob_files
+        } else {
+            Vec::new()
+        };
         files.push(BackupFileEntry {
             level,
             file_id,
@@ -360,6 +385,7 @@ pub(super) fn decode(
             num_entries,
             global_seq,
             seal_key,
+            blob_files,
         });
     }
     // The blob numbers, one per listed blob, sealed beside the tables they
@@ -500,6 +526,16 @@ fn decode_plain(body: &[u8], version: u32) -> io::Result<BackupManifest> {
             VERSION_OLDEST => None,
             _ => Some(read_u64(body, &mut p)?).filter(|&seq| seq != 0),
         };
+        let blob_files = if version > VERSION_LAST_WITHOUT_BLOBS {
+            let blob_count = read_u32(body, &mut p)? as usize;
+            let mut blob_files = Vec::with_capacity(blob_count.min(1024));
+            for _ in 0..blob_count {
+                blob_files.push(read_u64(body, &mut p)?);
+            }
+            blob_files
+        } else {
+            Vec::new()
+        };
         files.push(BackupFileEntry {
             level,
             file_id,
@@ -510,6 +546,7 @@ fn decode_plain(body: &[u8], version: u32) -> io::Result<BackupManifest> {
             num_entries,
             global_seq,
             seal_key: None,
+            blob_files,
         });
     }
     let blobs = blob_count(body, &mut p, version, BLOB_PLAIN_ENTRY_LEN)? as usize;

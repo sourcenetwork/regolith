@@ -365,6 +365,7 @@ fn a_listing_whose_sizes_overflow_is_reported_not_summed() {
         num_entries: 1,
         global_seq: None,
         seal_key: None,
+        blob_files: Vec::new(),
     };
     let manifest = BackupManifest {
         created_at_unix: 1,
