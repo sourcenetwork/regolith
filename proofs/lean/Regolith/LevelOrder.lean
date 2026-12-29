@@ -50,6 +50,8 @@ for good (`debt_alone_sticks`).
    into it may start than when the last one started, by what that one brought.
 3. `wait_bounded`: a pass held back waits only until the level below has
    handed on twice what the last pass brought it, whatever else it holds.
+   `wait_ends_with_debt` is the same for a debt of any size: the wait ends once
+   the level has handed on what it owes.
 4. `some_level_runs`: when some level has something to do, some level that
    has may take a pass: the rule never blocks all of them. For any number of
    levels.
@@ -68,6 +70,23 @@ for good (`debt_alone_sticks`).
   of its install. That the two are not one step is the model's to check
   (`Pay`, `Finish`).
 * `L` is twice the level's target, `Debts::holds_back`'s threshold.
+
+Two ways a level's debt can grow in the engine have no event here. Both can
+bring a level past `level_bounded`'s bound, and its debt past the two passes
+that `debt_le` and `wait_bounded` count on:
+
+* A pass that is never refused. A deletion pass (`run_level_deletion_pass`,
+  `src/engine/compaction.rs`) calls `Debts::charge`, which adds twice what it
+  moves to what an overfull level already owes. Size passes go before it up to
+  a fixed count, and it discards more than it copies.
+* A merge that writes more than it moved. `Charge::settle` adds the growth to
+  the debt, twice for a level that was overfull. `land` only brings what was
+  announced.
+
+In both cases what came in is owed, so `wait_ends_with_debt` still holds: the
+wait is then as long as that larger debt, and never as long as all the level
+holds. `proofs/tla/LevelOrder.tla` lists the same two under "WHAT THE MODEL
+LEAVES OUT".
 
 How to read the Lean: `def` defines a function or a property, `theorem`
 states a fact and its proof follows `:= by`. Lines starting with `--` are
@@ -346,6 +365,25 @@ theorem wait_bounded {L M B : Nat} {s : Lv} {m : Nat}
   have howes : 0 < s.debt - min m s.size := howes
   -- But it owed at most two passes, and handed on at least that or everything.
   have := hs.debt_le
+  -- Arithmetic: either nothing is owed or nothing is left.
+  omega
+
+/-- **`wait_ends_with_debt`.** The same for a debt of any size: a pass held back
+may start once the level has handed on what it owes, or all it holds if that is
+less. It asks nothing of how the debt came about, so it covers a debt that a
+deletion pass or a merge that grew took past two passes. Example ruled out: a
+level that has paid all it owed and still takes nothing. -/
+theorem wait_ends_with_debt {L B C m : Nat} {s : Lv}
+    -- The level hands on what it owes, or all it holds if that is less.
+    (hm : s.debt ≤ m) :
+    -- The statement: it is not closed any more.
+    ¬ closed L (step L B C (.hand m) s) := by
+  -- Suppose it were still closed: over its limit, and owing.
+  intro ⟨hover, howes⟩
+  -- What it holds then is what it held less what it handed on.
+  have hover : L < s.size - min m s.size := hover
+  -- And what it owes is what it owed less that.
+  have howes : 0 < s.debt - min m s.size := howes
   -- Arithmetic: either nothing is owed or nothing is left.
   omega
 

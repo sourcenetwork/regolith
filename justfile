@@ -1256,7 +1256,7 @@ tla:
     # hands on what a pass brought it before the next one may start, a worker
     # goes past a level another one is on, and an old excess shrinks and is
     # never waited for as a whole. Lean: Regolith/LevelOrder.lean,
-    # level_bounded, excess_shrinks, wait_bounded, some_level_runs.
+    # level_bounded, excess_shrinks, wait_bounded, wait_ends_with_debt, some_level_runs.
     spec=LevelOrder
     check MC_LevelOrder_Green                          GREEN
     check MC_LevelOrder_Green_Deep                     GREEN
