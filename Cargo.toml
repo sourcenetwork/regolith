@@ -168,6 +168,10 @@ name = "point_read"
 harness = false
 
 [[bench]]
+name = "iter_open"
+harness = false
+
+[[bench]]
 name = "write_durable"
 harness = false
 
@@ -277,6 +281,14 @@ harness = false
 
 [[bench]]
 name = "merge_commit"
+harness = false
+
+[[bench]]
+name = "memtable_fold"
+harness = false
+
+[[bench]]
+name = "memtable_fold_table"
 harness = false
 
 [[bench]]

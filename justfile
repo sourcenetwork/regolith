@@ -278,8 +278,8 @@ stress secs="600":
 #
 # | recipe        | models | profile | measured |
 # |---------------|--------|---------|----------|
-# | `loom`        | 16     | release | 21.6s    |
-# | `loom-debug`  | 17     | debug   | 16.0s    |
+# | `loom`        | 21     | release | 21.6s    |
+# | `loom-debug`  | 21     | debug   | 16.0s    |
 # | `loom-all`    | both   | both    | ~38s     |
 #
 # Re-measured on a host at load average 105-140 on 36 threads (a shared,
@@ -287,9 +287,9 @@ stress secs="600":
 # baseline; they are the wall time `cargo test`'s own summary line
 # reported for the test binary, excluding compilation.
 #
-# Both profiles run the same nineteen models: the memtable takes writes
+# Both profiles run the same twenty-one models: the memtable takes writes
 # from any thread, so there is no single-writer guard left for a debug
-# build to trip. Seven of the models are `should_panic` calibrations that
+# build to trip. Eight of the models are `should_panic` calibrations that
 # deliberately get the ordering wrong; they are what make the passes mean
 # anything.
 
@@ -554,6 +554,40 @@ tla:
     check MC_BatchMergeFold_Red_Boundary              RED INV_Reads
     check MC_BatchMergeFold_Red_Size                  RED INV_Size
     check MC_BatchMergeFold_Red_Parts                 RED INV_Parts
+    # A hot key's operands folded where the memtable holds them (#323): a
+    # read at or above the fold's sequence takes it and skips the operands
+    # under it, a read below sees them, and a commit check sees the operand.
+    # The actors are concurrent: a commit decides, threads apply out of
+    # sequence order, the read horizon publishes an applied prefix, a reader
+    # records a fold at or below it, and an open replays with no fold held.
+    # Each Reaches row is a witness that its GREEN run gets somewhere: a fold
+    # placed, an apply landing out of order, a fold evicted. AbovePublished
+    # is a fold recorded before its sequence was published, LowTooHigh one
+    # whose low hides a base a range delete covers; both break INV_Reads.
+    spec=MemTableFold
+    check MC_MemTableFold_Green_Value                 GREEN
+    check MC_MemTableFold_Green_Operand               GREEN
+    check MC_MemTableFold_Green_ReachesValueFold      RED NeverFolds
+    check MC_MemTableFold_Green_ReachesOperandFold    RED NeverFolds
+    check MC_MemTableFold_Green_ReachesLateApply      RED InOrderApplies
+    check MC_MemTableFold_Green_ReachesEviction       RED Evicted
+    check MC_MemTableFold_Green_ReachesChainedFold    RED NeverChains
+    check MC_MemTableFold_Red_Below                   RED INV_Reads
+    check MC_MemTableFold_Red_Double                  RED INV_Reads
+    check MC_MemTableFold_Red_Operand                 RED INV_Reads
+    check MC_MemTableFold_Red_Tombstone               RED INV_Reads
+    check MC_MemTableFold_Red_LowTooHigh              RED INV_Reads
+    check MC_MemTableFold_Red_BelowTombstone          RED INV_Reads
+    check MC_MemTableFold_Red_AbovePublished          RED INV_Reads
+    check MC_MemTableFold_Red_NoValidation            RED INV_Validation
+    # The iterator's own guards and the fold budget guard: separate scan
+    # model (from filter, sticky plan, served skip) and budget guard, each
+    # RED breaking its named invariant.
+    check MC_MemTableFold_Green_BudgetRefused         GREEN
+    check MC_MemTableFold_Red_From                    RED INV_Scan
+    check MC_MemTableFold_Red_Sticky                  RED INV_Scan
+    check MC_MemTableFold_Red_Served                  RED INV_Scan
+    check MC_MemTableFold_Red_Budget                  RED INV_Budget
     spec=RepeatableRead
     check MC_DefraLevel_Green_Heads                    GREEN
     check MC_DefraLevel_Green_Counters                 GREEN

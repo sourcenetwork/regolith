@@ -46,25 +46,25 @@
 \*                           (src/engine/internal_key.rs:75)
 \*   cursor EntryAt(u, s)    the level cursor sitting on the newest version
 \*                           of `u` the caller already emitted,
-\*                           current_idx (src/engine/iterator.rs:1067) and
-\*                           consume_curr_user_key_forward (:2012) or
-\*                           consume_user_key_forward (:2351)
+\*                           current_idx (src/engine/iterator.rs:1367) and
+\*                           consume_curr_user_key_forward (:2304) or
+\*                           consume_user_key_forward (:2647)
 \*   Step                    one lvl.advance() inside the caller's loop
-\*                           (src/engine/iterator.rs:2047, 2370), which
+\*                           (src/engine/iterator.rs:2339, 2666), which
 \*                           table levels and the no-skip path use
-\*   Seek                    above_all_versions_into (:125) followed by
-\*                           lvl.seek in skip_user_key (:1189)
-\*   ProbePos                above_all_versions_into (:125): user key `u`
+\*   Seek                    above_all_versions_into (:126) followed by
+\*                           lvl.seek in skip_user_key (:1489)
+\*   ProbePos                above_all_versions_into (:126): user key `u`
 \*                           followed by nine 0xff trailer bytes
 \*   Insert                  a writer's insertion into the active memtable
 \*                           while the iterator is pinned to it; the probe is
 \*                           rebuilt for the current key once per skip
-\*                           (:1183)
+\*                           (:1483)
 \*   AdvanceLanding          where the caller's advance loop stops: the
 \*                           first key of a user key greater than `u`
-\*                           (the `uk != user_key` stop at :2033, 2356)
+\*                           (the `uk != user_key` stop at :2325, 2652)
 \*   SeekLanding             where the memtable seek to the probe lands:
-\*                           the key after the probe (:1188-1195)
+\*                           the key after the probe (:1488-1495)
 \*   SameNextUserKey         the posted skip law: a seek and repeated
 \*                           advances land on the same next user key;
 \*                           proved for every static list in

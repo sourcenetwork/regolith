@@ -85,6 +85,10 @@ import Regolith.VersionStep
 import Regolith.MergeOperator
 -- Same-commit partial merges keep reads and leave earlier commits untouched.
 import Regolith.BatchMergeFold
+-- A memtable fold over a merge run reads as the unfolded operands, chaining
+-- keeps `low`, and a visible tombstone below `low` hides none of its entries.
+-- Backs `proofs/tla/MemTableFold.tla`.
+import Regolith.MemTableFold
 -- Plan 3.1 to 3.15: every key class's commit rule accepts only histories
 -- equal to the serial one in commit order, up to the class's relaxation.
 -- Backs `proofs/tla/RepeatableRead.tla`.
@@ -251,6 +255,9 @@ import Regolith.LandingReclaim
 -- returns the exact in-bounds union, and snapshot plus tail covers every
 -- write at every size. Backs `proofs/tla/TxnBufferRangeIndex.tla`.
 import Regolith.TxnBufferRangeIndex
+-- A level's read plan: the tables with values and the tables with range deletes
+-- answer a scan as the whole level does, the backward seek included.
+import Regolith.ReadPlan
 -- A forward scan skips a rewritten key's older versions: the all-255 probe is
 -- above every version of its user key and below every greater user key, and
 -- seeking memtable levels while stepping table levels lands where repeated

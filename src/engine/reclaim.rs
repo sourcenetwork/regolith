@@ -1,6 +1,7 @@
 //! Prompt reclamation for the rare kovan retirements that own large
 //! resources: a replaced read view (memtables, a version and its table
-//! descriptors) and a replaced range-tombstone index.
+//! descriptors), a replaced range-tombstone index and a replaced fold list
+//! that dropped an evicted fold.
 //!
 //! kovan frees a retired node only once the batch holding it has been
 //! handed to every reservation slot that might still reach it, and it hands
@@ -22,8 +23,9 @@
 //! is placed after at most `reading threads / PAD` more publications.
 //!
 //! The cost is [`PAD`] allocations of a few dozen bytes each per call, made
-//! only on a publication path that has just written a manifest record or
-//! sealed a memtable, never on a read.
+//! only on a publication path that has just written a manifest record,
+//! sealed a memtable or recorded a fold over the fold budget (a rare read
+//! that publishes a replacement list), never on an ordinary read.
 
 #![allow(unsafe_code)]
 
