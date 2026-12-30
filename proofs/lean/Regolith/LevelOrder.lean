@@ -85,8 +85,17 @@ that `debt_le` and `wait_bounded` count on:
 
 In both cases what came in is owed, so `wait_ends_with_debt` still holds: the
 wait is then as long as that larger debt, and never as long as all the level
-holds. `proofs/tla/LevelOrder.tla` lists the same two under "WHAT THE MODEL
-LEAVES OUT".
+holds.
+
+One configuration does not run this rule at all: a database with no worker
+whose stopped writes run the passes themselves (`writers_relieve`,
+`src/engine/compaction.rs`). No pass takes a debt on there, no level is held
+back, and the walk ends at the first level that is due, since such a write runs
+a bounded number of passes and needs the one on level 0. So nothing here bounds
+its level 1, and `some_level_runs` does not speak of its walk. What holds there
+is in `proofs/tla/OwedStep.tla` and `Regolith/OwedStep.lean`.
+
+`proofs/tla/LevelOrder.tla` lists all three under "WHAT THE MODEL LEAVES OUT".
 
 How to read the Lean: `def` defines a function or a property, `theorem`
 states a fact and its proof follows `:= by`. Lines starting with `--` are
