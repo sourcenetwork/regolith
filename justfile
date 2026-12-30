@@ -1488,9 +1488,11 @@ tla:
     check MC_TombstoneLog_Red_LoadStore       RED OneSlotEach
     check MC_TombstoneLog_Red_LoadStore_Lost  RED PublishedSeen
     # A forward scan skips a rewritten key's older versions by seeking the
-    # active memtable to a probe while writers insert concurrently, the
-    # pipeline applies out of seq order, and TailingIter reads at u64::MAX.
-    # The seek and repeated advances must land on the same next user key.
+    # active memtable to a probe while writers insert concurrently and
+    # TailingIter reads at u64::MAX. The pipeline applies in ring order; the
+    # model lets a version land anywhere, which covers it. In any one state of
+    # the memtable, the seek and repeated advances must land on the same next
+    # user key.
     # Lean: Regolith/IteratorSkipVersions.lean, probe_ordering,
     # probe_below_greater, skip_lands_where_advances,
     # skip_lands_after_repeated_advances, skip_unique_after_advances.

@@ -247,7 +247,9 @@ TypeOK ==
   /\ (cursor.kind = "entry" => cursor.seq \in 1..MaxSeq)
 
 \* Once the cursor sits at the probe, the next key it lands on is the key
-\* repeated advances past U find, whatever the inserter added meanwhile.
+\* repeated advances past U find in the same memtable, whatever the inserter
+\* added before. Both landings read one state: two scans that see different
+\* insertions may still land on different keys.
 SameNextUserKey == cursor.kind = "probe" => AdvanceLanding = SeekLanding
 
 ====
