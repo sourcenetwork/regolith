@@ -83,6 +83,7 @@ use super::super::block_cache::BlockCache;
 use super::super::manifest::{MAX_LEVELS, Version, overlapping};
 use super::super::range_tombstone::exclusive_successor;
 use super::super::sstable::LiveSst;
+use super::claims::is_held;
 use super::{CompactionOptions, CompactionOutcome, key_range, l0_inputs, merge_key_ranges};
 use crate::portability::{AtomicUsize, Ordering};
 
@@ -251,15 +252,14 @@ fn covered_from_above(
 /// qualifying pass of the shallowest level that has one. `oldest_live` is
 /// the oldest live snapshot, `u64::MAX` with none.
 pub(super) fn pick_level(version: &Version, oldest_live: u64, cache: &BlockCache) -> Option<Job> {
-    let held = |table: &Arc<LiveSst>| table.claimed.load(Ordering::Acquire);
     (0..MAX_LEVELS).find_map(|level| {
         let mut best: Option<(Share, Job)> = None;
         for table in &version.levels[level] {
-            if !has_deletions(table) || held(table) {
+            if !has_deletions(table) || is_held(table) {
                 continue;
             }
             let job = level_job(version, level, table);
-            if job.inputs.iter().chain(&job.below).any(held)
+            if job.inputs.iter().chain(&job.below).any(is_held)
                 || !clear_of_snapshots(job.inputs.iter().chain(&job.below), oldest_live)
             {
                 continue;

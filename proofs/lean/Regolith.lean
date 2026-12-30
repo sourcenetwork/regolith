@@ -213,6 +213,11 @@ import Regolith.SnapshotWait
 -- step left on the writer's queue, L0 never passes the stop trigger plus
 -- the sealed memtables a rotation keeps. Backs `proofs/tla/OwedStep.tla`.
 import Regolith.OwedStep
+-- #336: a level over twice its target hands on as much as a pass brings it
+-- before the next one may start, so no level grows without end, an old excess
+-- never grows and is never waited for, and some level may always run. Backs
+-- `proofs/tla/LevelOrder.tla`.
+import Regolith.LevelOrder
 -- 4.6, 4.10: the pessimistic lock table. One holder per key, a retired
 -- table entry has no user, a waiter the lock may serve is told through its
 -- own inbox and nowhere else, a waiter loses at most BOUND races, and a

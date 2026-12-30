@@ -30,6 +30,8 @@
 //!   any thread, as the commit pipeline needs;
 //! - that the sections of a step never overlap and none is left behind
 //!   (`engine::step`);
+//! - that a level over twice its target takes one pass in at a time, and
+//!   that all it brings is owed (`engine::compaction::debt`);
 //! - that a job a queue's poll parks instead of waiting is woken, and that
 //!   nobody who waited on it is left behind (`engine::commit::park`).
 //! - that two readers recording folds at once never charge past the fold
@@ -81,6 +83,7 @@
 //! found the bug, not how large its search space is.
 
 pub mod arena;
+pub mod debts;
 pub mod families;
 pub mod folds;
 pub mod gate;

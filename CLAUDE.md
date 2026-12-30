@@ -129,7 +129,8 @@ src/
     ├── stall_state.rs  # Write-stall thresholds and the level writers cache
     ├── compaction.rs   # Level/FIFO/universal compaction planning and worker loop
     ├── compaction/     # Per-snapshot-stripe folding of versions and merge chains; claims.rs (the tables
-    │                   # passes are working on, claimed with atomics)
+    │                   # passes are working on, claimed with atomics), debt.rs (what a level hands on before
+    │                   # a pass may bring it more), pick.rs (the table that costs the least to move)
     ├── manifest.rs     # VersionSet, VersionEdit log, level tracking
     ├── version_store.rs # The version set behind its step; the current version is one load of the view
     ├── step.rs         # A step: sections run one at a time by whichever thread holds it, no mutex

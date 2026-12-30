@@ -121,8 +121,8 @@
 \*             awaits: its table (create, write_at) and the edit it appends
 \*             to the MANIFEST (write_at).
 \*   Compact   a compaction, one synchronous call: its output table, its
-\*             edit (versions.apply, src/engine/compaction.rs:1682), then
-\*             its inputs removed (delete_old_files, compaction.rs:1692-1697,
+\*             edit (versions.apply, src/engine/compaction.rs:1732), then
+\*             its inputs removed (delete_old_files, compaction.rs:1746-1751,
 \*             to MirrorFs::remove_file).
 \*
 \*   Promise                  The guard in Rust that keeps it

@@ -470,6 +470,12 @@ impl Options {
     /// compactions are exclusive - only one L0 job runs at a
     /// time because L0 files can overlap arbitrarily.
     ///
+    /// Under steady writes a second worker shortens the longest
+    /// write stall the most: L0 is due again by the time a merge of
+    /// it ends, and with one worker it waits while that worker moves
+    /// tables out of the levels below. With two, the deeper levels
+    /// are worked while L0 merges.
+    ///
     /// `1` keeps compaction single-threaded and matches
     /// pre-multi-worker behavior. It is the default off wasm; see
     /// [`DEFAULT_MAX_BACKGROUND_COMPACTIONS`] for why every wasm
