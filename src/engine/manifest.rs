@@ -90,6 +90,59 @@ pub(crate) const MAX_LEVELS: usize = 7;
 /// boundary key, `files[i].largest_key <= files[i + 1].smallest_key`. That is
 /// what lets a read find the tables covering a key by binary search, see
 /// [`overlapping`].
+/// The tables of one level an iterator reads, in the level's order.
+#[derive(Clone)]
+pub(crate) struct LevelPlan {
+    /// The tables holding point entries. A table of range tombstones alone may
+    /// share a boundary key with its neighbour, which a search by key over
+    /// this list cannot take.
+    pub(crate) points: Arc<[Arc<LiveSst>]>,
+    /// The tables holding range tombstones, which their readers own.
+    pub(crate) tombstoned: Arc<[Arc<LiveSst>]>,
+}
+
+impl LevelPlan {
+    fn of(files: &[Arc<LiveSst>]) -> Self {
+        Self {
+            points: files.iter().filter(|f| has_points(f)).cloned().collect(),
+            tombstoned: files
+                .iter()
+                .filter(|f| has_tombstones(f))
+                .cloned()
+                .collect(),
+        }
+    }
+
+    /// Put `table` in the place of the one with its file id.
+    fn replace(&mut self, table: &Arc<LiveSst>) {
+        for list in [&mut self.points, &mut self.tombstoned] {
+            let at = list
+                .iter()
+                .position(|f| f.meta.file_id == table.meta.file_id);
+            if let Some(at) = at {
+                Arc::make_mut(list)[at] = Arc::clone(table);
+            }
+        }
+    }
+
+    fn is_of(&self, files: &[Arc<LiveSst>]) -> bool {
+        let same = |list: &[Arc<LiveSst>], keep: fn(&LiveSst) -> bool| {
+            list.iter()
+                .map(Arc::as_ptr)
+                .eq(files.iter().filter(|f| keep(f)).map(Arc::as_ptr))
+        };
+        same(&self.points, has_points) && same(&self.tombstoned, has_tombstones)
+    }
+}
+
+fn has_points(file: &LiveSst) -> bool {
+    file.meta.num_entries > 0
+}
+
+fn has_tombstones(file: &LiveSst) -> bool {
+    !file.reader.range_tombstones().is_empty()
+}
+
 #[derive(Clone)]
 pub(crate) struct Version {
     pub(crate) levels: Vec<Vec<Arc<LiveSst>>>,
@@ -113,6 +166,9 @@ pub(crate) struct Version {
     /// ([`SsTableMeta::deletions`] is `None`): what is left for the census.
     /// Kept as edits apply, so reading it walks nothing.
     pub(crate) uncounted: usize,
+    /// What an iterator opens with, one entry per level of `levels`. Kept as
+    /// edits apply, so an open walks no table list.
+    pub(crate) plan: Vec<LevelPlan>,
 }
 
 impl Version {
@@ -124,6 +180,7 @@ impl Version {
             last_seq: 0,
             min_wal_id: 0,
             uncounted: 0,
+            plan: (0..MAX_LEVELS).map(|_| LevelPlan::of(&[])).collect(),
         }
     }
 
@@ -151,6 +208,17 @@ impl Version {
     fn remove_blob_file(&mut self, file_number: u64) {
         self.blob_files
             .retain(|file| file.file_number() != file_number);
+    }
+
+    /// Plan every level again, after `levels` was filled by hand.
+    pub(crate) fn rebuild_plan(&mut self) {
+        self.plan = self.levels.iter().map(|f| LevelPlan::of(f)).collect();
+    }
+
+    /// Whether [`Self::plan`] is the plan of `levels`.
+    pub(crate) fn plan_is_current(&self) -> bool {
+        self.plan.len() == self.levels.len()
+            && self.plan.iter().zip(&self.levels).all(|(p, f)| p.is_of(f))
     }
 
     /// Number of SSTables at L0.
@@ -218,7 +286,10 @@ impl Version {
     /// that is not there is left alone.
     fn count_file(&mut self, level: usize, file_id: u64, deletions: Deletions) {
         let Self {
-            levels, uncounted, ..
+            levels,
+            uncounted,
+            plan,
+            ..
         } = self;
         let Some(slot) = levels[level]
             .iter_mut()
@@ -237,6 +308,7 @@ impl Version {
             Arc::clone(&slot.reader),
             slot.sequence_ceiling,
         );
+        plan[level].replace(slot);
     }
 }
 
@@ -1246,13 +1318,19 @@ impl VersionSet {
 
         let mut version = (*self.current()).clone();
 
+        // The levels to plan again once the batch is in, so a batch of many
+        // edits plans each level once.
+        let mut replan = [false; MAX_LEVELS];
+
         for edit in edits {
             match edit {
                 VersionEdit::AddFile { level, file } => {
                     version.add_file(*level, Arc::clone(file));
+                    replan[*level] = true;
                 }
                 VersionEdit::RemoveFile { level, file_id } => {
                     version.remove_file(*level, *file_id);
+                    replan[*level] = true;
                 }
                 VersionEdit::CountFile {
                     level,
@@ -1291,6 +1369,7 @@ impl VersionSet {
                     version.last_seq = 0;
                     version.next_file_id = *next_file_id;
                     version.min_wal_id = *min_wal_id;
+                    replan = [true; MAX_LEVELS];
                 }
             }
         }
@@ -1311,6 +1390,14 @@ impl VersionSet {
         debug_assert!(
             version.levels_are_sorted_runs(),
             "a level below L0 holds tables that overlap beyond a shared boundary key"
+        );
+
+        for level in (0..MAX_LEVELS).filter(|level| replan[*level]) {
+            version.plan[level] = LevelPlan::of(&version.levels[level]);
+        }
+        debug_assert!(
+            version.plan_is_current(),
+            "an edit changed a level and left its read plan behind"
         );
 
         // A blob file no table in the new version points into is dead: it
@@ -1860,6 +1947,7 @@ impl VersionSet {
                 ),
             ));
         }
+        version.rebuild_plan();
 
         Ok(ManifestReplay {
             valid_len,
@@ -1920,6 +2008,8 @@ mod legacy_overlap_tests;
 mod legacy_test_support;
 #[cfg(test)]
 mod level_order_tests;
+#[cfg(test)]
+mod read_plan_tests;
 
 #[cfg(test)]
 mod tests {

@@ -65,6 +65,7 @@ mod read_rule;
 pub(crate) mod read_view;
 pub(crate) mod reclaim;
 mod recovery;
+pub(crate) mod scan_tombstones;
 pub(crate) mod seal;
 pub(crate) mod skiplist;
 pub(crate) mod snapshot_registry;

@@ -97,7 +97,7 @@ use super::manifest::Version;
 use super::memtable::MemTable;
 use super::merge_call::apply_merge;
 use super::prefix_call::PrefixProbe;
-use super::range_tombstone::{RangeTombstone, RangeTombstoneSet};
+use super::scan_tombstones::ScanTombstones;
 use super::sstable::{LiveSst, SsTableBlockCursor, SsTableReader};
 use crate::DbSlice;
 use crate::io_queue::wait::is_would_block;
@@ -844,7 +844,7 @@ impl SsTableLevelIter {
 /// time, skipping RT-only files whose metadata can overlap point files at
 /// range boundaries.
 struct LevelConcatIter {
-    files: Vec<Arc<LiveSst>>,
+    files: Arc<[Arc<LiveSst>]>,
     cache: Arc<BlockCache>,
     file_idx: usize,
     current: Option<SsTableLevelIter>,
@@ -852,7 +852,7 @@ struct LevelConcatIter {
 }
 
 impl LevelConcatIter {
-    fn new(files: Vec<Arc<LiveSst>>, cache: Arc<BlockCache>, span_cap: u64) -> Self {
+    fn new(files: Arc<[Arc<LiveSst>]>, cache: Arc<BlockCache>, span_cap: u64) -> Self {
         Self {
             files,
             cache,
@@ -1333,10 +1333,8 @@ pub(crate) struct RegolithIterator {
     /// the first read of the entry and kept until the cursor lands on the
     /// next one. Empty while the entry's own bytes are the value.
     resolved_value: OnceCell<io::Result<DbSlice>>,
-    /// Snapshot of every range tombstone the iterator must honor, indexed
-    /// once at construction so per-key visibility checks do not re-lock
-    /// memtables or scan unrelated ranges.
-    range_tombstones: RangeTombstoneSet,
+    /// Every range tombstone the iterator must honor.
+    range_tombstones: ScanTombstones,
     /// Pinning handle - keeping this alive guarantees compaction cannot
     /// drop SSTable metadata out from under us. The SsTableReaders owned
     /// by the level iterators similarly keep file handles live.
@@ -1454,7 +1452,6 @@ impl RegolithIterator {
         merge_operator: Option<Arc<dyn MergeOperator>>,
     ) -> Self {
         let mut levels: Vec<LevelIter> = Vec::new();
-        let mut range_tombstones: Vec<RangeTombstone> = Vec::new();
 
         // Split the readahead budget before building anything. L0 gets one
         // iterator per file and every level below it gets one, so a fixed
@@ -1463,19 +1460,21 @@ impl RegolithIterator {
         // is zero. Dividing a scan-wide budget bounds the total instead. A
         // share smaller than one block simply reads a block at a time,
         // because the span is clamped to at least the block it starts at.
-        let sstable_sources =
-            version.levels[0].len() + version.levels[1..].iter().filter(|l| !l.is_empty()).count();
+        let sstable_sources = version.plan[0].points.len()
+            + version.plan[1..]
+                .iter()
+                .filter(|l| !l.points.is_empty())
+                .count();
         let span_cap = SCAN_SPAN_MAX / (sstable_sources.max(1) as u64);
 
-        range_tombstones.extend(active.clone_range_tombstones());
+        let range_tombstones = ScanTombstones::new(&active, &frozen, &version);
+
         levels.push(LevelIter::Memtable(MemtableLevelIter::new(active)));
         for mt in frozen.iter().rev() {
-            range_tombstones.extend(mt.clone_range_tombstones());
             levels.push(LevelIter::Memtable(MemtableLevelIter::new(Arc::clone(mt))));
         }
         // L0: newest first.
-        for file in version.levels[0].iter().rev() {
-            range_tombstones.extend(file.reader.range_tombstones().iter().cloned());
+        for file in version.plan[0].points.iter().rev() {
             levels.push(LevelIter::SsTable(SsTableLevelIter::new(
                 Arc::clone(&file.reader),
                 Arc::clone(&cache),
@@ -1484,35 +1483,17 @@ impl RegolithIterator {
         }
         // L1+: one concatenation iterator per level rather than one
         // LevelIter per file, which `LevelConcatIter` may do only because
-        // the files it is handed are sorted and non-overlapping.
-        //
-        // Compaction also emits range-tombstone-only files, whose key
-        // range is the tombstone's and so can end on the first key of the
-        // data file after it: the two overlap at that boundary key. They
-        // carry zero point entries, and their tombstones are collected
-        // below for every file in the level regardless, so they are
-        // dropped from the concat list: leaving one in place lets
-        // `seek_for_prev` bisect onto an empty file and report "no key <=
-        // target" while a live key sits in the data file that sorts after
-        // it.
-        for files in version.levels.iter().skip(1) {
+        // the files it is handed are sorted and non-overlapping. The plan
+        // leaves out the tables holding range tombstones alone: such a table
+        // can end on the first key of the data file after it, and
+        // `seek_for_prev` would then bisect onto it and report no key while
+        // a live one sits in the file after it.
+        for files in version.plan.iter().skip(1).map(|plan| &plan.points) {
             if files.is_empty() {
                 continue;
             }
-            for file in files {
-                range_tombstones.extend(file.reader.range_tombstones().iter().cloned());
-            }
-            let mut sorted: Vec<Arc<LiveSst>> = files
-                .iter()
-                .filter(|f| f.meta.num_entries > 0)
-                .map(Arc::clone)
-                .collect();
-            if sorted.is_empty() {
-                continue;
-            }
-            sorted.sort_by(|a, b| a.meta.smallest_key.cmp(&b.meta.smallest_key));
             levels.push(LevelIter::LevelConcat(LevelConcatIter::new(
-                sorted,
+                Arc::clone(files),
                 Arc::clone(&cache),
                 span_cap,
             )));
@@ -1528,7 +1509,7 @@ impl RegolithIterator {
             reverse_curr: None,
             merge_result: None,
             resolved_value: OnceCell::new(),
-            range_tombstones: RangeTombstoneSet::from_vec(range_tombstones),
+            range_tombstones,
             _version: version,
             error: None,
             terminal_error: false,

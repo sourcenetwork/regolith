@@ -259,6 +259,9 @@ import Regolith.TxnBufferRangeIndex
 -- live set names every file any version a reader can hold names. Backs
 -- `proofs/tla/ValueSeparation.tla`.
 import Regolith.ValueSeparation
+-- A level's read plan: the tables with values and the tables with range deletes
+-- answer a scan as the whole level does, the backward seek included.
+import Regolith.ReadPlan
 -- A forward scan skips a rewritten key's older versions: the all-255 probe is
 -- above every version of its user key and below every greater user key, and
 -- seeking memtable levels while stepping table levels lands where repeated
