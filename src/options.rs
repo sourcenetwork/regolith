@@ -1,3 +1,4 @@
+use std::num::NonZeroUsize;
 use std::sync::Arc;
 
 use crate::engine::internal_key::INTERNAL_KEY_SUFFIX_LEN;
@@ -850,6 +851,9 @@ pub struct Options {
     pub(crate) compaction_filter: Option<Arc<dyn CompactionFilter>>,
     pub(crate) prefix_extractor: Option<Arc<dyn PrefixExtractor>>,
     pub(crate) merge_operator: Option<Arc<dyn MergeOperator>>,
+    /// The operands one fold covers in the memtable, or `None` for no fold.
+    /// See [`Options::memtable_merge_fold`].
+    pub(crate) memtable_merge_fold: Option<NonZeroUsize>,
     pub(crate) atomic_flush: bool,
     pub(crate) listeners: Vec<Arc<dyn crate::EventListener>>,
     pub(crate) transaction_hooks: Option<Arc<dyn crate::TransactionHooks>>,
@@ -902,6 +906,7 @@ impl Default for Options {
             compaction_filter: None,
             prefix_extractor: None,
             merge_operator: None,
+            memtable_merge_fold: None,
             atomic_flush: false,
             listeners: Vec::new(),
             transaction_hooks: None,
@@ -1528,6 +1533,7 @@ impl Options {
             compaction_filter: self.compaction_filter.clone(),
             prefix_extractor: self.prefix_extractor.clone(),
             merge_operator: self.merge_operator.clone(),
+            memtable_merge_fold: self.memtable_merge_fold,
             listeners: self.listeners.clone(),
             transaction_hooks: self.transaction_hooks.clone(),
             keyring: self.keyring(),
