@@ -96,7 +96,7 @@ use super::memtable::MemTable;
 use super::memtable::fold;
 use super::merge_call::apply_merge;
 use super::prefix_call::PrefixProbe;
-use super::range_tombstone::{RangeTombstone, RangeTombstoneSet};
+use super::scan_tombstones::ScanTombstones;
 use super::sstable::{LiveSst, SsTableBlockCursor, SsTableReader};
 use crate::DbSlice;
 use crate::options::MergeOperator;
@@ -292,8 +292,8 @@ struct MemtableLevelIter {
     /// held only when this memtable has folds. A tombstone reaching into a
     /// fold hides entries its bytes hold, so the fold is not served while
     /// one covers the key. Shared with the iterator's own visibility checks,
-    /// not copied, and absent when there are no folds to check.
-    tombstones: Option<Arc<RangeTombstoneSet>>,
+    /// not copied, and absent when there are no folds or no tombstones.
+    tombstones: Option<Arc<ScanTombstones>>,
     /// The user key `curr` is on, kept for the next step's bound. Reused, so
     /// a step over a memtable with no fold allocates nothing.
     key: Vec<u8>,
@@ -322,14 +322,14 @@ struct MemtableLevelIter {
 }
 
 impl MemtableLevelIter {
-    fn new(mt: Arc<MemTable>, snapshot_seq: u64, tombstones: &Arc<RangeTombstoneSet>) -> Self {
+    fn new(mt: Arc<MemTable>, snapshot_seq: u64, tombstones: Option<&Arc<ScanTombstones>>) -> Self {
         let folded = mt.has_folds();
         Self {
             mt,
             curr: None,
             folded,
             snapshot_seq,
-            tombstones: folded.then(|| Arc::clone(tombstones)),
+            tombstones: tombstones.filter(|_| folded).cloned(),
             key: Vec::new(),
             plan_key: Vec::new(),
             plan: None,
@@ -500,13 +500,9 @@ impl MemtableLevelIter {
     /// The newest sequence of a range tombstone covering the current key that
     /// this scan can see: a fold it reaches into is not served.
     fn hidden(&self) -> u64 {
-        let Some(tombstones) = &self.tombstones else {
-            return 0;
-        };
-        if tombstones.is_empty() {
-            return 0;
-        }
-        tombstones.max_covering_seq(&self.key, self.snapshot_seq)
+        self.tombstones.as_ref().map_or(0, |tombstones| {
+            tombstones.max_covering_seq(&self.key, self.snapshot_seq)
+        })
     }
 
     /// Move forward to the first entry at or after `bound`, serving a key's
@@ -1145,7 +1141,7 @@ impl SsTableLevelIter {
 /// time, skipping RT-only files whose metadata can overlap point files at
 /// range boundaries.
 struct LevelConcatIter {
-    files: Vec<Arc<LiveSst>>,
+    files: Arc<[Arc<LiveSst>]>,
     cache: Arc<BlockCache>,
     file_idx: usize,
     current: Option<SsTableLevelIter>,
@@ -1153,7 +1149,7 @@ struct LevelConcatIter {
 }
 
 impl LevelConcatIter {
-    fn new(files: Vec<Arc<LiveSst>>, cache: Arc<BlockCache>, span_cap: u64) -> Self {
+    fn new(files: Arc<[Arc<LiveSst>]>, cache: Arc<BlockCache>, span_cap: u64) -> Self {
         Self {
             files,
             cache,
@@ -1629,10 +1625,9 @@ pub(crate) struct RegolithIterator {
     /// Owned storage for the rare merge-result case, where the
     /// value is computed rather than borrowed from a block.
     merge_result: Option<(Vec<u8>, Vec<u8>)>,
-    /// Snapshot of every range tombstone the iterator must honor, indexed
-    /// once at construction so per-key visibility checks do not re-lock
-    /// memtables or scan unrelated ranges.
-    range_tombstones: Arc<RangeTombstoneSet>,
+    /// Every range tombstone the iterator must honor, `None` when its
+    /// sources hold none. Shared with the memtable levels that hold folds.
+    range_tombstones: Option<Arc<ScanTombstones>>,
     /// Pinning handle - keeping this alive guarantees compaction cannot
     /// drop SSTable metadata out from under us. The SsTableReaders owned
     /// by the level iterators similarly keep file handles live.
@@ -1749,28 +1744,6 @@ impl RegolithIterator {
         prefix_extractor: Option<Arc<dyn PrefixExtractor>>,
         merge_operator: Option<Arc<dyn MergeOperator>>,
     ) -> Self {
-        // Every source's range tombstones, gathered before the levels are
-        // built, because a memtable level needs them to decide whether a fold
-        // it holds is still the key's state.
-        let mut range_tombstones: Vec<RangeTombstone> = Vec::new();
-        range_tombstones.extend(active.clone_range_tombstones());
-        for mt in frozen.iter().rev() {
-            range_tombstones.extend(mt.clone_range_tombstones());
-        }
-        for file in version.levels[0].iter().rev() {
-            range_tombstones.extend(file.reader.range_tombstones().iter().cloned());
-        }
-        for files in version.levels.iter().skip(1) {
-            for file in files {
-                range_tombstones.extend(file.reader.range_tombstones().iter().cloned());
-            }
-        }
-        let tombstones = if range_tombstones.is_empty() {
-            RangeTombstoneSet::shared_empty()
-        } else {
-            Arc::new(RangeTombstoneSet::from_vec(range_tombstones))
-        };
-
         let mut levels: Vec<LevelIter> = Vec::new();
 
         // Split the readahead budget before building anything. L0 gets one
@@ -1780,24 +1753,33 @@ impl RegolithIterator {
         // is zero. Dividing a scan-wide budget bounds the total instead. A
         // share smaller than one block simply reads a block at a time,
         // because the span is clamped to at least the block it starts at.
-        let sstable_sources =
-            version.levels[0].len() + version.levels[1..].iter().filter(|l| !l.is_empty()).count();
+        let sstable_sources = version.plan[0].points.len()
+            + version.plan[1..]
+                .iter()
+                .filter(|l| !l.points.is_empty())
+                .count();
         let span_cap = SCAN_SPAN_MAX / (sstable_sources.max(1) as u64);
+
+        // Gathered before the levels are built: a memtable level needs them to
+        // decide whether a fold it holds is still the key's state.
+        let range_tombstones = Some(ScanTombstones::new(&active, &frozen, &version))
+            .filter(|tombstones| !tombstones.is_empty())
+            .map(Arc::new);
 
         levels.push(LevelIter::Memtable(MemtableLevelIter::new(
             active,
             snapshot_seq,
-            &tombstones,
+            range_tombstones.as_ref(),
         )));
         for mt in frozen.iter().rev() {
             levels.push(LevelIter::Memtable(MemtableLevelIter::new(
                 Arc::clone(mt),
                 snapshot_seq,
-                &tombstones,
+                range_tombstones.as_ref(),
             )));
         }
         // L0: newest first.
-        for file in version.levels[0].iter().rev() {
+        for file in version.plan[0].points.iter().rev() {
             levels.push(LevelIter::SsTable(SsTableLevelIter::new(
                 Arc::clone(&file.reader),
                 Arc::clone(&cache),
@@ -1806,32 +1788,17 @@ impl RegolithIterator {
         }
         // L1+: one concatenation iterator per level rather than one
         // LevelIter per file, which `LevelConcatIter` may do only because
-        // the files it is handed are sorted and non-overlapping.
-        //
-        // Compaction also emits range-tombstone-only files, whose key
-        // range is the tombstone's and so can end on the first key of the
-        // data file after it: the two overlap at that boundary key. They
-        // carry zero point entries, and their tombstones are collected
-        // above for every file in the level regardless, so they are
-        // dropped from the concat list: leaving one in place lets
-        // `seek_for_prev` bisect onto an empty file and report "no key <=
-        // target" while a live key sits in the data file that sorts after
-        // it.
-        for files in version.levels.iter().skip(1) {
+        // the files it is handed are sorted and non-overlapping. The plan
+        // leaves out the tables holding range tombstones alone: such a table
+        // can end on the first key of the data file after it, and
+        // `seek_for_prev` would then bisect onto it and report no key while
+        // a live one sits in the file after it.
+        for files in version.plan.iter().skip(1).map(|plan| &plan.points) {
             if files.is_empty() {
                 continue;
             }
-            let mut sorted: Vec<Arc<LiveSst>> = files
-                .iter()
-                .filter(|f| f.meta.num_entries > 0)
-                .map(Arc::clone)
-                .collect();
-            if sorted.is_empty() {
-                continue;
-            }
-            sorted.sort_by(|a, b| a.meta.smallest_key.cmp(&b.meta.smallest_key));
             levels.push(LevelIter::LevelConcat(LevelConcatIter::new(
-                sorted,
+                Arc::clone(files),
                 Arc::clone(&cache),
                 span_cap,
             )));
@@ -1846,7 +1813,7 @@ impl RegolithIterator {
             curr_user_key: Vec::new(),
             reverse_curr: None,
             merge_result: None,
-            range_tombstones: Arc::clone(&tombstones),
+            range_tombstones,
             _version: version,
             error: None,
             terminal_error: false,
@@ -1950,11 +1917,9 @@ impl RegolithIterator {
     /// Largest seq of any range tombstone covering `user_key` that is
     /// visible at this iterator's snapshot. Returns 0 when none.
     fn covering_rt_seq(&self, user_key: &[u8]) -> u64 {
-        if self.range_tombstones.is_empty() {
-            return 0;
-        }
-        self.range_tombstones
-            .max_covering_seq(user_key, self.snapshot_seq)
+        self.range_tombstones.as_ref().map_or(0, |tombstones| {
+            tombstones.max_covering_seq(user_key, self.snapshot_seq)
+        })
     }
 
     /// Whether any seek has run on this cursor. See the field.
@@ -2409,7 +2374,7 @@ impl RegolithIterator {
             // Inline the RT check: skip the function call when
             // there are no range tombstones (the common case in
             // sequential scans). This saves ~5ns per entry.
-            let rt_seq = if self.range_tombstones.is_empty() {
+            let rt_seq = if self.range_tombstones.is_none() {
                 0
             } else {
                 self.covering_rt_seq(uk)
@@ -3351,7 +3316,7 @@ mod fold_scan_tests {
 
 #[cfg(test)]
 mod fold_cursor_tests {
-    use super::{MemtableLevelIter, RangeTombstoneSet};
+    use super::MemtableLevelIter;
     use crate::MergeOperator;
     use crate::engine::arena::ArenaProfile;
     use crate::engine::internal_key::{VALUE_TYPE_MERGE, decode_internal_key, encode_internal_key};
@@ -3409,11 +3374,6 @@ mod fold_cursor_tests {
         mt.fold_long_run(&lk, hidden, snapshot);
     }
 
-    /// An empty tombstone set, which a memtable level iter needs.
-    fn no_tombstones() -> Arc<RangeTombstoneSet> {
-        RangeTombstoneSet::shared_empty()
-    }
-
     /// Every entry the cursor yields until its key changes, from where it is.
     fn drain(iter: &mut MemtableLevelIter) -> Vec<u64> {
         let first = iter
@@ -3446,7 +3406,7 @@ mod fold_cursor_tests {
         read_key(&mt, b"k", 4);
         assert!(mt.fold_at_or_below(b"k", 4).is_some(), "the read folded");
         let snapshot = 4;
-        let mut iter = MemtableLevelIter::new(Arc::clone(&mt), snapshot, &no_tombstones());
+        let mut iter = MemtableLevelIter::new(Arc::clone(&mt), snapshot, None);
         iter.seek_to_last();
         let parked = iter
             .curr
@@ -3484,7 +3444,7 @@ mod fold_cursor_tests {
         }
         read_key(&mt, b"k", 43);
         assert!(mt.fold_at_or_below(b"k", 43).is_some());
-        let mut iter = MemtableLevelIter::new(Arc::clone(&mt), u64::MAX, &no_tombstones());
+        let mut iter = MemtableLevelIter::new(Arc::clone(&mt), u64::MAX, None);
         // A reverse seek into the operands above the fold at 40.
         iter.seek_for_prev(&encode_internal_key(b"k", 43, VALUE_TYPE_MERGE));
         assert_eq!(

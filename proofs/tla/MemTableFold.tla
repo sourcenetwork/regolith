@@ -89,14 +89,14 @@
 \*   MemTable::collect_merge_chain (src/engine/memtable/key_walk.rs:78).
 \* ReadPoint: same collect_merge_chain walk.
 \* ReadScan: MemtableLevelIter (src/engine/iterator.rs:276), its fold_of
-\*   (src/engine/iterator.rs:470), step_forward (iterator.rs:515) and
-\*   step_backward (iterator.rs:565) handling the from filter, the sticky
+\*   (src/engine/iterator.rs:470), step_forward (iterator.rs:511) and
+\*   step_backward (iterator.rs:561) handling the from filter, the sticky
 \*   plan (planned/plan_key), served, and the skip past covered entries.
 \* FoldKind/FoldStale: commit/read_rules.rs:534, ReadRule::Parts and touches.
 \* INV_Reads: every_snapshot_reads_as_the_unfolded_memtable_does
 \*   (src/engine/memtable/fold/tests.rs:256).
-\* INV_Scan: fold_scan_tests (src/engine/iterator.rs:3000) and
-\*   fold_cursor_tests (src/engine/iterator.rs:3353).
+\* INV_Scan: fold_scan_tests (src/engine/iterator.rs:2965) and
+\*   fold_cursor_tests (src/engine/iterator.rs:3318).
 \* INV_Validation: read_rules.rs:379 fold_validation_tests.
 \* INV_Budget: the_fold_index_holds_no_fold_past_its_budget
 \*   (src/engine/memtable/fold/tests.rs:1016).

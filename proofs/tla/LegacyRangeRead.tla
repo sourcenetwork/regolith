@@ -164,11 +164,13 @@ VARIABLES
   \* (src/engine/wal.rs). Kept through a power cut.
   log,
   \* The level-0 tables, newest first, each a set of entries (Version::levels[0],
-  \* src/engine/manifest.rs). Kept through a power cut.
+  \* src/engine/manifest.rs). Kept through a power cut. Version::plan mirrors this list for reads.
   l0,
   \* Levels 1 to 5, as one set of entries, read after level 0. Kept through a power cut.
+  \* Version::plan mirrors these levels, filtered of tombstone-only tables, in sorted-run order.
   mid,
   \* The bottom level, as one set of entries, read last. Kept through a power cut.
+  \* Version::plan mirrors it the same way.
   bottom,
   \* Whether the manifest records the move and the check (the batch VersionSet::apply wrote).
   \* FALSE means the next open moves and checks again.
