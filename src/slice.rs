@@ -71,6 +71,10 @@ enum SliceOwner {
     /// A landed blob record, shared as one `Arc`: the bytes of a
     /// separated value read through a queue.
     Bytes(Arc<[u8]>),
+    /// A memtable fold's buffer, its value or its internal key. Immutable
+    /// once the fold is made, and its budget charge stays until the last
+    /// reference, this one included, is dropped.
+    Fold(#[allow(dead_code)] Arc<crate::engine::memtable::fold::FoldBuf>),
     /// The empty slice. No owner needed.
     Empty,
 }
@@ -165,6 +169,30 @@ impl DbSlice {
             owner: SliceOwner::Bytes(bytes),
             ptr,
             len,
+        }
+    }
+
+    /// View a memtable fold's value, or its internal key when `internal`,
+    /// sharing the fold's buffer. The bytes live inside the buffer the `Arc`
+    /// owns and are never written once the fold is made (D1, D2).
+    pub(crate) fn from_fold(
+        buf: Arc<crate::engine::memtable::fold::FoldBuf>,
+        internal: bool,
+    ) -> Self {
+        let bytes = if internal {
+            buf.internal()
+        } else {
+            buf.bytes()
+        };
+        let len = bytes.len();
+        let ptr = std::ptr::NonNull::new(bytes.as_ptr().cast_mut());
+        match ptr {
+            Some(ptr) if len > 0 => Self {
+                owner: SliceOwner::Fold(buf),
+                ptr,
+                len,
+            },
+            _ => Self::empty(),
         }
     }
 

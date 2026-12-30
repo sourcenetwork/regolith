@@ -27,7 +27,7 @@
 
 #![cfg(loom)]
 
-use regolith::loom_exports::{arena, handoff, skiplist, slice, version};
+use regolith::loom_exports::{arena, folds, handoff, skiplist, slice, version};
 
 #[test]
 fn insert_publishes_a_whole_node_to_a_concurrent_reader() {
@@ -129,4 +129,15 @@ fn a_flush_and_a_compaction_cannot_lose_each_other() {
 #[should_panic(expected = "an unserialized version swap lost an edit")]
 fn an_unserialized_version_swap_loses_an_edit() {
     version::an_unserialized_version_swap_loses_an_edit();
+}
+
+#[test]
+fn racing_folds_never_exceed_the_budget() {
+    folds::racing_folds_never_exceed_the_budget();
+}
+
+#[test]
+#[should_panic(expected = "two folds were held at once past the budget")]
+fn a_budget_checked_without_a_compare_and_swap_admits_past_the_limit() {
+    folds::a_budget_checked_without_a_compare_and_swap_admits_past_the_limit();
 }

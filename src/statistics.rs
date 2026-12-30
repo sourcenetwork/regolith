@@ -16,9 +16,10 @@
 //! under a shared surface prefix. The surfaces are `write`
 //! (memtable/batch writes), `read` (point lookups), `iter`
 //! (iterator seek/next), `block_cache`, `bloom`, `compaction`,
-//! `flush`, `wal`, `snapshot`, `commit` (transaction commit
-//! outcomes), and `policy` ([`IsolationLevel::DefraLevel`]
-//! relaxations).
+//! `flush`, `wal`, `manifest`, `snapshot`, `commit` (transaction commit
+//! outcomes), `policy` ([`IsolationLevel::DefraLevel`] relaxations), and
+//! `fold` (memtable merge-operand folds recorded, served, refused or over
+//! budget).
 //!
 //! # Cost when disabled
 //!
@@ -208,9 +209,21 @@ pub enum Ticker {
     /// checked, so the next open counts nothing; a read-only open copies
     /// them in its own view, every time.
     ManifestRangeDeletesCopied = 40,
+    /// Folds of a hot key's merge-operand run newly recorded and kept in a
+    /// memtable by a read.
+    FoldRecorded = 41,
+    /// Reads that took a memtable fold in place of the entries its bytes
+    /// cover: a point lookup or a scan step.
+    FoldServed = 42,
+    /// Folds refused because they would be dropped as they landed: the key
+    /// already held the retained folds below the new one.
+    FoldRefused = 43,
+    /// Folds refused because the memtable's fold byte budget had no room,
+    /// including a computed fold that grew past its reservation.
+    FoldOverBudget = 44,
 }
 
-const NUM_TICKERS: usize = 41;
+const NUM_TICKERS: usize = 45;
 
 impl Ticker {
     /// Every defined ticker, in discriminant order. Adding a variant
@@ -257,6 +270,10 @@ impl Ticker {
         Ticker::ManifestTablesDemoted,
         Ticker::CompactionDeletionTriggered,
         Ticker::ManifestRangeDeletesCopied,
+        Ticker::FoldRecorded,
+        Ticker::FoldServed,
+        Ticker::FoldRefused,
+        Ticker::FoldOverBudget,
     ];
 
     /// Stable string name for exporting to monitoring systems.
@@ -303,6 +320,10 @@ impl Ticker {
             Ticker::ManifestTablesDemoted => "regolith.manifest.tables_demoted",
             Ticker::CompactionDeletionTriggered => "regolith.compaction.deletion_triggered",
             Ticker::ManifestRangeDeletesCopied => "regolith.manifest.range_deletes_copied",
+            Ticker::FoldRecorded => "regolith.fold.recorded",
+            Ticker::FoldServed => "regolith.fold.served",
+            Ticker::FoldRefused => "regolith.fold.refused",
+            Ticker::FoldOverBudget => "regolith.fold.over_budget",
         }
     }
 }
@@ -936,7 +957,7 @@ mod tests {
 
     #[test]
     fn every_metric_name_is_unique_and_surface_prefixed() {
-        const SURFACES: [&str; 12] = [
+        const SURFACES: [&str; 13] = [
             "write",
             "read",
             "iter",
@@ -949,6 +970,7 @@ mod tests {
             "snapshot",
             "commit",
             "policy",
+            "fold",
         ];
         let mut names: Vec<&str> = Ticker::ALL
             .iter()

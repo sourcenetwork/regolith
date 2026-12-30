@@ -191,8 +191,10 @@ pub(crate) struct After {
     pub(crate) next_off: u64,
     /// The memtable the next commit is applied to.
     pub(crate) memtable: Arc<MemTable>,
-    /// An upper bound on the bytes that memtable holds, counted from the
-    /// commits decided into it. When it reaches the write buffer size the
+    /// An upper bound on the bytes of the entries that memtable holds,
+    /// counted from the commits decided into it. Folds are not entries and
+    /// are added by the rotation check on top of this, so when this plus the
+    /// memtable's [`MemTable::fold_bytes`] reaches the write buffer size the
     /// next write's turn begins with the rotation check.
     pub(crate) mem_used: usize,
     /// The database closed: every later commit is refused.
