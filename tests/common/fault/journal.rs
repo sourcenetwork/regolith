@@ -328,14 +328,16 @@ impl Journal {
     }
 
     /// Assert that an open was killed once it had rewritten the recovered
-    /// memtable into its new log, with `syncs` syncs of that log done and no
-    /// old log removed.
+    /// memtable into its new log and before it removed an old one. When
+    /// `durable`, the new log and then its directory had been synced, and
+    /// nothing else under the log directory; otherwise neither had.
     ///
-    /// For a recovery that fits one 64 KiB rewrite group: the new log then
+    /// For an unsealed log and a recovery that fits one 64 KiB rewrite group:
+    /// a sealed log stages and syncs its stamp first. The new log then
     /// holds two writes, its stamp and the rewrite. An open that rewrote
     /// nothing also writes twice when it closes, but its second write is a
     /// CLOSE record, which is shorter than the stamp.
-    pub fn assert_killed_after_recovery_rewrite(&self, syncs: usize) {
+    pub fn assert_killed_after_recovery_rewrite(&self, durable: bool) {
         let written: Vec<u64> = self
             .writes_to("/wal/")
             .iter()
@@ -346,10 +348,21 @@ impl Journal {
             "the open was meant to die after its log's stamp and the rewrite, but it wrote \
              {written:?} bytes to its logs\n{self}"
         );
+        let synced: Vec<&str> = self
+            .syncs_to("/wal")
+            .iter()
+            .map(|sync| {
+                if sync.path.ends_with("wal") {
+                    "directory"
+                } else {
+                    "log"
+                }
+            })
+            .collect();
+        let expected: &[&str] = if durable { &["log", "directory"] } else { &[] };
         assert_eq!(
-            self.syncs_to("/wal/").len(),
-            syncs,
-            "the open died on the wrong side of the rewrite's sync\n{self}"
+            synced, expected,
+            "the open died on the wrong side of the rewrite's syncs\n{self}"
         );
         assert!(
             !self.records.iter().any(|r| r.kind == OpKind::Unlink

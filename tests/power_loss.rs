@@ -762,7 +762,7 @@ fn a_power_cut_during_recovery_from_an_earlier_cut_loses_nothing_more() {
         CutPoint::End,
         TearMode::Truncate,
     );
-    second.journal.assert_killed_after_recovery_rewrite(0);
+    second.journal.assert_killed_after_recovery_rewrite(false);
 
     let after = recovered_prefix(
         &db,
