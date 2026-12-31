@@ -7,10 +7,10 @@ and a forward scan only needs the newest visible one; the older versions are
 work the scan can avoid. The forward walk keeps two ways to move past a
 rewritten key: it can step one version at a time, or it can ask
 `MergingIter::skip_user_key` to move every level past the whole group at once.
-`skip_user_key` (src/engine/iterator.rs:1478) does two things depending on the
+`skip_user_key` (src/engine/iterator.rs:1479) does two things depending on the
 source: a memtable level seeks to the probe `user_key ++ [0xff; 9]`
-(`above_all_versions_into`, src/engine/iterator.rs:126), while a table level
-steps forward until its head leaves the user key (src/engine/iterator.rs:1501).
+(`above_all_versions_into`, src/engine/iterator.rs:127), while a table level
+steps forward until its head leaves the user key (src/engine/iterator.rs:1502).
 
 Tiny example. User key `a` has versions 9, 7, 5 and user key `b` has version 8.
 A memtable level sorted by internal key holds `[a/9, a/7, a/5, b/8]`. The probe
@@ -49,19 +49,24 @@ WHY THERE IS A TLA+ MODEL TOO. The skip runs while writers insert into the
 active memtable, and `TailingIter` reads at `u64::MAX` (src/tailing.rs:89, 215),
 so versions written during the skip are visible to the scan. The commit
 pipeline applies sequence numbers in ring order as the last act of deciding
-(src/engine/commit/pipeline.rs:17-22), so a new version lands in internal-key
-order, but the exact probe `u ++ [0xff; 9]` sorts below every greater user key,
-so only versions of `u` can land between the cursor and the probe. Lean proves
-the two strategies agree on any fixed sorted list.
+(src/engine/commit/pipeline.rs:17-22). A new version of `u` then has a higher
+sequence number than the one under the cursor, and a newer sequence number
+sorts BEFORE an older one of the same user key, so the new version goes in
+behind the cursor. Only a version of `u` can sort between the cursor and the
+probe `u ++ [0xff; 9]`, because the probe sorts below every greater user key.
+Lean proves the two strategies agree on any fixed sorted list.
 `proofs/tla/IteratorSkipVersions.tla` checks them on a memtable that changes,
 for three user keys and four sequence numbers: a stepping walk and a seeking
-walk each keep a position of their own, and `Insert` lets a version of any key
-land anywhere, which over-approximates what the pipeline produces. Whenever
-both walks have finished, they read the same next user key from that state of
-the memtable; two walks read in different states may differ. Its two RED
+walk each record what they land on in the step in which they land, and `Insert`
+lets a version of any key go in anywhere, which over-approximates what the
+pipeline produces. Each landing is the smallest user key greater than `u` that
+the memtable holds at that moment, or nothing when it holds none; two walks
+that land with different greater keys present may differ. Its three RED
 configurations plant a probe whose position sorts at or above the next user
-key, and a stepping walk that does not stop at a different user key; each
-breaks the named invariant `SameNextUserKey`.
+key, a stepping walk that does not stop at a different user key, and a stepping
+walk that stops only at the key that was next when the skip began, which goes
+wrong only when a writer inserts; each breaks the named invariant
+`LandsOnNextKey`.
 
 CORRESPONDENCE TO THE CODE (src/engine/iterator.rs unless noted):
 
@@ -71,15 +76,15 @@ CORRESPONDENCE TO THE CODE (src/engine/iterator.rs unless noted):
 | `IKey` | a `(user_key, 9-byte trailer)` pair; `encode_internal_key` writes it (src/engine/internal_key.rs:48-54) |
 | `IKey.lt` | the order of `compare_internal_keys` (src/engine/internal_key.rs:75-84) and `compare_internal_split` (src/engine/internal_key.rs:94-115) |
 | `WellFormed` | the nine-byte `(seq, value_type)` trailer with value type in `{0, 1, 2}` (src/engine/internal_key.rs:27-33, 48-54) |
-| `probe` | `above_all_versions_into` (126-130), also reused by `seek_above_all_versions` (1419-1426) and `seek_for_prev_above_all_versions` (1430-1437) |
+| `probe` | `above_all_versions_into` (127-131), also reused by `seek_above_all_versions` (1420-1427) and `seek_for_prev_above_all_versions` (1431-1438) |
 | `Sorted`, `SortedAll` | the per-level ordering promised by the iterators' key order (`compare_internal_keys`) |
-| `dropKey` | what the advance loops consume when they see a version of `u`: `consume_curr_user_key_forward` (2304-2344) and `consume_user_key_forward` (2647-2671) |
-| `seekMem` | the memtable branch of `skip_user_key`, `matches!(lvl, LevelIter::Memtable(_))` (1488-1499) |
-| `stepTable` | the table branch of `skip_user_key`: `else` at 1500, step loop 1501-1507 |
-| `skipAll` | the whole loop over levels in `skip_user_key` (1484-1510); `current_is_memtable` (1440-1443) is the caller's per-level gate at 2332 and 2659, and `matches!(lvl, LevelIter::Memtable(_))` at 1488 selects the branch inside `skip_user_key` |
-| `StepU` | one `advance` of the level whose head is a version of `u` (2339, 2666) |
-| `Steps` | the callers' repeated advance loop (2316-2343 and 2648-2670) |
-| `NoUHead` | the callers' stop condition `uk != user_key` (2325 and 2652) |
+| `dropKey` | what the advance loops consume when they see a version of `u`: `consume_curr_user_key_forward` (2305-2345) and `consume_user_key_forward` (2648-2672) |
+| `seekMem` | the memtable branch of `skip_user_key`, `matches!(lvl, LevelIter::Memtable(_))` (1489-1500) |
+| `stepTable` | the table branch of `skip_user_key`: `else` at 1501, step loop 1502-1508 |
+| `skipAll` | the whole loop over levels in `skip_user_key` (1485-1511); `current_is_memtable` (1441-1444) is the caller's gate on the level holding the current entry, at 2333 and 2660, and `matches!(lvl, LevelIter::Memtable(_))` at 1489 selects the branch inside `skip_user_key` |
+| `StepU` | one `advance` of the level whose head is a version of `u` (2340, 2667) |
+| `Steps` | the callers' repeated advance loop (2317-2344 and 2649-2671) |
+| `NoUHead` | the callers' stop condition `uk != user_key` (2326 and 2653) |
 | `MemberGEAll` | follows from the merged head being the smallest key across levels at the moment it is on `u` |
 
 How to read the Lean: `def` defines a function or a property, `structure`
@@ -191,7 +196,7 @@ def WellFormed (k : IKey) : Prop :=
 -- The last trailer byte is a value type no larger than 2 (the largest is a merge operand).
     ∃ vt, k.trailer.getLast? = some vt ∧ vt ≤ 2
 
--- The skip probe is the user key followed by nine 255 bytes, exactly what `above_all_versions_into` builds (src/engine/iterator.rs:126).
+-- The skip probe is the user key followed by nine 255 bytes, exactly what `above_all_versions_into` builds (src/engine/iterator.rs:127).
 def probe (u : UKey) : IKey := ⟨u, List.replicate 9 255⟩
 
 -- A prefix of byte values ending in a byte below 255 sorts below the same number of 255 bytes.

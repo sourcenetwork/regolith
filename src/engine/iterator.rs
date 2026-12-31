@@ -122,7 +122,8 @@ const MAX_SEQUENTIAL_VERSION_SKIPS: usize = 1;
 /// of any greater user key, as proved in
 /// `proofs/lean/Regolith/IteratorSkipVersions.lean`;
 /// `proofs/tla/IteratorSkipVersions.tla` checks, with writers inserting, that
-/// a seek to it and single steps read the same next key from one state.
+/// a seek to it and a walk of single steps each land on the smallest greater
+/// user key in the memtable at the moment they land.
 fn above_all_versions_into(buf: &mut InlineBuf, user_key: &[u8]) {
     buf.clear();
     buf.extend_from_slice(user_key);
