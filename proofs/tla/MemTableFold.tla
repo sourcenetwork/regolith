@@ -88,9 +88,9 @@
 \* RefRead: RegolithEngine::get_with_merge (src/engine/mod.rs:1937) over
 \*   MemTable::collect_merge_chain (src/engine/memtable/key_walk.rs:78).
 \* ReadPoint: same collect_merge_chain walk.
-\* ReadScan: MemtableLevelIter (src/engine/iterator.rs:266), its fold_of
-\*   (src/engine/iterator.rs:460), step_forward (iterator.rs:501) and
-\*   step_backward (iterator.rs:551) handling the from filter, the sticky
+\* ReadScan: MemtableLevelIter (src/engine/iterator.rs:267), its fold_of
+\*   (src/engine/iterator.rs:461), step_forward (iterator.rs:502) and
+\*   step_backward (iterator.rs:552) handling the from filter, the sticky
 \*   plan (planned/plan_key), served, and the skip past covered entries.
 \* FoldKind/FoldStale: commit/read_rules.rs:534, ReadRule::Parts and touches.
 \* INV_Reads: every_snapshot_reads_as_the_unfolded_memtable_does
