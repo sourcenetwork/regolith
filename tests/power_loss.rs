@@ -707,12 +707,11 @@ fn a_power_cut_during_a_manifest_append_keeps_every_acknowledged_write() {
 /// regolith's open path replays the surviving WALs into a memtable, creates a
 /// new WAL, rewrites the recovered memtable into it, fsyncs it and only then
 /// removes the old WALs (`src/engine/mod.rs`). The second cut is placed on
-/// that fsync, before it takes effect: the end of the window in which two
-/// copies of the same data exist and one of them is not durable. A reference
-/// copy of the directory is taken before the second child runs, recovered
-/// separately, and its prefix length is the yardstick: the twice-cut
-/// database must recover to exactly the same length, and a third reopen must
-/// not move it again.
+/// that fsync, before it takes effect, when two copies of the same data exist
+/// and the new one is not durable. A reference copy of the directory is taken
+/// before the second child runs, recovered separately, and its prefix length
+/// is the yardstick: the twice-cut database must recover to exactly the same
+/// length, and a third reopen must not move it again.
 ///
 /// Catches: a recovery that removes or truncates the source WAL before its
 /// replacement is durable, one that is not idempotent across repeated

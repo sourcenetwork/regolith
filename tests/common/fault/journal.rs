@@ -332,11 +332,11 @@ impl Journal {
     /// `durable`, the new log and then its directory had been synced, and
     /// nothing else under the log directory; otherwise neither had.
     ///
-    /// For an unsealed log and a recovery that fits one 64 KiB rewrite group:
-    /// a sealed log stages and syncs its stamp first. The new log then
-    /// holds two writes, its stamp and the rewrite. An open that rewrote
-    /// nothing also writes twice when it closes, but its second write is a
-    /// CLOSE record, which is shorter than the stamp.
+    /// For an unsealed log (a sealed one stages and syncs its stamp first) and
+    /// a recovery that fits one 64 KiB rewrite group, the new log holds two
+    /// writes, its stamp and the rewrite. An open that rewrote nothing also
+    /// writes twice when it closes, but its second write is a CLOSE record,
+    /// which is shorter than the stamp.
     pub fn assert_killed_after_recovery_rewrite(&self, durable: bool) {
         let written: Vec<u64> = self
             .writes_to("/wal/")
