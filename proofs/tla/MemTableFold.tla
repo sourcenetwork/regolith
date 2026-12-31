@@ -95,8 +95,8 @@
 \* FoldKind/FoldStale: commit/read_rules.rs:534, ReadRule::Parts and touches.
 \* INV_Reads: every_snapshot_reads_as_the_unfolded_memtable_does
 \*   (src/engine/memtable/fold/tests.rs:256).
-\* INV_Scan: fold_scan_tests (src/engine/iterator.rs:2979) and
-\*   fold_cursor_tests (src/engine/iterator.rs:3332).
+\* INV_Scan: fold_scan_tests (src/engine/iterator.rs:2982) and
+\*   fold_cursor_tests (src/engine/iterator.rs:3335).
 \* INV_Validation: read_rules.rs:379 fold_validation_tests.
 \* INV_Budget: the_fold_index_holds_no_fold_past_its_budget
 \*   (src/engine/memtable/fold/tests.rs:1016).

@@ -57,7 +57,7 @@
 //!   [`LookupKey::from_prefixed`].
 //! - **Merge-operand chains**: [`RegolithIterator::collapse_merge_chain_forward`]
 //!   visits every operand in a rewritten key's chain.
-//! - **Table-only versions**: [`RegolithIterator::skip_user_key`] runs only
+//! - **Table-only versions**: [`MergingIter::skip_user_key`] runs only
 //!   while the current entry is in a memtable; versions that live only in
 //!   SSTables are stepped one at a time, as on main.
 //!
@@ -2804,10 +2804,11 @@ mod version_skip_tests {
         iter.next();
         assert_eq!(iter.key(), Some(key(b"b").as_slice()));
         assert_eq!(iter.value(), Some(b"live".as_slice()));
-        // Exactly 4: the newest `a` twice (emitted, then consumed), the one
-        // older version where the seek fires, and `b`. A skip threshold of 0
-        // visits 3; one of 8 visits 11.
+        // Exactly 4: the newest `a` once (emitted; the advance off it is not
+        // counted), two older versions (the seek fires on the second), and
+        // `b`. A skip threshold of 0 visits 3; one of 8 visits 11.
         assert_eq!(iter.visited, 4);
+        assert!(!iter.inner.skip_target.spilled(), "the probe left the stack");
         iter.next();
         assert!(!iter.valid());
         assert!(iter.status().is_ok());
@@ -2863,7 +2864,9 @@ mod version_skip_tests {
         }
         assert!(iter.status().is_ok());
         assert_eq!(rest, vec![key(b"b"), key(b"c")]);
-        assert!(iter.visited <= 30, "visited {}", iter.visited);
+        // 5: the newest `a`, two older versions (the seek fires on the
+        // second), `b` and `c`.
+        assert!(iter.visited <= 5, "visited {}", iter.visited);
         // Table levels step through a skipped key's versions rather than
         // seek: a seek there measured 4.3% slower on cold table scans.
         assert!(
