@@ -120,9 +120,9 @@ const MAX_SEQUENTIAL_VERSION_SKIPS: usize = 1;
 /// [`INTERNAL_KEY_SUFFIX_LEN`] `0xff` bytes. Under the internal-key order
 /// this probe sits above every version of `user_key` and below every version
 /// of any greater user key, as proved in
-/// `proofs/lean/Regolith/IteratorSkipVersions.lean`, and its position
-/// against a concurrently written memtable is modelled in
-/// `proofs/tla/IteratorSkipVersions.tla`.
+/// `proofs/lean/Regolith/IteratorSkipVersions.lean`;
+/// `proofs/tla/IteratorSkipVersions.tla` checks, with writers inserting, that
+/// a seek to it and single steps read the same next key from one state.
 fn above_all_versions_into(buf: &mut InlineBuf, user_key: &[u8]) {
     buf.clear();
     buf.extend_from_slice(user_key);
@@ -1490,7 +1490,7 @@ impl MergingIter {
                 if on_key(lvl) {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidData,
-                        "the store returned keys out of order while skipping older versions of a key; the data may be corrupt: restore the database from a backup.",
+                        "a seek past every version of a key landed on that key again, so the engine's key ordering disagrees with itself; reopen the database, and report a regolith bug if this happens again.",
                     ));
                 }
                 #[cfg(test)]
@@ -2804,8 +2804,10 @@ mod version_skip_tests {
         iter.next();
         assert_eq!(iter.key(), Some(key(b"b").as_slice()));
         assert_eq!(iter.value(), Some(b"live".as_slice()));
-        // Without the seek the step walks all VERSIONS - 1 older versions.
-        assert!(iter.visited <= 4, "visited {}", iter.visited);
+        // Exactly 4: the newest `a` twice (emitted, then consumed), the one
+        // older version where the seek fires, and `b`. A skip threshold of 0
+        // visits 3; one of 8 visits 11.
+        assert_eq!(iter.visited, 4);
         iter.next();
         assert!(!iter.valid());
         assert!(iter.status().is_ok());
