@@ -263,7 +263,7 @@ import Regolith.ReadPlan
 -- seeking memtable levels while stepping table levels lands where repeated
 -- advances past the group land. The skip runs while writers insert into the
 -- active memtable, which a TailingIter at u64::MAX reads (src/tailing.rs:89, 215);
--- `proofs/tla/IteratorSkipVersions.tla` checks a model whose Insert lands
--- anywhere, including below the cursor, still lands the two strategies on the
--- same next user key.
+-- `proofs/tla/IteratorSkipVersions.tla` checks a small model in which writers
+-- insert anywhere while one walk steps and another seeks: once both have
+-- finished, they read the same next user key from one state of the memtable.
 import Regolith.IteratorSkipVersions

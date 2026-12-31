@@ -1490,15 +1490,18 @@ tla:
     # A forward scan skips a rewritten key's older versions by seeking the
     # active memtable to a probe while writers insert concurrently and
     # TailingIter reads at u64::MAX. The pipeline applies in ring order; the
-    # model lets a version land anywhere, which covers it. In any one state of
-    # the memtable, the seek and repeated advances must land on the same next
-    # user key.
+    # model lets a version land anywhere, which covers it. A stepping walk and
+    # a seeking walk each keep a position of their own; once both have
+    # finished, they must read the same next user key from one state of the
+    # memtable. One RED plants a probe that goes too far, the other a stepping
+    # walk that does not stop at a different user key.
     # Lean: Regolith/IteratorSkipVersions.lean, probe_ordering,
     # probe_below_greater, skip_lands_where_advances,
     # skip_lands_after_repeated_advances, skip_unique_after_advances.
     spec=IteratorSkipVersions
     check MC_IteratorSkipVersions_Green                  GREEN
     check MC_IteratorSkipVersions_Red_ProbeCrossesNext   RED SameNextUserKey
+    check MC_IteratorSkipVersions_Red_StepCrossesNext    RED SameNextUserKey
     # Lazy kovan-reclaimed sorted range index over `TxnBuffer` for uncommitted
     # range scans. Lean: Regolith/TxnBufferRangeIndex.lean,
     # withMerged_preserves_inv, collectMatchingKeys_mem, inv_reachable,

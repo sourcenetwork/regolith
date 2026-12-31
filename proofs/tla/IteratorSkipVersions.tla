@@ -15,43 +15,51 @@
 \* written during the skip are visible to the scan. The commit pipeline
 \* applies sequence numbers in ring order as the last act of deciding
 \* (src/engine/commit/pipeline.rs:17-22), so a new version of `u` normally
-\* lands below the cursor. The model's Insert lets a version of `u` or of a
-\* later key land anywhere, including below the cursor: it over-approximates
-\* what the pipeline produces, so the GREEN result covers the real case. The
-\* exact probe sorts below every greater user key, so only versions of `u`
-\* can land between the cursor and the probe.
+\* sorts before the cursor. The model's Insert lets a version of any key land
+\* anywhere, before or after either walk's position, which over-approximates
+\* what the pipeline produces.
+\*
+\* The model runs both ways over one memtable. Each walk has a position of
+\* its own, which only its own action moves, and each reads its next user key
+\* from the first entry after that position.
 \*
 \* Tiny example. User key `1` was written at sequence 3 (the version the
-\* caller saw), at sequence 2 and at sequence 1, and user key `2` was
-\* written at sequence 1. The internal-key order is newest sequence first
-\* inside one user key, then the next user key:
-\*   `[1/3, 1/2, 1/1, 2/1]`.
-\* Stepping past `1` consumes `1/2` and `1/1` and lands on `2/1`. Seeking to
-\* the exact probe of `1` lands on `2/1` in one step. If a writer inserts
-\* `1/4` while the cursor is at `1/3`, it sorts before the cursor and both
-\* ways still land on `2/1`. If a writer inserts `1/0` (an older version),
-\* it sorts between the cursor and the probe and both ways still land on
-\* `2/1`. If a writer inserts `2/2` or `2/3`, both ways still land on key 2.
+\* caller saw), at sequence 2 and at sequence 1, and user keys `2` and `3`
+\* were written at sequence 1. The internal-key order is newest sequence
+\* first inside one user key, then the next user key:
+\*   `[1/3, 1/2, 1/1, 2/1, 3/1]`.
+\* Stepping past `1` consumes `1/2` and `1/1` and reads `2/1` next. Seeking
+\* to the exact probe of `1` reads `2/1` next after one move. If a writer
+\* inserts `1/4`, it sorts before both walks and both still read key 2. If a
+\* writer inserts `1/0` (an older version), the stepping walk has one more
+\* version to consume and the probe is already past it: both read key 2. If a
+\* writer inserts `2/2` or `2/3`, both still read key 2.
 \*
-\* What must never happen: the two ways must never land on different next
-\* user keys. A probe whose position sorts at or above the next user key
-\* crosses into it, so seeking skips that key's first version while stepping
-\* lands on it; MC_*_Red_* plants that bug and must break
-\* `SameNextUserKey`.
+\* What must never happen: once both walks have finished, they must never
+\* read different next user keys from one state of the memtable. Two bugs can
+\* cause that, and each has a RED configuration that plants it and must break
+\* `SameNextUserKey`: a probe whose position sorts at or above the next user
+\* key, so seeking goes past that key; and a stepping walk that does not stop
+\* at a different user key, so it consumes that key too.
 \*
 \* CORRESPONDENCE TO THE CODE (src/engine/iterator.rs):
 \*   action/variable         Rust it mirrors
-\*   entries                 the internal entries of the active memtable's
-\*                           level cursor, sorted by compare_internal_keys
+\*   entries                 the internal entries of the active memtable,
+\*                           sorted by compare_internal_keys
 \*                           (src/engine/internal_key.rs:75)
-\*   cursor EntryAt(u, s)    the level cursor sitting on the newest version
-\*                           of `u` the caller already emitted,
-\*                           current_idx (src/engine/iterator.rs:1367) and
+\*   stepPos                 the level cursor of the walk that steps: it
+\*                           starts on the newest version of `u` the caller
+\*                           emitted, current_idx (src/engine/iterator.rs:1367),
+\*                           and is the last entry
 \*                           consume_curr_user_key_forward (:2304) or
-\*                           consume_user_key_forward (:2647)
-\*   Step                    one lvl.advance() inside the caller's loop
-\*                           (src/engine/iterator.rs:2339, 2666), which
-\*                           table levels and the no-skip path use
+\*                           consume_user_key_forward (:2647) has consumed
+\*   seekPos                 the level cursor of the walk that seeks: on the
+\*                           same version, then at the probe
+\*   Step                    one advance past a version of `u`: those loops'
+\*                           self.inner.advance() (:2339, 2666), or a table
+\*                           level's lvl.advance() in skip_user_key (:1502)
+\*   Stop = "AtOtherKey"     the loops' stop at a different user key
+\*                           (:2325, 2652)
 \*   Seek                    above_all_versions_into (:126) followed by
 \*                           lvl.seek in skip_user_key (:1489)
 \*   ProbePos                above_all_versions_into (:126): user key `u`
@@ -60,11 +68,12 @@
 \*                           while the iterator is pinned to it; the probe is
 \*                           rebuilt for the current key once per skip
 \*                           (:1483)
-\*   AdvanceLanding          where the caller's advance loop stops: the
-\*                           first key of a user key greater than `u`
-\*                           (the `uk != user_key` stop at :2325, 2652)
-\*   SeekLanding             where the memtable seek to the probe lands:
-\*                           the key after the probe (:1488-1495)
+\*   StepDone                the stepping loop has nothing of `u` left to
+\*                           consume
+\*   SeekDone                the memtable seek to the probe has run
+\*                           (:1488-1495)
+\*   KeyAfter(stepPos)       the user key the stepping loop stops on
+\*   KeyAfter(seekPos)       the user key the memtable seek lands on
 \*   SameNextUserKey         the posted skip law: a seek and repeated
 \*                           advances land on the same next user key;
 \*                           proved for every static list in
@@ -74,27 +83,36 @@
 \*   - Other levels. The model is one level's cursor. Each level is skipped
 \*     by the same rule and pick_smallest then takes the smallest head, so
 \*     the same argument applies per level.
+\*   - The mix the scan runs, a step and then a seek. A seek lands by the
+\*     probe alone, wherever the cursor was, so it is the seek walk's move.
 \*   - Value types and the exact trailer bytes. Only the order matters:
 \*     newer sequence numbers sort first within a user key, and any real
 \*     trailer sorts below the probe's all-0xff trailer.
-\*   - A scan that stops before seeing the next key. The invariant concerns
-\*     what the two strategies do to the cursor, not when the caller reads.
+\*   - Two walks read in different states of the memtable. A walk that runs
+\*     later may see a key the earlier one did not, so the invariant compares
+\*     the two only within one state.
 \*
 \* CONFIGURATIONS:
-\*   MC_IteratorSkipVersions_Green  the exact probe, writers inserting
-\*                                  versions of `u` and the next key in any
-\*                                  order: both strategies land on key 2.
+\*   MC_IteratorSkipVersions_Green  the exact probe and the stop at a
+\*                                  different user key, writers inserting
+\*                                  versions of keys 1, 2 and 3 in any order:
+\*                                  both walks read key 2.
 \*   MC_IteratorSkipVersions_Red_ProbeCrossesNext
 \*                                  the probe's position sorts at or above
-\*                                  the next user key 2: seeking lands past
-\*                                  key 2 while stepping lands on it, and
+\*                                  the next user key 2: seeking reads key 3
+\*                                  while stepping reads key 2, and
 \*                                  SameNextUserKey breaks.
+\*   MC_IteratorSkipVersions_Red_StepCrossesNext
+\*                                  the stepping walk has no stop at a
+\*                                  different user key: it consumes key 2 and
+\*                                  reads key 3 while seeking reads key 2,
+\*                                  and SameNextUserKey breaks.
 \* Numbers, sequences and sets of entries.
 EXTENDS Naturals, FiniteSets
 
 \* The fixed inputs of a configuration.
 CONSTANTS
-  \* The user keys in the database, `u` and the next user key.
+  \* The user keys in the database: `u` and two greater user keys.
   Keys,
   \* The current user key whose older versions are being skipped.
   U,
@@ -103,18 +121,22 @@ CONSTANTS
   \* The sequence number of the version the caller already emitted.
   StartSeq,
   \* "Exact" for the real probe, or "TooHigh" for a probe at or above the next key.
-  Probe
+  Probe,
+  \* "AtOtherKey" for the real stepping loop, or "Never" for one that walks on.
+  Stop
 
 \* The current key is one of the user keys.
 ASSUME U \in Keys
-\* The next numeric user key is in the database, so a bad probe can cross it.
-ASSUME U + 1 \in Keys
+\* The next two numeric user keys are in the database, so a walk that goes too far reads another key.
+ASSUME {U + 1, U + 2} \subseteq Keys
 \* The caller's version has a sequence number a writer can assign.
 ASSUME StartSeq \in 1..MaxSeq
 \* The probe is either exact or the planted bug.
 ASSUME Probe \in {"Exact", "TooHigh"}
+\* The stepping loop either stops at a different user key or has the planted bug.
+ASSUME Stop \in {"AtOtherKey", "Never"}
 
-\* No next user key exists, for the advance and seek landings.
+\* No next user key exists.
 NoKey == 0
 
 \* One internal entry: a user key and its sequence number.
@@ -159,24 +181,28 @@ NextEntry(pos, es) == MinEntry(EntriesAfter(pos, es))
 VARIABLES
   \* The internal entries in the active memtable, a set in no stored order.
   entries,
-  \* Where the scan's cursor is: on a version of U, or at the probe.
-  cursor
+  \* Where the stepping walk is: on the last entry it consumed.
+  stepPos,
+  \* Where the seeking walk is: on the caller's version of U, or at the probe.
+  seekPos
 
-\* Both variables, for "nothing else changes".
-vars == <<entries, cursor>>
+\* All variables, for "nothing else changes".
+vars == <<entries, stepPos, seekPos>>
 
 \* The start: the caller has seen U at StartSeq and a writer has already put
-\* one version of the next key in the memtable; no older version of U is
-\* there yet, so the inserter must add it during the skip.
+\* one version of each of the two next keys in the memtable; no older version
+\* of U is there yet, so the inserter must add it during the skip.
 Init ==
-  \* The memtable holds the caller's version and one version of the next key.
-  /\ entries = {Entry(U, StartSeq), Entry(U + 1, 1)}
-  \* The cursor sits on the version the caller just emitted.
-  /\ cursor = EntryAt(U, StartSeq)
+  \* The memtable holds the caller's version and one version of each greater key.
+  /\ entries = {Entry(U, StartSeq), Entry(U + 1, 1), Entry(U + 2, 1)}
+  \* The stepping walk starts on the version the caller just emitted.
+  /\ stepPos = EntryAt(U, StartSeq)
+  \* The seeking walk starts on the same version.
+  /\ seekPos = EntryAt(U, StartSeq)
 
 \* A writer inserts a version of any key with any sequence number not yet
-\* present; it may land anywhere, including below the cursor, which
-\* over-approximates what the pipeline produces.
+\* present; it may land anywhere, before or after either walk's position,
+\* which over-approximates what the pipeline produces.
 Insert(k, s) ==
   \* A user key the database knows and a sequence number a writer may use.
   /\ k \in Keys /\ s \in 1..MaxSeq
@@ -184,52 +210,47 @@ Insert(k, s) ==
   /\ Entry(k, s) \notin entries
   \* The new version joins the memtable.
   /\ entries' = entries \cup {Entry(k, s)}
-  \* Inserting does not move the cursor.
-  /\ UNCHANGED cursor
+  \* Inserting moves neither walk.
+  /\ UNCHANGED <<stepPos, seekPos>>
 
-\* The stepping strategy: consume the next version of U one at a time.
+\* The stepping strategy: the loop consumes the next entry, one at a time.
 Step ==
-  \* The cursor sits on an entry.
-  /\ cursor.kind = "entry"
-  \* There is a next entry after it, and that entry is another version of U.
-  /\ HasNext(cursor, entries) /\ NextEntry(cursor, entries).key = U
-  \* Move the cursor onto that next version of U.
-  /\ cursor' = EntryAt(NextEntry(cursor, entries).key, NextEntry(cursor, entries).seq)
-  \* The memtable does not change.
-  /\ UNCHANGED entries
+  \* There is an entry after the stepping walk's position.
+  /\ HasNext(stepPos, entries)
+  \* The loop's stop: it consumes only versions of U. "Never" is the planted bug.
+  /\ (Stop = "AtOtherKey" => NextEntry(stepPos, entries).key = U)
+  \* Move the stepping walk onto that entry.
+  /\ stepPos' = EntryAt(NextEntry(stepPos, entries).key, NextEntry(stepPos, entries).seq)
+  \* The memtable and the seeking walk do not change.
+  /\ UNCHANGED <<entries, seekPos>>
 
-\* The seek strategy: jump the cursor to the probe above all versions of U.
+\* The seek strategy: jump to the probe above all versions of U.
 Seek ==
-  \* The cursor sits on an entry.
-  /\ cursor.kind = "entry"
+  \* The seeking walk has not sought yet.
+  /\ seekPos.kind = "entry"
   \* Jump it to the probe position.
-  /\ cursor' = ProbePos
-  \* The memtable does not change.
-  /\ UNCHANGED entries
+  /\ seekPos' = ProbePos
+  \* The memtable and the stepping walk do not change.
+  /\ UNCHANGED <<entries, stepPos>>
 
-\* The next user key reached by stepping past every version of U from the
-\* start entry, ignoring newer versions that sort before the start entry.
-AdvanceLanding ==
-  \* Entries strictly after the version the caller emitted.
-  LET after == EntriesAfter(EntryAt(U, StartSeq), entries)
-  \* Entries after the start that are not older versions of U.
-      others == {e \in after : e.key # U}
-  \* If none remain, there is no next key; otherwise take the smallest.
-  IN IF others = {} THEN NoKey ELSE MinEntry(others).key
-
-\* The next user key reached by seeking to the probe.
-SeekLanding ==
-  \* Entries strictly after the probe position.
-  LET after == EntriesAfter(ProbePos, entries)
-  \* If none remain, there is no next key; otherwise take the smallest.
-  IN IF after = {} THEN NoKey ELSE MinEntry(after).key
-
-\* Everything that can happen: the inserter, the stepping strategy, or the
-\* seek strategy.
+\* Everything that can happen: the inserter, a step, or the seek.
 Next == \E k \in Keys, s \in 1..MaxSeq : Insert(k, s) \/ Step \/ Seek
 
 \* The run: start in Init and take steps of Next, with stuttering allowed.
 Spec == Init /\ [][Next]_vars
+
+\* ---------------------------------------------------------------------------
+\* What the walks read
+\* ---------------------------------------------------------------------------
+
+\* The user key of the first entry after `pos`: the key a walk there reads next.
+KeyAfter(pos) == IF HasNext(pos, entries) THEN NextEntry(pos, entries).key ELSE NoKey
+
+\* The stepping walk has finished: no version of U is right after its position.
+StepDone == KeyAfter(stepPos) # U
+
+\* The seeking walk has finished: it is at the probe.
+SeekDone == seekPos.kind = "probe"
 
 \* ---------------------------------------------------------------------------
 \* What must be true
@@ -239,17 +260,19 @@ Spec == Init /\ [][Next]_vars
 TypeOK ==
   \* The memtable holds only real entries for the configured keys and sequences.
   /\ entries \subseteq {Entry(k, s) : k \in Keys, s \in 1..MaxSeq}
-  \* The cursor is either on an entry or at the probe.
-  /\ cursor.kind \in {"entry", "probe"}
-  \* The cursor's key is one of the keys or the crossed-to key of the bad probe.
-  /\ cursor.key \in Keys \cup {U + 1}
-  \* A cursor on an entry carries a real sequence number.
-  /\ (cursor.kind = "entry" => cursor.seq \in 1..MaxSeq)
+  \* The stepping walk is always on an entry.
+  /\ stepPos.kind = "entry" /\ stepPos.key \in Keys /\ stepPos.seq \in 1..MaxSeq
+  \* The seeking walk is either on an entry or at the probe.
+  /\ seekPos.kind \in {"entry", "probe"}
+  \* Its key is one of the configured keys, the bad probe's included.
+  /\ seekPos.key \in Keys
+  \* On an entry, it carries a real sequence number.
+  /\ (seekPos.kind = "entry" => seekPos.seq \in 1..MaxSeq)
 
-\* Once the cursor sits at the probe, the next key it lands on is the key
-\* repeated advances past U find in the same memtable, whatever the inserter
-\* added before. Both landings read one state: two scans that see different
-\* insertions may still land on different keys.
-SameNextUserKey == cursor.kind = "probe" => AdvanceLanding = SeekLanding
+\* Once both walks have finished, the next key stepping reads is the next key
+\* seeking reads, whatever the inserter added before. Both are read from one
+\* state of the memtable: two walks that see different insertions may still
+\* read different keys.
+SameNextUserKey == StepDone /\ SeekDone => KeyAfter(stepPos) = KeyAfter(seekPos)
 
 ====
