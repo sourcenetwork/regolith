@@ -45,8 +45,10 @@
 \* probe whose position sorts at or above the next user key; a stepping walk
 \* that does not stop at a different user key; and a stepping walk that stops
 \* only at the key that was next when the skip began, so it consumes a key a
-\* writer put in before that one. The last one goes wrong only because of an
-\* insert.
+\* writer put in before that one. That last walk is right on a list that does
+\* not change and goes wrong only when a writer inserts during the skip. (The
+\* probe bug also needs an insert in this model, because key 2 is not in the
+\* memtable at the start, but it is wrong on any list that holds key 2.)
 \*
 \* CORRESPONDENCE TO THE CODE (src/engine/iterator.rs unless noted):
 \*   action/variable         Rust it mirrors
