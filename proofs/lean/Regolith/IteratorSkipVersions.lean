@@ -169,9 +169,9 @@ theorem UKey.lt_asymm {a b : UKey} (h : a < b) : ¬ b < a := List.lt_asymm h
 theorem IKey.lt_asymm {a b : IKey} (h : a.lt b) : ¬ b.lt a := by
 -- Unfold the definition of internal-key order in the assumptions and the goal.
   unfold IKey.lt at *
--- The assumption splits into the cases 'user keys compare' or 'same user key, trailers compare'.
+-- Suppose the reverse order `b < a` holds, and split it: `b` has the smaller user key, or the user keys are equal and `b` has the smaller trailer.
   rintro (hu | ⟨hu, ht⟩)
--- In the first case, both keys share their user-key comparison; split on which side is smaller.
+-- First case, `b.user < a.user`: split `a < b` the same two ways, a smaller `a.user` or equal user keys.
   · rcases h with hv | ⟨hv, _⟩
 -- If the two user-key comparisons are both strict less-than, they contradict each other.
     · exact List.lt_asymm hv hu
@@ -179,7 +179,7 @@ theorem IKey.lt_asymm {a b : IKey} (h : a.lt b) : ¬ b.lt a := by
     · rw [← hv] at hu
 -- A list cannot be strictly smaller than itself, so this user-key comparison is impossible.
       exact List.lt_irrefl _ hu
--- In the second case, the assumption lives on the trailers; split on its shape.
+-- Second case, equal user keys and a smaller trailer in `b`: split `a < b` the same two ways.
   · rcases h with hv | ⟨hv, ht2⟩
 -- If the first comparison is a user-key order, the equality of user keys rewrites it to `a.user < a.user`.
     · rw [hu] at hv
@@ -237,7 +237,7 @@ theorem pre_lt_replicate :
           omega
 -- Replace `x` by 255 throughout the goal.
         subst heq
--- Now the head bytes agree; drop the equal heads and compare the tails.
+-- Move the head byte out in front of the appended `b`, so that both lists visibly start with 255.
         simp only [List.cons_append]
 -- The tails compare by the inductive claim, so the whole list is smaller.
         exact List.Lex.cons ih
@@ -258,13 +258,13 @@ theorem trailer_lt_probe {t : List Nat} {vt : Nat}
   have hlen2 : (pre ++ [vt]).length = pre.length + 1 := by simp
 -- Since the whole trailer has length nine, the prefix has length eight.
   have hprelen : pre.length + 1 = 9 := by
--- Rewrite the length facts so the trailer is eight bytes plus a final byte.
+-- Read `pre.length + 1` back as the length of `pre ++ [vt]`, which is the trailer, whose length is nine.
     rw [← hlen2, ← ht, hlen]
 -- Apply the bounded-prefix claim to the eight-byte prefix ending in `vt`, which is below 255.
   have hlt := pre_lt_replicate pre vt hpre (by omega)
--- Rewrite the prefix length to nine, matching the bound in the claim.
+-- In the claim, rewrite the number of 255 bytes, `pre.length + 1`, to nine.
   rw [hprelen] at hlt
--- Replace the prefix plus final byte by the whole trailer.
+-- In the goal, write the trailer as its prefix followed by its final byte.
   rw [ht]
 -- The claim says exactly that the trailer is smaller than nine 255 bytes.
   exact hlt
@@ -275,7 +275,7 @@ theorem key_lt_own_probe {u : UKey} {k : IKey} (hk : WellFormed k)
     (heq : k.user = u) : k.lt (probe u) := by
 -- Unpack the well-formedness assumptions into the length, byte bound, last byte, and value-type bound.
   obtain ⟨hlen, hle, vt, hlast, hvt⟩ := hk
--- Rewrite the user key of the key to `u`.
+-- Rewrite `u` in the goal as the key's own user key.
   rw [← heq]
 -- The user keys agree and the trailer is below the probe trailer, so the key is smaller.
   exact Or.inr ⟨rfl, trailer_lt_probe hlen hle hlast hvt⟩
@@ -639,7 +639,7 @@ theorem exists_u_head_of_pos {u : UKey} : ∀ {ls : Levels},
   induction ls with
 -- The empty stack has zero total, which contradicts the positive count.
   | nil =>
--- Name the hypotheses of the sorted and lower-bound assumptions and the positive total.
+-- Take the three assumptions; only the positive total is needed, so only it is named.
     intro _ _ hpos
 -- The empty stack's total is zero, contradicting positivity.
     simp [totalU] at hpos
@@ -783,7 +783,7 @@ theorem skipAll_dropKey {u : UKey} (kinds : List Bool) {ls : Levels}
     | nil => simp at hlen
 -- Both non-empty: skip the first level and recurse on the tail.
     | cons l rest =>
--- Peel one off the length equality on both sides.
+-- Write both list lengths as the tail's length plus one.
       simp only [List.length_cons] at hlen
 -- The tails have equal lengths.
       have hlen' : restKind.length = rest.length := Nat.succ.inj hlen
@@ -853,17 +853,17 @@ theorem noUHead_dropKey_self {u : UKey} {ls : Levels}
         have ha_ge : UKey.le u a.user := hmem a (by simp)
 -- Assume for contradiction that `k`'s user key is `u`.
         intro hku
--- Rewrite `u` as `k`'s user key in the comparison with the head.
+-- Rewrite `k`'s user key as `u` in the comparison with the head.
         rw [hku] at hk_ge
 -- Split the comparison into equality or strict order.
         rcases hk_ge with heq | hlt
 -- Equality contradicts the head not being on `u`.
         · exact hne heq
--- Strict order says the head's user key is smaller than `k`'s, which is `u`.
+-- The head's user key is below `k`'s, which is `u`; split the lower bound on the head, `u` equal to its user key or below it.
         · rcases ha_ge with hge | hgt
--- That contradicts `u` being at most the head's user key (equality case).
+-- If `u` equals the head's user key, that contradicts the head not being on `u`.
           · exact hne hge.symm
--- And it contradicts `u` being at most the head's user key (strict case).
+-- If `u` is below the head's user key, it cannot also be above it.
           · exact UKey.lt_asymm hlt hgt
 -- So dropping `u` leaves the level unchanged.
     have hdrop : dropKey u l = l := dropKey_eq_self_of_no_mem hno_all
@@ -974,7 +974,7 @@ theorem stepU_total {u : UKey} {l l' : Levels} (h : StepU u l l') :
       _ = (totalU u pre + (countU u rest + totalU u post)) + 1 := by omega
 -- Put the total back over the stack after the advance.
       _ = totalU u (pre ++ rest :: post) + 1 := by
--- Recombine the prefix and suffix sums.
+-- Split the new stack's total into the same three parts, so that both sides are the same sum.
               rw [totalU_append, totalU_cons]
 
 -- If versions of `u` remain, some advance on a `u`-headed level is possible.
@@ -985,7 +985,7 @@ theorem exists_stepU_of_pos {u : UKey} {ls : Levels}
     ∃ ls', StepU u ls ls' := by
 -- Get a level `l` in the stack whose head `k` has user key `u`.
   obtain ⟨l, hl, k, rest, he, hk⟩ := exists_u_head_of_pos hs hm hpos
--- Write `l` as `pre` before and `post` after some position in the stack.
+-- Split the stack around `l`: the levels `pre` before it, then `l`, then the levels `post` after it.
   obtain ⟨pre, post, hdecomp⟩ := List.mem_iff_append.mp hl
 -- Rewrite with the fact that the level is `k :: rest`.
   rw [he] at hdecomp
@@ -1072,7 +1072,7 @@ theorem exists_steps_noUHead {u : UKey} :
       exact ⟨ls'', Steps.head hstep hsteps, hno⟩
 -- If no version remains, take the empty run and check no head is on `u`.
     · refine ⟨ls, Steps.refl, ?_⟩
--- Take a level `l` with head `k` and tail `rest` in the stack.
+-- Take any level `l` of the stack with head `k` and tail `rest`, and suppose `k` is on `u`, to refute it.
       intro l hl k rest he hk
 -- In this branch the total is not positive (`¬ 0 < totalU u ls`), so as a natural number it is zero.
       have hzero : totalU u ls = 0 := by omega
