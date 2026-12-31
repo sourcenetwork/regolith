@@ -236,33 +236,39 @@ fn a_cut_at_any_wal_write_leaves_a_state_folds_read_as_the_operands_do() {
 /// log, after the first cut folded the hot key: the rewrite walks the
 /// entries and not the folds, so the second recovery must lose nothing the
 /// first would have kept, and must read the same state under both.
+///
+/// The open writes the new log's stamp, then the rewrite, then syncs it, and
+/// only then retires the old log. It is cut at both ends of that sync:
+///
+/// - just before it, so the power cut discards the rewrite and the old log is
+///   the only copy;
+/// - just after it, so both logs hold every operand and the next open replays
+///   each one twice, which must not count it twice.
 #[test]
 fn a_cut_inside_the_recovery_rewrite_keeps_the_folded_key_readable() {
-    let tmp = TempDir::new().unwrap();
-    let db = tmp.path().join("db");
-    let first = crash(&db, Trigger::wal_write(20));
-    let states = reference_states();
-    // The recovery a power cut interrupted is the one that replays the
-    // first cut's log; the reference for it is the same script.
-    let open_only = ChildSpec::new(Phase::Custom(OPEN_ONLY.into()), &db)
-        .durability(DurabilityMode::Immediate)
-        .write_buffer_size(8 << 20);
-    let second = CrashRun::new(open_only)
-        .trigger(Trigger::wal_write(1))
-        .timeout(Duration::from_secs(180))
-        .run();
-    second.assert_killed();
-    let popts = PowerLossOptions::default().tear(TearMode::Truncate);
-    fault::simulate_power_loss_with(&second.spec.db_path, &second.journal, CutPoint::End, &popts);
-    check_recovered(&db, &first);
-    // The interrupted rewrite changed nothing: the recovered state is still
-    // a prefix of the script, and it is the same prefix as without it.
-    let again = Db::open(&db, folding(DurabilityMode::Immediate)).unwrap();
-    let _ = again.get(HOT).unwrap();
-    let after = state(&again);
-    again.close().unwrap();
-    assert!(
-        states.contains(&after),
-        "an interrupted recovery rewrite left a state no prefix of the script writes"
-    );
+    for (trigger, syncs) in [
+        (Trigger::before_wal_fsync(1), 0),
+        (Trigger::wal_fsync(1), 1),
+    ] {
+        let tmp = TempDir::new().unwrap();
+        let db = tmp.path().join("db");
+        let first = crash(&db, Trigger::wal_write(20));
+        let open_only = ChildSpec::new(Phase::Custom(OPEN_ONLY.into()), &db)
+            .durability(DurabilityMode::Immediate)
+            .write_buffer_size(8 << 20);
+        let second = CrashRun::new(open_only)
+            .trigger(trigger)
+            .timeout(Duration::from_secs(180))
+            .run();
+        second.assert_killed();
+        second.journal.assert_killed_after_recovery_rewrite(syncs);
+        let popts = PowerLossOptions::default().tear(TearMode::Truncate);
+        fault::simulate_power_loss_with(
+            &second.spec.db_path,
+            &second.journal,
+            CutPoint::End,
+            &popts,
+        );
+        check_recovered(&db, &first);
+    }
 }

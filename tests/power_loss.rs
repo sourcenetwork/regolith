@@ -707,9 +707,9 @@ fn a_power_cut_during_a_manifest_append_keeps_every_acknowledged_write() {
 /// regolith's open path replays the surviving WALs into a memtable, creates a
 /// new WAL, rewrites the recovered memtable into it, fsyncs it and only then
 /// removes the old WALs (`src/engine/mod.rs`). The second cut is placed on
-/// the first write of that rewrite, which is the window in which two copies
-/// of the same data exist and one of them is not durable. A reference copy
-/// of the directory is taken before the second child runs, recovered
+/// that fsync, before it takes effect: the end of the window in which two
+/// copies of the same data exist and one of them is not durable. A reference
+/// copy of the directory is taken before the second child runs, recovered
 /// separately, and its prefix length is the yardstick: the twice-cut
 /// database must recover to exactly the same length, and a third reopen must
 /// not move it again.
@@ -758,17 +758,11 @@ fn a_power_cut_during_recovery_from_an_earlier_cut_loses_nothing_more() {
         .durability(DurabilityMode::Immediate);
     let (second, second_report) = crash_and_cut(
         interrupted,
-        Trigger::wal_write(1),
+        Trigger::before_wal_fsync(1),
         CutPoint::End,
         TearMode::Truncate,
     );
-    assert!(
-        second.journal.writes_to("/wal/").len() == 1,
-        "the second crash was meant to land on the first WAL write of the recovery, but \
-         {} WAL writes were recorded\n{}",
-        second.journal.writes_to("/wal/").len(),
-        second.journal,
-    );
+    second.journal.assert_killed_after_recovery_rewrite(0);
 
     let after = recovered_prefix(
         &db,
