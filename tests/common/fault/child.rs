@@ -184,6 +184,15 @@ impl Trigger {
             before: false,
         }
     }
+    /// Kill as the `nth` WAL sync is called, before it makes anything durable.
+    pub fn before_wal_fsync(nth: u64) -> Trigger {
+        Trigger::Syscall {
+            kind: DieKind::Fsync,
+            path_contains: "/wal/".to_string(),
+            nth,
+            before: true,
+        }
+    }
     pub fn wal_fsync(nth: u64) -> Trigger {
         Trigger::Syscall {
             kind: DieKind::Fsync,

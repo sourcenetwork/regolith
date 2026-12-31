@@ -327,6 +327,51 @@ impl Journal {
             .collect()
     }
 
+    /// Assert that an open was killed once it had rewritten the recovered
+    /// memtable into its new log and before it removed an old one. When
+    /// `durable`, the new log and then its directory had been synced, and
+    /// nothing else under the log directory; otherwise neither had.
+    ///
+    /// For an unsealed log (a sealed one stages and syncs its stamp first) and
+    /// a recovery that fits one 64 KiB rewrite group, the new log holds two
+    /// writes, its stamp and the rewrite. An open that rewrote nothing also
+    /// writes twice when it closes, but its second write is a CLOSE record,
+    /// which is shorter than the stamp.
+    pub fn assert_killed_after_recovery_rewrite(&self, durable: bool) {
+        let written: Vec<u64> = self
+            .writes_to("/wal/")
+            .iter()
+            .map(|write| write.written())
+            .collect();
+        assert!(
+            matches!(written[..], [stamp, rewrite] if rewrite > stamp),
+            "the open was meant to die after its log's stamp and the rewrite, but it wrote \
+             {written:?} bytes to its logs\n{self}"
+        );
+        let synced: Vec<&str> = self
+            .syncs_to("/wal")
+            .iter()
+            .map(|sync| {
+                if sync.path.ends_with("wal") {
+                    "directory"
+                } else {
+                    "log"
+                }
+            })
+            .collect();
+        let expected: &[&str] = if durable { &["log", "directory"] } else { &[] };
+        assert_eq!(
+            synced, expected,
+            "the open died on the wrong side of the rewrite's syncs\n{self}"
+        );
+        assert!(
+            !self.records.iter().any(|r| r.kind == OpKind::Unlink
+                && r.succeeded()
+                && r.path.to_string_lossy().contains("/wal/")),
+            "the open removed an old log before it was meant to die\n{self}"
+        );
+    }
+
     /// Every thread that performed a write. More than one means a
     /// background flush or compaction was writing concurrently.
     pub fn writing_tids(&self) -> BTreeSet<i64> {

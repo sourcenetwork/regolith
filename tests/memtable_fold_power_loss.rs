@@ -31,7 +31,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use common::fault::{
-    self, ChildSpec, CrashRun, CutPoint, Phase, PowerLossOptions, TearMode, Trigger,
+    self, ChildSpec, CrashRun, CutPoint, DieKind, Phase, PowerLossOptions, TearMode, Trigger,
 };
 use regolith::{Db, DurabilityMode, MergeOperator, Options, WriteOptions};
 use tempfile::TempDir;
@@ -179,9 +179,9 @@ fn crash(db: &std::path::Path, trigger: Trigger) -> common::fault::ChildOutcome 
 }
 
 /// Reopen a cut database with folding on and with folding off, and check
-/// both read as one snapshot of the reference that covers every
-/// acknowledged write.
-fn check_recovered(db: &std::path::Path, out: &common::fault::ChildOutcome) {
+/// both read as one snapshot of the reference that covers every write `out`
+/// acknowledged. `cut` says which cut this was, for a failure to print.
+fn check_recovered(db: &std::path::Path, out: &common::fault::ChildOutcome, cut: &str) {
     let states = reference_states();
     let folded = Db::open(db, folding(DurabilityMode::Immediate)).unwrap();
     // The first read folds the hot key's run, so the scan below is served
@@ -196,8 +196,7 @@ fn check_recovered(db: &std::path::Path, out: &common::fault::ChildOutcome) {
     plain.close().unwrap();
     assert_eq!(
         seen, expected,
-        "folding on read a different state than folding off after the cut\n{}",
-        out.journal
+        "folding on read a different state than folding off after the cut\n{cut}"
     );
     let acked = out.acked();
     let k = states
@@ -206,15 +205,14 @@ fn check_recovered(db: &std::path::Path, out: &common::fault::ChildOutcome) {
         .unwrap_or_else(|| {
             panic!(
                 "the recovered state is no prefix of the script: neither folding read the \
-                 state any prefix of it writes"
+                 state any prefix of it writes\n{cut}"
             )
         });
     if let Some(last) = acked.iter().max() {
         assert!(
             k > *last,
             "the cut lost write {last}, which the child acknowledged: it recovered prefix \
-             {k}\n{}",
-            out.journal
+             {k}\n{cut}"
         );
     }
 }
@@ -228,7 +226,7 @@ fn a_cut_at_any_wal_write_leaves_a_state_folds_read_as_the_operands_do() {
         let tmp = TempDir::new().unwrap();
         let db = tmp.path().join("db");
         let out = crash(&db, Trigger::wal_write(nth));
-        check_recovered(&db, &out);
+        check_recovered(&db, &out, &format!("WAL write {nth}\n{}", out.journal));
     }
 }
 
@@ -236,33 +234,62 @@ fn a_cut_at_any_wal_write_leaves_a_state_folds_read_as_the_operands_do() {
 /// log, after the first cut folded the hot key: the rewrite walks the
 /// entries and not the folds, so the second recovery must lose nothing the
 /// first would have kept, and must read the same state under both.
+///
+/// The open writes the new log's stamp, then the rewrite, syncs the log and
+/// then its directory, and only then retires the old log. It is cut at both
+/// ends of those syncs:
+///
+/// - before the first, so the power cut discards the rewrite and the old log
+///   is the only copy;
+/// - after the second, so the new log and its name are durable, both logs
+///   hold every operand and the next open replays each one twice, which must
+///   not count it twice.
 #[test]
 fn a_cut_inside_the_recovery_rewrite_keeps_the_folded_key_readable() {
-    let tmp = TempDir::new().unwrap();
-    let db = tmp.path().join("db");
-    let first = crash(&db, Trigger::wal_write(20));
-    let states = reference_states();
-    // The recovery a power cut interrupted is the one that replays the
-    // first cut's log; the reference for it is the same script.
-    let open_only = ChildSpec::new(Phase::Custom(OPEN_ONLY.into()), &db)
-        .durability(DurabilityMode::Immediate)
-        .write_buffer_size(8 << 20);
-    let second = CrashRun::new(open_only)
-        .trigger(Trigger::wal_write(1))
-        .timeout(Duration::from_secs(180))
-        .run();
-    second.assert_killed();
-    let popts = PowerLossOptions::default().tear(TearMode::Truncate);
-    fault::simulate_power_loss_with(&second.spec.db_path, &second.journal, CutPoint::End, &popts);
-    check_recovered(&db, &first);
-    // The interrupted rewrite changed nothing: the recovered state is still
-    // a prefix of the script, and it is the same prefix as without it.
-    let again = Db::open(&db, folding(DurabilityMode::Immediate)).unwrap();
-    let _ = again.get(HOT).unwrap();
-    let after = state(&again);
-    again.close().unwrap();
-    assert!(
-        states.contains(&after),
-        "an interrupted recovery rewrite left a state no prefix of the script writes"
-    );
+    // The log directory's own path has no slash after `wal`, so this counts
+    // its sync beside the log's.
+    let after_both_syncs = Trigger::Syscall {
+        kind: DieKind::Fsync,
+        path_contains: "/wal".to_string(),
+        nth: 2,
+        before: false,
+    };
+    for (trigger, durable) in [
+        (Trigger::before_wal_fsync(1), false),
+        (after_both_syncs, true),
+    ] {
+        let tmp = TempDir::new().unwrap();
+        let db = tmp.path().join("db");
+        let first = crash(&db, Trigger::wal_write(20));
+        let open_only = ChildSpec::new(Phase::Custom(OPEN_ONLY.into()), &db)
+            .durability(DurabilityMode::Immediate)
+            .write_buffer_size(8 << 20);
+        let second = CrashRun::new(open_only)
+            .trigger(trigger.clone())
+            .timeout(Duration::from_secs(180))
+            .run();
+        second.assert_killed();
+        second.journal.assert_killed_after_recovery_rewrite(durable);
+        let mut popts = PowerLossOptions::default().tear(TearMode::Truncate);
+        if durable {
+            popts = popts.strict_creates();
+        }
+        fault::simulate_power_loss_with(
+            &second.spec.db_path,
+            &second.journal,
+            CutPoint::End,
+            &popts,
+        );
+        let cut = format!("{trigger:?}\n{}", second.journal);
+        let logs = std::fs::read_dir(db.join("wal"))
+            .unwrap()
+            .filter(|log| log.as_ref().unwrap().metadata().unwrap().len() > 0)
+            .count();
+        assert_eq!(
+            logs,
+            if durable { 2 } else { 1 },
+            "the wrong number of logs held data after the cut\n{cut}"
+        );
+        check_recovered(&db, &first, &cut);
+    }
 }
