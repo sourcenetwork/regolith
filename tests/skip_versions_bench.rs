@@ -1,8 +1,22 @@
 //! Forward full scans over keys rewritten V times, in a flushed table with
-//! a warm and a cold block cache, and in the memtable. Timing only:
-//! `cargo test --release --test skip_versions_bench -- --ignored --nocapture`.
-//! The memtable rows bracket `MAX_SEQUENTIAL_VERSION_SKIPS` in
-//! `src/engine/iterator.rs`.
+//! a warm and a cold block cache, and in the memtable. Timing only, no
+//! assertions on time:
+//!
+//!   cargo test --release --test skip_versions_bench -- --ignored --nocapture
+//!
+//! Reproducing a comparison against main: build two worktrees (`main` and
+//! the branch), each with its own `CARGO_TARGET_DIR`, and run the two
+//! release test binaries interleaved on one pinned CPU, with nothing else
+//! building on the machine. For example on Linux, after
+//! `cargo test --release --test skip_versions_bench --no-run` in each tree:
+//!
+//!   for i in 1 2 3; do
+//!     taskset -c 4 <main-binary> --ignored --nocapture
+//!     taskset -c 4 <branch-binary> --ignored --nocapture
+//!   done
+//!
+//! Every sample of every row is printed, with min, median and max in
+//! milliseconds; compare the medians of the two binaries.
 
 use std::time::{Duration, Instant};
 
@@ -44,6 +58,10 @@ fn scan(db: &Db) -> (usize, Duration) {
     (n, t.elapsed())
 }
 
+fn ms(d: Duration) -> f64 {
+    d.as_secs_f64() * 1e3
+}
+
 #[test]
 #[ignore = "timing benchmark"]
 fn skip_versions_bench() {
@@ -67,12 +85,24 @@ fn skip_versions_bench() {
         let dir = tempfile::tempdir().unwrap();
         let db = build(dir.path(), keys, versions, cache, flush);
         let _ = scan(&db);
-        let mut best = Duration::MAX;
+        let mut samples = Vec::with_capacity(7);
         for _ in 0..7 {
             let (n, d) = scan(&db);
             assert_eq!(n, keys);
-            best = best.min(d);
+            samples.push(d);
         }
-        println!("BENCH {label}: {:>9.3} ms", best.as_secs_f64() * 1e3);
+        let mut sorted = samples.clone();
+        sorted.sort();
+        let min = sorted[0];
+        let median = sorted[sorted.len() / 2];
+        let max = sorted[sorted.len() - 1];
+        let printed: Vec<String> = samples.iter().map(|&d| format!("{:.3}", ms(d))).collect();
+        println!(
+            "BENCH {label}: min {:>9.3} ms  median {:>9.3} ms  max {:>9.3} ms  samples [{}]",
+            ms(min),
+            ms(median),
+            ms(max),
+            printed.join(", ")
+        );
     }
 }
