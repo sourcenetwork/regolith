@@ -53,14 +53,15 @@ pipeline applies sequence numbers in ring order as the last act of deciding
 order, but the exact probe `u ++ [0xff; 9]` sorts below every greater user key,
 so only versions of `u` can land between the cursor and the probe. Lean proves
 the two strategies agree on any fixed sorted list.
-`proofs/tla/IteratorSkipVersions.tla` checks that the agreement still holds
-under concurrent insertion: its `Insert` lets a version of `u` or of a later
-key land anywhere, including below the cursor, which over-approximates what
-the pipeline produces, so the GREEN result covers the real case. Both
-strategies drop every version of `u` that lands between them and land on the
-same next user key. Its RED configuration plants a probe whose position sorts
-at or above the next user key and breaks the named invariant
-`SameNextUserKey`.
+`proofs/tla/IteratorSkipVersions.tla` checks them on a memtable that changes,
+for three user keys and four sequence numbers: a stepping walk and a seeking
+walk each keep a position of their own, and `Insert` lets a version of any key
+land anywhere, which over-approximates what the pipeline produces. Whenever
+both walks have finished, they read the same next user key from that state of
+the memtable; two walks read in different states may differ. Its two RED
+configurations plant a probe whose position sorts at or above the next user
+key, and a stepping walk that does not stop at a different user key; each
+breaks the named invariant `SameNextUserKey`.
 
 CORRESPONDENCE TO THE CODE (src/engine/iterator.rs unless noted):
 
@@ -1058,7 +1059,7 @@ theorem exists_steps_noUHead {u : UKey} :
         have htot := stepU_total hstep
 -- Arithmetic: subtracting one leaves a strictly smaller number.
         omega
--- The total over the new stack is definitionally what it is.
+-- The induction hypothesis asks for the new stack's total as a number: it is `totalU u ls'` itself, so `rfl` proves it.
       have htot' : totalU u ls' = totalU u ls' := rfl
 -- Apply the induction hypothesis to the new, smaller stack.
       obtain ⟨ls'', hsteps, hno⟩ := ih (totalU u ls') hlt htot' hs' hm'
@@ -1068,9 +1069,9 @@ theorem exists_steps_noUHead {u : UKey} :
     · refine ⟨ls, Steps.refl, ?_⟩
 -- Take a level `l` with head `k` and tail `rest` in the stack.
       intro l hl k rest he hk
--- The positive total is wrong if no version remains: the total is zero.
+-- In this branch the total is not positive (`¬ 0 < totalU u ls`), so as a natural number it is zero.
       have hzero : totalU u ls = 0 := by omega
--- So every level, including a given stack, has zero `u` count.
+-- Prove for any stack that, if its total is zero, each of its levels holds no version of `u`.
       have hcounts_aux : ∀ (ts : Levels), totalU u ts = 0 → ∀ x ∈ ts, countU u x = 0 := by
 -- Name the stack `ts`.
         intro ts
@@ -1183,9 +1184,7 @@ theorem probe_below_greater {u : UKey} {k : IKey} (h : u < k.user) :
 -- A greater user key already makes the internal-key comparison hold.
     (probe u).lt k := probe_lt_key_of_user_lt h
 
--- Both laws together: some run of advances past `u` exists, and the skip lands where it lands.
--- The skip lands where the run of repeated advances lands.
--- The skip lands where some completed run of repeated advances lands.
+-- Promise: some run of advances gets past every version of `u`, and skipping lands on the stack where it ends.
 theorem skip_lands_after_repeated_advances {u : UKey} (kinds : List Bool)
 -- Assume the level kinds and the stack have the same length.
     {ls : Levels} (hlen : kinds.length = ls.length)
