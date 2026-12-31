@@ -2809,7 +2809,7 @@ mod version_skip_tests {
         // counted), two older versions (the seek fires on the second), and
         // `b`. A skip threshold of 0 visits 3; one of 8 visits 11.
         assert_eq!(iter.visited, 4);
-        assert!(!iter.inner.skip_target.spilled(), "the probe left the stack");
+        assert!(!iter.inner.skip_target.spilled(), "the probe spilled");
         iter.next();
         assert!(!iter.valid());
         assert!(iter.status().is_ok());
