@@ -641,6 +641,77 @@ mod tests {
     }
 
     #[test]
+    fn a_separated_expired_value_is_dropped_and_its_blob_file_reclaimed() {
+        let dir = TempDir::new().unwrap();
+        // A blob file per value, so the expired value's file can be reclaimed
+        // without touching the one a live value still points into.
+        let opts = tiny_opts()
+            .value_separation(true)
+            .value_separation_threshold(64)
+            .blob_file_size(1024);
+        let db = DbWithTtl::open(dir.path(), opts, 10).unwrap();
+        let ancient = now_seconds().saturating_sub(100);
+        let stale = stamp(&vec![b'S'; 4096], ancient);
+        crate::through_stalls(|| db.inner().put(b"stale", &stale)).unwrap();
+        db.inner().flush().unwrap();
+        let expired: Vec<u64> = db
+            .inner()
+            .engine()
+            .current_version()
+            .blob_files
+            .iter()
+            .map(|file| file.file_number())
+            .collect();
+        assert_eq!(expired.len(), 1, "the expired value is not in a blob file");
+
+        db.put(b"fresh", &vec![b'F'; 4096]).unwrap();
+        db.inner().flush().unwrap();
+        let live: Vec<u64> = db
+            .inner()
+            .engine()
+            .current_version()
+            .blob_files
+            .iter()
+            .map(|file| file.file_number())
+            .collect();
+        assert_eq!(live.len(), 2, "the fresh value is not in a file of its own");
+
+        db.compact_range(None, None).wait().unwrap();
+
+        assert_eq!(db.get(b"stale").unwrap(), None);
+        assert_eq!(
+            db.inner().get(b"stale").unwrap(),
+            None,
+            "not physically gone"
+        );
+        assert_eq!(db.get(b"fresh").unwrap(), Some(vec![b'F'; 4096]));
+        let named: Vec<u64> = db
+            .inner()
+            .engine()
+            .current_version()
+            .blob_files
+            .iter()
+            .map(|file| file.file_number())
+            .collect();
+        assert!(
+            !named.contains(&expired[0]),
+            "the expired value's blob file {} is still live in {named:?}",
+            expired[0]
+        );
+        let stale_name = crate::engine::blob::blob_filename(expired[0]);
+        let on_disk: Vec<String> = std::fs::read_dir(dir.path().join("blobs"))
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.file_name().into_string().unwrap())
+            .filter(|name| name.starts_with(&stale_name))
+            .collect();
+        assert!(
+            on_disk.is_empty(),
+            "the expired value's blob file was not reclaimed: {on_disk:?}"
+        );
+    }
+
+    #[test]
     fn test_ttl_scan_strips_timestamp_and_hides_expired() {
         let dir = TempDir::new().unwrap();
         let db = DbWithTtl::open(dir.path(), Options::default(), 10).unwrap();

@@ -507,3 +507,107 @@ fn a_write_free_commit_takes_no_part_in_the_commit_pipeline() {
         .unwrap()
         .expect("the parked commit finishes");
 }
+
+// ---- separated values -----------------------------------------------------
+//
+// A value at least `value_separation_threshold` bytes long is written to a
+// blob file, and what the tree holds in its place is a 29-byte pointer. A value
+// rule compares bytes, so the comparison has to be between the bytes the read
+// returned and the bytes the newer version stands for: a pointer's own bytes
+// compared against a resolved value would call an identical rewrite a change.
+
+/// Large enough to be separated at the threshold below.
+const LARGE: &[u8] = &[7u8; 64];
+/// Another value of the same width, so only its bytes differ.
+const LARGE_OTHER: &[u8] = &[8u8; 64];
+/// Separates `LARGE` and `LARGE_OTHER`, and nothing shorter.
+const SEPARATION_THRESHOLD: usize = 32;
+
+fn separating() -> Options {
+    options()
+        .value_separation(true)
+        .value_separation_threshold(SEPARATION_THRESHOLD)
+}
+
+#[test]
+fn an_identical_large_rewrite_is_not_a_change() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = OptimisticTransactionDb::open(dir.path(), separating()).unwrap();
+    db.db().put(KEY, LARGE).unwrap();
+    db.db().flush().unwrap();
+
+    let tx = db.begin(&at(IsolationLevel::DefraLevel));
+    assert_eq!(tx.get(KEY).unwrap().as_deref(), Some(LARGE));
+    // The rewrite reaches a blob file of its own, so the tree's newest
+    // version for the key is a pointer over the same bytes.
+    db.db().put(KEY, LARGE).unwrap();
+    db.db().flush().unwrap();
+    tx.put(b"elsewhere", b"x").unwrap();
+
+    assert_eq!(
+        conflict(tx.commit()),
+        None,
+        "an identical large rewrite is not a change"
+    );
+    assert_eq!(db.db().get(KEY).unwrap().as_deref(), Some(LARGE));
+}
+
+#[test]
+fn a_different_large_rewrite_of_the_same_width_is_a_change() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = OptimisticTransactionDb::open(dir.path(), separating()).unwrap();
+    db.db().put(KEY, LARGE).unwrap();
+    db.db().flush().unwrap();
+
+    let tx = db.begin(&at(IsolationLevel::DefraLevel));
+    assert_eq!(tx.get(KEY).unwrap().as_deref(), Some(LARGE));
+    db.db().put(KEY, LARGE_OTHER).unwrap();
+    db.db().flush().unwrap();
+    tx.put(b"elsewhere", b"x").unwrap();
+
+    assert_eq!(
+        conflict(tx.commit()),
+        Some((Access::Read, WriteKind::Put)),
+        "a rewrite of different bytes at the same width is a change"
+    );
+}
+
+#[test]
+fn an_identical_large_rewrite_is_not_a_change_for_a_projected_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = OptimisticTransactionDb::open(dir.path(), separating()).unwrap();
+    db.db().put(KEY, LARGE).unwrap();
+    db.db().flush().unwrap();
+
+    let tx = db.begin(&at(IsolationLevel::DefraLevel));
+    assert_eq!(tx.get_parts(KEY, &[0]).unwrap().as_deref(), Some(LARGE));
+    db.db().put(KEY, LARGE).unwrap();
+    db.db().flush().unwrap();
+    tx.put(b"elsewhere", b"x").unwrap();
+
+    assert_eq!(
+        conflict(tx.commit()),
+        None,
+        "a projected read of an identically rewritten large value is not a change"
+    );
+}
+
+#[test]
+fn a_different_large_rewrite_is_a_change_for_a_projected_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = OptimisticTransactionDb::open(dir.path(), separating()).unwrap();
+    db.db().put(KEY, LARGE).unwrap();
+    db.db().flush().unwrap();
+
+    let tx = db.begin(&at(IsolationLevel::DefraLevel));
+    assert_eq!(tx.get_parts(KEY, &[0]).unwrap().as_deref(), Some(LARGE));
+    db.db().put(KEY, LARGE_OTHER).unwrap();
+    db.db().flush().unwrap();
+    tx.put(b"elsewhere", b"x").unwrap();
+
+    assert_eq!(
+        conflict(tx.commit()),
+        Some((Access::ReadParts, WriteKind::Put)),
+        "a projected read of a large value rewritten with different bytes is a change"
+    );
+}

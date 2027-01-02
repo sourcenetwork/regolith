@@ -335,6 +335,7 @@ mod tests {
             num_entries: summary.num_entries,
             global_seq: None,
             deletions: None,
+            blob_files: Vec::new(),
         };
         LiveSst::new(
             meta,
@@ -476,7 +477,9 @@ mod tests {
                 .unwrap()
                 .map(|found| match found {
                     PointValue::Value(value) => value.to_vec(),
-                    PointValue::Length(_) => unreachable!("a value was asked for"),
+                    PointValue::Length(_) | PointValue::Raw { .. } => {
+                        unreachable!("a value was asked for")
+                    }
                 });
             assert_eq!(got, &single, "{key:?}: batch against single-key read");
         }

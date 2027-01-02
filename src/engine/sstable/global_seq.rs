@@ -72,8 +72,8 @@ mod tests {
     use super::*;
     use crate::engine::block::{Block, BlockBuilder, RESTART_INTERVAL};
     use crate::engine::internal_key::{
-        VALUE_TYPE_DELETION, VALUE_TYPE_MERGE, VALUE_TYPE_VALUE, compare_internal_keys,
-        compare_internal_split, encode_internal_key,
+        VALUE_TYPE_BLOB_INDEX, VALUE_TYPE_DELETION, VALUE_TYPE_MERGE, VALUE_TYPE_VALUE,
+        compare_internal_keys, compare_internal_split, encode_internal_key,
     };
     use proptest::prelude::*;
     use std::ops::ControlFlow;
@@ -174,7 +174,8 @@ mod tests {
             target_seq in any::<u64>(),
             seq in 1u64..u64::MAX,
             value_type in prop_oneof![
-                Just(VALUE_TYPE_DELETION), Just(VALUE_TYPE_VALUE), Just(VALUE_TYPE_MERGE)
+                Just(VALUE_TYPE_DELETION), Just(VALUE_TYPE_VALUE), Just(VALUE_TYPE_MERGE),
+                Just(VALUE_TYPE_BLOB_INDEX)
             ],
         ) {
             prop_assume!(seq != target_seq);

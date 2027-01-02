@@ -38,7 +38,7 @@ impl RegolithEngine {
         Ok(
             match self.lookup_in_view(key, snap, &lk, Materialize::Value, view)? {
                 Some(PointValue::Value(committed)) => *committed != *value,
-                Some(PointValue::Length(_)) | None => false,
+                Some(PointValue::Length(_)) | Some(PointValue::Raw { .. }) | None => false,
             },
         )
     }

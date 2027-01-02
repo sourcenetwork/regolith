@@ -49,6 +49,22 @@ impl BufferedWriter {
         Ok(())
     }
 
+    /// Buffer `slices` in order, writing them through together when they do
+    /// not fit.
+    pub(crate) fn write_all_vectored(&mut self, slices: &[&[u8]]) -> io::Result<()> {
+        let total = slices.iter().fold(0usize, |n, s| n.saturating_add(s.len()));
+        if self.buf.len().saturating_add(total) > self.capacity {
+            self.drain()?;
+        }
+        if total >= self.capacity {
+            return self.inner.write_all_vectored(slices);
+        }
+        for slice in slices {
+            self.buf.extend_from_slice(slice);
+        }
+        Ok(())
+    }
+
     /// Drain the buffer to the file and flush the file.
     pub(crate) fn flush(&mut self) -> io::Result<()> {
         self.drain()?;
@@ -59,6 +75,13 @@ impl BufferedWriter {
     pub(crate) fn sync_all(&mut self) -> io::Result<()> {
         self.drain()?;
         self.inner.sync_all()
+    }
+
+    /// Drain the buffer and make the data written so far durable without
+    /// forcing metadata.
+    pub(crate) fn sync_data(&mut self) -> io::Result<()> {
+        self.drain()?;
+        self.inner.sync_data()
     }
 
     fn drain(&mut self) -> io::Result<()> {

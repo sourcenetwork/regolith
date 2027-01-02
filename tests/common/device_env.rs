@@ -24,6 +24,9 @@ pub struct Device {
     pub opens: AtomicUsize,
     /// Positional reads of SSTables.
     pub reads: AtomicUsize,
+    /// Blob file opens and positional reads, counted together: a separated
+    /// value's record is read through these.
+    pub blob: AtomicUsize,
     /// Set by [`Device::hold`]: every SSTable read waits until
     /// [`Device::release`].
     holding: AtomicBool,
@@ -37,14 +40,22 @@ impl std::fmt::Debug for Device {
         f.debug_struct("Device")
             .field("opens", &self.opens.load(Ordering::SeqCst))
             .field("reads", &self.reads.load(Ordering::SeqCst))
+            .field("blob", &self.blob.load(Ordering::SeqCst))
             .finish_non_exhaustive()
     }
 }
 
 impl Device {
-    /// Opens plus reads: anything at all that touched an SSTable.
+    /// Opens plus reads: anything at all that touched an SSTable or a blob
+    /// file.
     pub fn touches(&self) -> usize {
-        self.opens.load(Ordering::SeqCst) + self.reads.load(Ordering::SeqCst)
+        self.opens.load(Ordering::SeqCst) + self.reads.load(Ordering::SeqCst) + self.blob_touches()
+    }
+
+    /// Blob-file traffic: the opens and reads a separated value's record
+    /// costs, which a `CacheOnly` read must never reach.
+    pub fn blob_touches(&self) -> usize {
+        self.blob.load(Ordering::SeqCst)
     }
 
     pub fn reads(&self) -> usize {
@@ -134,15 +145,24 @@ fn is_table(path: &Path) -> bool {
     path.extension().is_some_and(|ext| ext == "sst")
 }
 
+fn is_blob(path: &Path) -> bool {
+    path.extension().is_some_and(|ext| ext == "blob")
+}
+
 struct CountedFile {
     inner: Box<dyn ReadFile>,
     device: Arc<Device>,
+    blob: bool,
 }
 
 impl ReadFile for CountedFile {
     fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
         self.device.gate();
-        self.device.reads.fetch_add(1, Ordering::SeqCst);
+        if self.blob {
+            self.device.blob.fetch_add(1, Ordering::SeqCst);
+        } else {
+            self.device.reads.fetch_add(1, Ordering::SeqCst);
+        }
         self.inner.read_exact_at(offset, buf)
     }
 
@@ -154,13 +174,19 @@ impl ReadFile for CountedFile {
 impl Env for DeviceEnv {
     fn open_read(&self, path: &Path) -> io::Result<Box<dyn ReadFile>> {
         let inner = self.inner.open_read(path)?;
-        if !is_table(path) {
+        let blob = is_blob(path);
+        if !blob && !is_table(path) {
             return Ok(inner);
         }
-        self.device.opens.fetch_add(1, Ordering::SeqCst);
+        if blob {
+            self.device.blob.fetch_add(1, Ordering::SeqCst);
+        } else {
+            self.device.opens.fetch_add(1, Ordering::SeqCst);
+        }
         Ok(Box::new(CountedFile {
             inner,
             device: Arc::clone(&self.device),
+            blob,
         }))
     }
     fn open_log(

@@ -54,6 +54,7 @@ impl Fixture {
                 num_entries: summary.num_entries,
                 global_seq: None,
                 deletions: None,
+                blob_files: Vec::new(),
             },
             Arc::new(SsTableReader::open(&path, id).unwrap()),
             summary.newest_seq,

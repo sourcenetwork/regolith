@@ -79,7 +79,12 @@ This file backs `proofs/tla/BackupSeal.tla` (configurations
 11. `list_pages_all`: listing the backups a page of ids at a time, each
    page the smallest ids above the last one listed, names every backup
    once, in id order, for every page size (`src/backup/listing.rs`).
-12. The RED cases as counterexamples, one per defect of the model, with
+12. `listing_round_trips`, `older_listing_reads` and
+   `collect_keeps_listed_blobs`: the blob files a backup holds are listed
+   beside its tables and read back, a listing written before there were any
+   still reads, and a delete keeps every blob file a remaining backup lists
+   (`ListedRestores`, `GcSkipsBlobs`).
+13. The RED cases as counterexamples, one per defect of the model, with
    `stream_skip_removes_a_listed_file` for `StreamSkips`,
    `sweep_skip_leaves_an_unlisted_file` for `SweepSkips`, and
    `page_skip_loses_a_backup` for a page that starts one id too far.
@@ -89,7 +94,7 @@ This file backs `proofs/tla/BackupSeal.tla` (configurations
 namespace Regolith.BackupSeal
 
 /-- One backup's metadata file as a restore reads it
-(`src/backup/format.rs`, version 4). -/
+(`src/backup/format.rs`, versions 5 plain and 6 sealed). -/
 structure Meta where
   /-- The key id it is sealed under and names; `none` when it is plain. -/
   key : Option Nat
@@ -1427,6 +1432,149 @@ theorem plain_meta_is_not_sealed :
     metaKey true 1 = some 1 ∧
     -- ...the defect writes every backup the way an unencrypted one is.
     metaKey false 1 = none :=
+  -- Both are evaluations Lean can run.
+  ⟨by decide, by decide⟩
+
+/-! ## The listing with blob files
+
+Metadata versions 5 and 6 list the blob files a backup holds after its tables;
+versions 2 to 4 were written before there were any (`src/backup/format.rs`).
+A delete has to see both kinds, from either version, or it removes a file some
+backup needs. Fields are modelled as numbers, one per field. -/
+
+/-- One listed file: its content id and its size. -/
+abbrev Entry := Nat × Nat
+
+/-- The fields of a list of files, in order. -/
+def putEntries : List Entry → List Nat
+  -- Nothing to write.
+  | [] => []
+  -- The id, the size, then the rest.
+  | (hash, size) :: rest => hash :: size :: putEntries rest
+
+/-- A counted list: how many files, then their fields. -/
+def putList (es : List Entry) : List Nat :=
+  -- The count goes first.
+  es.length :: putEntries es
+
+/-- Read `n` files, and hand back what follows them. -/
+def takeEntries : Nat → List Nat → Option (List Entry × List Nat)
+  -- None left to read.
+  | 0, rest => some ([], rest)
+  -- One file's two fields, then the others.
+  | n + 1, hash :: size :: rest =>
+      -- Put this file in front of the ones after it.
+      (takeEntries n rest).map fun r => ((hash, size) :: r.1, r.2)
+  -- The bytes end inside a file: damage.
+  | _ + 1, _ => none
+
+/-- Read a counted list, and hand back what follows it. -/
+def takeList : List Nat → Option (List Entry × List Nat)
+  -- No count: damage.
+  | [] => none
+  -- The count says how many to read.
+  | n :: rest => takeEntries n rest
+
+/-- A backup's listing (`Listing`): its tables and its blob files. -/
+structure Files where
+  /-- The tables. -/
+  tables : List Entry
+  /-- The blob files. -/
+  blobs : List Entry
+  -- Two listings can be compared, so `decide` can check small examples.
+  deriving DecidableEq
+
+/-- The listing as the current versions write it (`encode_sealed`). -/
+def encodeFiles (f : Files) : List Nat :=
+  -- The tables, then the blob files.
+  putList f.tables ++ putList f.blobs
+
+/-- `decode_sealed_listing`: read a listing written by `version`, and hand back
+what follows it. Up to version 4 there is no list of blob files. -/
+def decodeFiles (version : Nat) (b : List Nat) : Option (Files × List Nat) :=
+  -- The tables first.
+  match takeList b with
+  -- Damage.
+  | none => none
+  -- Then the blob files, where the version has them.
+  | some (tables, rest) =>
+      -- An older version ends here, and lists no blob file.
+      if version ≤ 4 then some (⟨tables, []⟩, rest)
+      -- A newer one goes on.
+      else (takeList rest).map fun r => (⟨tables, r.1⟩, r.2)
+
+/-- Reading as many files as were written gives them back. -/
+theorem takeEntries_putEntries (es : List Entry) (rest : List Nat) :
+    -- The statement: the files, and what followed them.
+    takeEntries es.length (putEntries es ++ rest) = some (es, rest) := by
+  -- One file at a time.
+  induction es with
+  -- No file: nothing is read.
+  | nil => rfl
+  -- One file in front of a list that reads back.
+  | cons e es ih =>
+    -- Its two fields come first.
+    obtain ⟨hash, size⟩ := e
+    -- They are read, then the others are.
+    simp [putEntries, takeEntries, ih]
+
+/-- A counted list reads back. -/
+theorem takeList_putList (es : List Entry) (rest : List Nat) :
+    -- The statement: the files, and what followed them.
+    takeList (putList es ++ rest) = some (es, rest) := by
+  -- The count is the number of files written.
+  simp [putList, takeList, takeEntries_putEntries]
+
+/-- **A listing reads back whole**, tables and blob files, with what follows it
+(the key id and the seal) untouched. -/
+theorem listing_round_trips (f : Files) (version : Nat) (rest : List Nat)
+    -- A version that records blob files.
+    (hv : 4 < version) :
+    -- The statement: decoding the encoded listing gives it back.
+    decodeFiles version (encodeFiles f ++ rest) = some (f, rest) := by
+  -- This version goes on past the tables.
+  have h : ¬ version ≤ 4 := by omega
+  -- Read the tables, then the blob files.
+  simp [decodeFiles, encodeFiles, List.append_assoc, takeList_putList, h]
+
+/-- **An older listing still reads**, and names no blob file: what follows its
+tables is not taken for a count of them. -/
+theorem older_listing_reads (tables : List Entry) (version : Nat) (rest : List Nat)
+    -- A version written before blob files.
+    (hv : version ≤ 4) :
+    -- The statement: the tables, no blob file, and what followed untouched.
+    decodeFiles version (putList tables ++ rest) = some (⟨tables, []⟩, rest) := by
+  -- Read the tables and stop.
+  simp [decodeFiles, takeList_putList, hv]
+
+/-- Every pool file a listing names: what a collection strikes. -/
+def named (f : Files) : List Nat :=
+  -- The tables' content ids and the blob files'.
+  (f.tables ++ f.blobs).map Prod.fst
+
+/-- **A delete never removes a blob file a remaining backup lists**, no more
+than it removes a table one lists. -/
+theorem collect_keeps_listed_blobs (pool : List Nat) (remaining : List Files) (f : Files)
+    -- A backup that remains...
+    (hf : f ∈ remaining) (e : Entry)
+    -- ...lists this blob file.
+    (he : e ∈ f.blobs) :
+    -- The statement: the file is not among those the collection removes.
+    e.1 ∉ collect pool (remaining.map fun g => some (named g)) := by
+  -- Suppose the collection removes it.
+  intro hrem
+  -- It is one of the files that listing names.
+  have hn : e.1 ∈ named f := List.mem_map.mpr ⟨e, List.mem_append.mpr (Or.inr he), rfl⟩
+  -- And no listed file is removed.
+  exact collect_keeps_listed pool _ e.1 hrem (named f) (List.mem_map.mpr ⟨f, hf, rfl⟩) hn
+
+/-- **RED `GcSkipsBlobs`.** One backup is left, with table 5 and blob file 8. A
+collection that strikes only its tables removes file 8. -/
+theorem gc_skips_blobs_removes_a_listed_file :
+    -- The engine removes neither...
+    collect [5, 8] [some (named ⟨[(5, 1)], [(8, 1)]⟩)] = [] ∧
+    -- ...the defect removes the blob file.
+    collect [5, 8] [some (([(5, 1)] : List Entry).map Prod.fst)] = [8] :=
   -- Both are evaluations Lean can run.
   ⟨by decide, by decide⟩
 

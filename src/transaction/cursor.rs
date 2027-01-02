@@ -574,7 +574,10 @@ impl TxnCursor {
                 },
             };
             match flow {
-                Err(stop) => return Err(self.stop(stop)),
+                Err(stop) => {
+                    self.cursor_blocked = matches!(stop, Stop::Blocked(_));
+                    return Err(self.stop(stop));
+                }
                 Ok(ControlFlow::Continue(())) => {}
                 Ok(ControlFlow::Break(None)) => {
                     self.exhausted = true;
@@ -688,7 +691,11 @@ impl TxnCursor {
         }
         let Some(value) = self.cursor.value_slice() else {
             self.run = None;
-            return Ok(ControlFlow::Break(None));
+            // A value stored apart is read here, and that read can fail or wait.
+            return match self.cursor.status() {
+                Ok(()) => Ok(ControlFlow::Break(None)),
+                Err(error) => Err(Stop::of(error.into_io_error(), Some(self.probe.clone()))),
+            };
         };
         self.step_cursor();
         Self::join_stretch(

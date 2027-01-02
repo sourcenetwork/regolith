@@ -45,6 +45,7 @@ fn table(
             num_entries,
             global_seq: None,
             deletions: None,
+            blob_files: Vec::new(),
         },
         Arc::clone(reader),
         1,

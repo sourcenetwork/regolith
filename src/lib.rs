@@ -2677,34 +2677,39 @@ macro_rules! impl_entries {
                     }
                 }
                 if !self.cursor.valid() {
-                    // A cursor goes invalid for two reasons that look
-                    // identical from the position alone: the range ended, or
-                    // the walk failed. The status tells them apart, and a
-                    // failure is handed out as an item so it cannot pass for
-                    // the end of the range. A `WouldBlock` pauses the walk
-                    // rather than ending it.
-                    return match self.cursor.status() {
-                        Ok(()) => {
-                            self.ended = true;
-                            None
-                        }
-                        Err(error @ Error::WouldBlock(_)) => {
-                            self.blocked = true;
-                            Some(Err(error))
-                        }
-                        Err(error) => {
-                            self.ended = true;
-                            Some(Err(error))
-                        }
-                    };
+                    return self.stopped();
                 }
                 let key = self.cursor.key()?.to_vec();
-                let value = self.cursor.value_slice()?;
+                // Reading a value stored apart can fail or wait too.
+                let Some(value) = self.cursor.value_slice() else {
+                    return self.stopped();
+                };
                 Some(Ok((key, value)))
             }
         }
 
         impl$(<$lt>)? Entries<$cursor> {
+            /// What to hand out when the cursor has no entry. The range ended
+            /// or the walk failed, and only the status tells them apart: a
+            /// failure is handed out as an item so it cannot pass for the end
+            /// of the range. A `WouldBlock` pauses the walk.
+            fn stopped(&mut self) -> Option<Result<(Vec<u8>, DbSlice)>> {
+                match self.cursor.status() {
+                    Ok(()) => {
+                        self.ended = true;
+                        None
+                    }
+                    Err(error @ Error::WouldBlock(_)) => {
+                        self.blocked = true;
+                        Some(Err(error))
+                    }
+                    Err(error) => {
+                        self.ended = true;
+                        Some(Err(error))
+                    }
+                }
+            }
+
             /// Why the walk stopped.
             ///
             /// `Ok(())` means the range ended. An error means it did not:

@@ -141,6 +141,10 @@ import Regolith.CompactionGate
 -- tag covers and writes a sealed MANIFEST last. Backs
 -- `proofs/tla/BackupSeal.tla`.
 import Regolith.BackupSeal
+-- Value separation: a sealed blob file binds its salt and each record's
+-- offset into the tag, and its magic is no record header. Models
+-- `src/engine/blob/sealed.rs`.
+import Regolith.BlobSeal
 -- 4.6, Phase 7b: the wait-free read view. A reader never holds a freed
 -- view nor one older than what was published when its load began, and the
 -- compare-and-swap publication loses no publication. Backs
@@ -255,6 +259,10 @@ import Regolith.LandingReclaim
 -- returns the exact in-bounds union, and snapshot plus tail covers every
 -- write at every size. Backs `proofs/tla/TxnBufferRangeIndex.tla`.
 import Regolith.TxnBufferRangeIndex
+-- Value separation: the pointer round trip loses no field, and the blob-file
+-- live set names every file any version a reader can hold names. Backs
+-- `proofs/tla/ValueSeparation.tla`.
+import Regolith.ValueSeparation
 -- A level's read plan: the tables with values and the tables with range deletes
 -- answer a scan as the whole level does, the backward seek included.
 import Regolith.ReadPlan

@@ -437,9 +437,10 @@ fn a_backup_of_an_unencrypted_database_stays_plaintext_and_restores_either_way()
     let mut engine = BackupEngine::open(backups.path()).unwrap();
     let id = engine.create_backup(&db).unwrap();
     drop(db);
-    // As it always was: version 3, key ranges in plaintext.
+    // Plaintext still: no key provider, so the plaintext version the format
+    // writes now, and key ranges in the clear.
     let meta = std::fs::read(meta_path(backups.path(), id)).unwrap();
-    assert_eq!(&meta[8..12], &3u32.to_le_bytes());
+    assert_eq!(&meta[8..12], &5u32.to_le_bytes(), "the plaintext version");
     assert!(!files_holding(&backups.path().join("meta"), b"user-key-").is_empty());
 
     let root = TempDir::new().unwrap();

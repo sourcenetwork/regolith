@@ -270,12 +270,19 @@ impl<'a> Iter<'a> {
 
     /// Returns the current value, or `None` if the iterator isn't
     /// positioned on a live entry.
+    ///
+    /// A value stored apart from its key is read here, not by the step that
+    /// reached it. When that read fails or has to wait, this is `None` and
+    /// [`Iter::status`] says why; after a wait, [`Iter::resume`] stays on the
+    /// same entry.
     pub fn value(&self) -> Option<&[u8]> {
+        let _scope = self.mode.scope();
         self.inner.value()
     }
 
     /// Returns the current value as a [`DbSlice`], or `None` if the
-    /// iterator isn't positioned on a live entry.
+    /// iterator isn't positioned on a live entry or, as [`Iter::value`]
+    /// describes, its value could not be read yet.
     ///
     /// Unlike [`Iter::value`], the returned slice does not borrow the
     /// iterator, so it stays valid after [`Iter::next`] moves on. While
@@ -285,6 +292,7 @@ impl<'a> Iter<'a> {
     ///
     /// Holding one pins its owner: see [`DbSlice`].
     pub fn value_slice(&self) -> Option<DbSlice> {
+        let _scope = self.mode.scope();
         self.inner.value_slice()
     }
 

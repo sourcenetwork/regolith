@@ -98,10 +98,15 @@ test-fault:
     cargo nextest run --test fault_smoke --retries 0
 
 # Process-crash recovery: kill -9 at every point in the write path, each in
-# a child process the harness kills at a byte-exact point. Linux only.
+# a child process the harness kills at a byte-exact point. Linux only. The
+# value-separation checksum regression runs natively beside it: the child
+# binaries need the fault shim, and it does not.
 
 test-crash:
     cargo nextest run --test crash_recovery --retries 0
+    cargo nextest run --test value_separation_crash --retries 0
+    cargo nextest run --test value_separation_read_crash --retries 0
+    cargo nextest run --test value_separation_blob_record_checksum --retries 0
 
 # Power loss: a child killed at a byte-exact point, then every byte it never
 # synced discarded. One test at a time with its output shown, so the
@@ -109,6 +114,8 @@ test-crash:
 
 test-power:
     cargo nextest run --test power_loss --retries 0 --no-capture -- --skip crash_child
+    cargo nextest run --test value_separation_power_loss --retries 0 --no-capture -- --skip crash_child
+    cargo nextest run --test value_separation_read_power_loss --retries 0 --no-capture -- --skip crash_child
 
 # Corruption sweeps, the sampled ones and the exhaustive ones: truncation at
 # every byte offset and every single-bit flip of a WAL, an SSTable and a
@@ -857,6 +864,8 @@ tla:
     check MC_BackupSeal_Red_OverDatabase               RED FaithfulRestore
     check MC_BackupSeal_Red_CheckAfterCopy             RED RefusalWritesNothing
     check MC_BackupSeal_Red_FooterUnchecked            RED RestoredOpens
+    check MC_BackupSeal_Red_BlobKeyUnchecked           RED RestoredOpens
+    check MC_BackupSeal_Red_GcSkipsBlobs               RED ListedRestores
     check MC_BackupSeal_Red_GcSkipsSealed              RED ListedRestores
     check MC_BackupSeal_Red_GcSkipsUnreadable          RED ListedRestores
     check MC_BackupSeal_Red_SyncOnlyRemoved            RED ListedRestores
@@ -1642,6 +1651,60 @@ tla:
     check MC_LockTableCalls_Green                      GREEN
     check MC_LockTableCalls_Red_NewestShadows          RED OneQueuedWait
     check MC_LockTableCalls_Red_NoHandBack             RED NobodyStranded
+    # A large value goes once to a blob file and the tree keeps a 29-byte
+    # pointer in its place, tagged with its own value type rather than told
+    # from an inline body by its length; blob files are Version members with
+    # the tables' lifetime rules; and the read side keys on that type alone,
+    # so an inline body of any length reads as itself and a tagged one is
+    # never handed back as its pointer bytes. A read under ReadMode::CacheOnly
+    # queues a cold record as a unit on the caller's IoQueue and is handed
+    # WouldBlock::Io rather than blocking on the device, and the retry is
+    # served from the landed bytes. Lean:
+    # Regolith/ValueSeparation.lean, mem_addFile, mem_removeFile, mem_union,
+    # pointer_round_trips, valueType_round_trips, blobIndex_byte_distinct,
+    # unknown_byte_rejected, separated_entry_is_blob_index,
+    # resolve_iff_blobIndex, compaction_copy_preserves_type.
+    spec=ValueSeparation
+    check MC_ValueSeparation_Green                     GREEN
+    check MC_ValueSeparation_Green_AtNextFileId        GREEN
+    check MC_ValueSeparation_Green_ReachesBelowBound   RED NeverRemovesBelowBound
+    check MC_ValueSeparation_Red_UntaggedPointer       RED PointerIsTagged
+    check MC_ValueSeparation_Red_TagInline             RED InlineNeverTagged
+    check MC_ValueSeparation_Red_PointerBeforeFile     RED PointerHasBytes
+    check MC_ValueSeparation_Red_UnpublishedPointer    RED PointersArePublished
+    check MC_ValueSeparation_Red_SnapshotFileDropped   RED SnapshotFilesKept
+    check MC_ValueSeparation_Red_ReplayForgetsFiles    RED ReplayKeepsFiles
+    check MC_ValueSeparation_Red_ReplayReadFails       RED ReplayReadSucceeds
+    check MC_ValueSeparation_Red_GcDuringCompaction    RED NoGcDuringCompaction
+    check MC_ValueSeparation_Red_SweepNamedFile        RED SweepKeepsNamedFiles
+    check MC_ValueSeparation_Red_SweepForeignFile      RED SweepKeepsForeignFiles
+    check MC_ValueSeparation_Red_UnsyncedDirEntry      RED DirEntriesDurable
+    check MC_ValueSeparation_Red_ReadLeaksPointer      RED ReadReturnsValue
+    check MC_ValueSeparation_Red_ResolveByLength       RED InlineStaysInline
+    check MC_ValueSeparation_Red_FoldPointer           RED MergeNeverFoldsPointer
+    check MC_ValueSeparation_Red_FilterSeesPointer     RED FilterNeverSeesPointer
+    check MC_ValueSeparation_Red_SkipFilter            RED FilterJudgedCompacted
+    check MC_ValueSeparation_Red_RewriteDropsBlobFiles RED RewriteKeepsFiles
+    check MC_ValueSeparation_Red_ReadShadowedVersion   RED ReverseReturnsNewest
+    check MC_ValueSeparation_Red_CacheOnlyReadsDevice  RED CacheOnlyReadsNothing
+    check MC_ValueSeparation_Red_ReadHiddenValue       RED HiddenNeverRead
+    check MC_ValueSeparation_Red_RewriteFollowsPointers RED RewriteKeepsFiles
+    check MC_ValueSeparation_Red_CacheOnlyLengthReadsDevice RED CacheOnlyReadsNothing
+    # A blob file goes once no table of the new version points into it: the
+    # collector's id set is collected from every table of the new version
+    # (VersionSet::apply, src/engine/manifest.rs), the RemoveBlobFile record
+    # joins the same batch as the edit that dropped the last pointer, and the
+    # file is unlinked only after the batch is synced; the unlink goes through
+    # the environment, which renames it aside to a grave while a version or a
+    # reader still holds a handle (OpenFileLimit::retire_path,
+    # src/env/open_file_limit/mod.rs), so a pinned reader keeps reading the
+    # bytes. The three RED rows plant: an unlink before the sync, a missing
+    # no-table-points-into-it check, and a direct unlink with no grave.
+    spec=BlobReclaim
+    check MC_BlobReclaim_Green                         GREEN
+    check MC_BlobReclaim_Red_UnlinkBeforeDurable       RED ReplayNamesOnDisk
+    check MC_BlobReclaim_Red_NoPointedCheck            RED VersionNamesPointed
+    check MC_BlobReclaim_Red_UnlinkDirect              RED PinnedVersionReads
     wait
     rm -rf ./*_TTrace_*.tla ./*_TTrace_*.bin
     cat "$results"/*.out

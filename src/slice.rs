@@ -68,6 +68,9 @@ enum SliceOwner {
     /// Bytes the engine already had on the heap: a merge-operator
     /// result, or a TTL value awaiting its header strip.
     Heap(Arc<Vec<u8>>),
+    /// A landed blob record, shared as one `Arc`: the bytes of a
+    /// separated value read through a queue.
+    Bytes(Arc<[u8]>),
     /// A memtable fold's buffer, its value or its internal key. Immutable
     /// once the fold is made, and its budget charge stays until the last
     /// reference, this one included, is dropped.
@@ -156,6 +159,19 @@ impl DbSlice {
         }
     }
 
+    /// View the whole of a heap buffer already turned into an `Arc`.
+    pub(crate) fn from_arc_bytes(bytes: Arc<[u8]>) -> Self {
+        let len = bytes.len();
+        let Some(ptr) = std::ptr::NonNull::new(bytes.as_ptr().cast_mut()) else {
+            return Self::empty();
+        };
+        Self {
+            owner: SliceOwner::Bytes(bytes),
+            ptr,
+            len,
+        }
+    }
+
     /// View a memtable fold's value, or its internal key when `internal`,
     /// sharing the fold's buffer. The bytes live inside the buffer the `Arc`
     /// owns and are never written once the fold is made (D1, D2).
@@ -197,20 +213,28 @@ impl DbSlice {
     }
 
     /// Consume the slice, reusing the owner's buffer when this slice is
-    /// its sole owner and spans all of it. Otherwise this is
+    /// its sole owner and spans at least half of it. Otherwise this is
     /// [`DbSlice::to_vec`].
     pub fn into_vec(self) -> Vec<u8> {
         let (ptr, len) = (self.ptr, self.len);
+        if let SliceOwner::Bytes(arc) = &self.owner {
+            let start = ptr.as_ptr() as usize - arc.as_ptr() as usize;
+            return arc[start..start + len].to_vec();
+        }
         if let SliceOwner::Heap(arc) = self.owner {
-            let spans_whole_buffer = arc.len() == len && std::ptr::eq(arc.as_ptr(), ptr.as_ptr());
-            if spans_whole_buffer {
-                return match Arc::try_unwrap(arc) {
-                    Ok(bytes) => bytes,
-                    Err(shared) => shared.as_slice().to_vec(),
-                };
+            let start = ptr.as_ptr() as usize - arc.as_ptr() as usize;
+            // A small part of a large buffer is copied, so the buffer can go.
+            if len < arc.len().div_ceil(2) {
+                return arc[start..start + len].to_vec();
             }
-            // SAFETY: same as `as_slice`; `arc` is still alive here.
-            return unsafe { std::slice::from_raw_parts(ptr.as_ptr(), len) }.to_vec();
+            return match Arc::try_unwrap(arc) {
+                Ok(mut bytes) => {
+                    bytes.truncate(start + len);
+                    bytes.drain(..start);
+                    bytes
+                }
+                Err(shared) => shared[start..start + len].to_vec(),
+            };
         }
         // SAFETY: same as `as_slice`; `self.owner` was moved out only in
         // the `Heap` arm above, so the owner is still alive.
@@ -487,6 +511,18 @@ mod tests {
         let s = DbSlice::from_vec(original);
         let back = s.into_vec();
         assert_eq!(back, b"reuse me");
+        assert_eq!(back.as_ptr(), addr, "sole owner must not re-copy");
+    }
+
+    #[test]
+    fn into_vec_reuses_the_buffer_of_a_slice_that_spans_most_of_it() {
+        let original = b"head: the value.".to_vec();
+        let addr = original.as_ptr();
+        let s = DbSlice::from_vec(original);
+        let back = s.try_subslice(6..15).expect("in range");
+        drop(s);
+        let back = back.into_vec();
+        assert_eq!(back, b"the value");
         assert_eq!(back.as_ptr(), addr, "sole owner must not re-copy");
     }
 

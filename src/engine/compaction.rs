@@ -19,7 +19,7 @@ use crate::portability::{AtomicBool, Ordering};
 
 use super::block_cache::BlockCache;
 use super::internal_key::{compare_internal_keys, decode_internal_key, user_key_of};
-use super::manifest::{MAX_LEVELS, VersionEdit, overlapping};
+use super::manifest::{MAX_LEVELS, Version, VersionEdit, overlapping};
 use super::range_tombstone::{
     RangeTombstone, RangeTombstoneSet, exclusive_successor, sort_dedup_tombstones,
 };
@@ -1593,6 +1593,7 @@ fn perform_compaction_to(
         &merged_range_tombstones,
         &carried,
         &retirement,
+        &version,
     )?;
     edits.extend(new_file_edits);
 
@@ -1835,6 +1836,7 @@ fn stream_compaction_outputs(
     merged_range_tombstones: &RangeTombstoneSet,
     carried_range_tombstones: &Arc<RangeTombstoneSet>,
     retirement: &Retirement<'_>,
+    version: &Version,
 ) -> std::io::Result<CompactionOutputs> {
     let all_files: Vec<Arc<LiveSst>> = input_files
         .iter()
@@ -1866,10 +1868,15 @@ fn stream_compaction_outputs(
         target_level,
         carried_range_tombstones,
     );
+    // The inputs pin their blob files through this version, the same way the
+    // retirement claims do, so a filter's resolve outlives the pass.
+    // The version the inputs were picked from names the blob files their
+    // pointers land in, and it outlives the pass.
     let stripes = Stripes::new(
         live,
         opts.compaction_filter.as_deref(),
         opts.merge_operator.as_deref(),
+        Some(version),
         target_level,
     );
     let mut last_internal_key: Option<Vec<u8>> = None;
@@ -1895,7 +1902,7 @@ fn stream_compaction_outputs(
             .as_deref()
             .is_some_and(|current| current != user_key)
         {
-            let mut reduced = stripes.reduce_group(std::mem::take(&mut group));
+            let mut reduced = stripes.reduce_group(std::mem::take(&mut group))?;
             retirement.retire_deletion(&mut reduced);
             writer.add_group(&reduced)?;
         }
@@ -1910,7 +1917,7 @@ fn stream_compaction_outputs(
     }
 
     if current_user_key.is_some() {
-        let mut reduced = stripes.reduce_group(group);
+        let mut reduced = stripes.reduce_group(group)?;
         retirement.retire_deletion(&mut reduced);
         writer.add_group(&reduced)?;
     }
@@ -2114,6 +2121,7 @@ impl<'a> StreamingCompactionWriter<'a> {
                 num_entries,
                 global_seq: None,
                 deletions: Some(summary.deletions),
+                blob_files: summary.blob_files,
             },
             reader,
             summary.newest_seq,
@@ -2211,6 +2219,7 @@ impl<'a> StreamingCompactionWriter<'a> {
                 num_entries: summary.num_entries,
                 global_seq: None,
                 deletions: Some(summary.deletions),
+                blob_files: summary.blob_files,
             },
             reader,
             summary.newest_seq,

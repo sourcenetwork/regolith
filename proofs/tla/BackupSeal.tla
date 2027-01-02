@@ -30,6 +30,12 @@
 \*     restore because it holds a MANIFEST;
 \*   - deleting a backup removes a shared table a sealed backup still needs,
 \*     because the engine holds no key and skipped what it could not read;
+\*   - the database stores its large values in blob files of their own, the
+\*     backup lists them beside its tables, and a delete looks only at the
+\*     tables: it removes a blob file another backup still needs;
+\*   - compaction moves every table to key 2 and leaves a blob file under
+\*     key 1, the restore checks only the tables' keys, and the restored
+\*     database holds large values nobody can read;
 \*   - a power cut leaves metadata that lists a table the pool never got,
 \*     or a MANIFEST naming a table the target never got;
 \*   - a restore runs over a target that is already a database;
@@ -47,6 +53,12 @@
 \*     brings the unsynced removal back undone: backup 1 is listed again,
 \*     and its tables are gone.
 \*
+\* BLOB FILES. A backup of a database with value separation holds blob files
+\* too (metadata versions 5 and 6, src/backup/format.rs). To a backup a blob
+\* file is one more pool file: copied, listed, checked, restored and swept by
+\* the same steps as a table. So a slot below holds either, and with two slots
+\* the second one is a blob file (`Blobs`).
+\*
 \* WHAT THE CODE DOES (each line below is one of these, by name).
 \*   create_backup resolves the sealer for the current key first, copies
 \*     every table it lists into the pool (each copy is written to a staging
@@ -63,7 +75,8 @@
 \*     the file is the one this id wrote), and it has its current key and
 \*     every key a table names, with the bytes that sealed the table: it
 \*     authenticates each table's footer under its key
-\*     (sstable::authenticate_footer). Then it copies every listed table
+\*     (sstable::authenticate_footer), and each blob file's header under the
+\*     key that names (blob::file::authenticate_header). Then it copies every listed table
 \*     into the target, and writes the MANIFEST last, sealed under the
 \*     current key.
 \*   list_backups names every metadata file in meta/ by its backup id, with
@@ -133,6 +146,10 @@
 \*   "FooterUnchecked"   a table's key is checked for presence only, not
 \*                       against the table, as restore did before.
 \*                                                          RestoredOpens
+\*   "BlobKeyUnchecked"  a blob file's key is not checked at all.
+\*                                                          RestoredOpens
+\*   "GcSkipsBlobs"      a delete strikes only the tables a listing names.
+\*                                                          ListedRestores
 \*   "GcSkipsSealed"     a delete counts only plain listings.  ListedRestores
 \*   "GcSkipsUnreadable" a delete counts only listings that read.
 \*                                                          ListedRestores
@@ -250,12 +267,15 @@ ASSUME Mutant \in {"none", "PlainMeta", "PlainRestore", "OpenUnderCurrent",
                    "ListingUnbound", "IdUnbound", "ManifestFirst", "OverDatabase",
                    "CheckAfterCopy", "GcSkipsSealed", "GcSkipsUnreadable", "MetaFirst",
                    "ListSkipsUnreadable", "ListNeedsKey", "StreamSkips", "SweepSkips",
-                   "SyncOnlyRemoved", "FooterUnchecked"}
+                   "SyncOnlyRemoved", "FooterUnchecked", "GcSkipsBlobs",
+                   "BlobKeyUnchecked"}
 
 \* The two key ids the database rotates between (KeyId).
 Keys == {1, 2}
 \* The table slots: a table's place in the database (its file id).
 Tables == 1..Slots
+\* The slots that hold a blob file: the second one, when there is one.
+Blobs == Tables \ {1}
 \* The backup ids, the numbers in meta/000001.backup and on: one per backup
 \* the model may take.
 Ids == 1..MaxBackups
@@ -664,7 +684,8 @@ NextBatch ==
 \* too far, so the first entry of every later batch is never handed out. A
 \* listing that does not read stops the sweep (GcSkipsUnreadable passes over
 \* it as if it named nothing); GcSkipsSealed reads a sealed listing as if it
-\* named nothing.
+\* named nothing; GcSkipsBlobs strikes the tables a listing names and not its
+\* blob files.
 WalkNext ==
   \* A walk is running and has entries left.
   /\ gc.phase = "walk"
@@ -690,7 +711,13 @@ WalkNext ==
                                     \* and, under the bug GcSkipsSealed, only when it is not sealed.
                                     /\ Mutant # "GcSkipsSealed" \/ meta[c].key = Plain
                          \* The pool files that listing names, if it counts.
-                         names == IF counted THEN Held(meta[c].listing) ELSE {}
+                         held == IF counted THEN Held(meta[c].listing) ELSE {}
+                         \* Under GcSkipsBlobs, only those that are tables.
+                         names == IF Mutant = "GcSkipsBlobs"
+                                  \* (The files whose slot is not a blob slot.)
+                                  THEN {o \in held : o[1] \notin Blobs}
+                                  \* The engine: every file the listing names.
+                                  ELSE held
                      \* The walk moves on, and those files stop being candidates for removal.
                      IN gc' = [gc EXCEPT !.pos = i, !.cand = @ \ names]
   \* Nothing else moves.
@@ -800,8 +827,9 @@ MetaOpens(m, b, p) ==
 \* Whether p has its current key and every key a table names, the checks
 \* restore makes before its first write. Each table's key is checked
 \* against the table itself, its footer's tag verified under the bytes p
-\* gives (sstable::authenticate_footer); FooterUnchecked checks only that p
-\* has the key, as restore did before.
+\* gives (sstable::authenticate_footer), and each blob file's against its
+\* header's tag (blob::file::authenticate_header); FooterUnchecked checks only
+\* that p has the key, as restore did before.
 KeysProvided(m, p) ==
   \* No provider: nothing is sealed, nothing to provide.
   \/ ~p.given
@@ -812,7 +840,11 @@ KeysProvided(m, p) ==
      /\ IF Mutant = "FooterUnchecked"
         \* The bug: present is enough.
         THEN \A t \in Tables : m.body[t] # NoObj => m.body[t][2] \in p.has
-        \* The design: each table's footer verifies.
+        \* Under BlobKeyUnchecked, only the slots that hold tables are checked.
+        ELSE IF Mutant = "BlobKeyUnchecked"
+        \* The bug: a blob file's key is nobody's question.
+        THEN \A t \in Tables \ Blobs : m.body[t] # NoObj => m.body[t][2] \in p.has \cap p.right
+        \* The design: each table's footer and each blob file's header verify.
         ELSE TablesOpen(m.body, p)
 
 \* A restore of backup b with provider p starts: it reads b's metadata.

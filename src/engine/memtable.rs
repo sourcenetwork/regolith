@@ -196,10 +196,11 @@ impl MemTable {
 
     /// The backing skip list.
     ///
-    /// Only the loom models reach for it: they drive seek shapes the
-    /// memtable's own read path deliberately does not use, to prove the
+    /// Only the loom models and the tests that need an entry of a kind the
+    /// memtable's own writers never produce reach for it: the models drive seek
+    /// shapes the memtable's read path deliberately does not use, to prove the
     /// model explores the interleaving those shapes get wrong.
-    #[cfg(loom)]
+    #[cfg(any(loom, test))]
     pub(crate) fn list(&self) -> &ArenaSkipList {
         &self.list
     }
@@ -594,6 +595,14 @@ impl MemTable {
         let (node, seq, value_type) = self.newest_visible(lk)?;
         let value = (value_type != VALUE_TYPE_DELETION).then(|| self.value_slice(&node));
         Some((seq, value))
+    }
+
+    /// [`MemTable::get`] with the value's type, for a caller that must tell a
+    /// pointer from the bytes it names.
+    pub(crate) fn get_typed(&self, lk: &LookupKey) -> Option<(u64, u8, Option<DbSlice>)> {
+        let (node, seq, value_type) = self.newest_visible(lk)?;
+        let value = (value_type != VALUE_TYPE_DELETION).then(|| self.value_slice(&node));
+        Some((seq, value_type, value))
     }
 
     /// [`MemTable::get`] without the value: the sequence and value type of

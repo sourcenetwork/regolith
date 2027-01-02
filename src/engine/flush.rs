@@ -19,8 +19,12 @@ use std::sync::Arc;
 use std::task::Waker;
 
 use super::background_health::{BackgroundHealth, Job};
+use super::blob::separation::Separation;
+use super::blob::{blob_dir_for, pointer::BlobPointer};
+use super::block_cache::BlockCache;
 use super::callback::{self, InBackground};
 use super::commit::StallSignal;
+use super::internal_key::{VALUE_TYPE_BLOB_INDEX, decode_internal_key, encode_internal_key};
 use super::io::parked::Parked;
 use super::io::scope;
 use super::io::shared::thread_token;
@@ -48,6 +52,10 @@ pub(crate) struct Flusher {
     retired_logs: RetiredLogs,
     options: EngineOptions,
     env: Arc<dyn Env>,
+    /// The cache whose queues a `CacheOnly` read of a separated value is met
+    /// on, given to every blob file a flush seals so the file it published
+    /// serves those reads through it.
+    cache: Arc<BlockCache>,
     health: Arc<BackgroundHealth>,
     /// Refreshed after each flush a worker makes: a flush removes a memtable
     /// and adds an L0 file, both of which the stall thresholds count, and
@@ -125,6 +133,7 @@ impl Flusher {
         options: EngineOptions,
         health: Arc<BackgroundHealth>,
         stall_signal: Arc<StallSignal>,
+        cache: Arc<BlockCache>,
     ) -> Self {
         Self {
             view,
@@ -135,6 +144,7 @@ impl Flusher {
             options,
             health,
             stall_signal,
+            cache,
             flushing: Mutex::new_without_spin(()),
             held_by: AtomicUsize::new(0),
             parked: Parked::new(),
@@ -304,7 +314,10 @@ impl Flusher {
             return Ok(true);
         }
 
-        let file_id = self.versions.take_file_id()?;
+        // The first blob file's number comes with the table's, so the common
+        // flush writes one number record.
+        let separates = self.options.value_separation;
+        let file_id = self.versions.take_file_ids(1 + u64::from(separates))?;
 
         let sst_path = self.sst_dir.join(sst_filename(file_id));
         // Until the edit below is offered to the manifest, nothing else
@@ -334,13 +347,44 @@ impl Flusher {
             )));
         }
 
+        // Off means no blob state is touched at all: no directory is
+        // created, no file is opened and no option is read again.
+        let mut separation = separates.then(|| {
+            Separation::new(
+                Arc::clone(&self.env),
+                blob_dir_for(&self.sst_dir),
+                self.options.value_separation_threshold,
+                self.options.blob_file_size,
+                self.options.keyring.clone(),
+                file_id + 1,
+            )
+        });
+
         // Walk the memtable in internal-key order and copy every version
         // and tombstone into the SSTable unchanged, preserving MVCC.
         // The walk streams straight out of the arena: a flush holds one
         // entry plus the block builder, never a second copy of the
         // whole memtable.
-        let mut walk =
-            || memtable.try_for_each_entry(|internal_key, value| writer.add(internal_key, value));
+        let mut walk = || {
+            memtable.try_for_each_entry(|internal_key, value| match separation.as_mut() {
+                Some(sep) if sep.separates(internal_key.last(), value) => {
+                    let (user_key, seq, _) = decode_internal_key(internal_key);
+                    let pointer = sep.append(user_key, value, &mut pending, &self.versions)?;
+                    debug_assert!(
+                        matches!(
+                            BlobPointer::decode(&pointer),
+                            Ok(pointing) if pointing.len == value.len() as u64
+                        ),
+                        "a separated value's body must be the pointer that names it"
+                    );
+                    // The entry says it is a pointer, so a reader needs no
+                    // other test to resolve it.
+                    let tagged = encode_internal_key(user_key, seq, VALUE_TYPE_BLOB_INDEX);
+                    writer.add(&tagged, &pointer)
+                }
+                _ => writer.add(internal_key, value),
+            })
+        };
         // Only a prefix extractor runs caller code in the walk, so only then
         // is there a panic to catch.
         if self.options.prefix_extractor.is_some() {
@@ -364,14 +408,34 @@ impl Flusher {
             }
         };
 
+        // Sealed and synced before the edit that names them, so a pointer
+        // the version publishes never names bytes that are not durable.
+        let blobs = match separation.as_mut() {
+            Some(sep) => {
+                let blobs = sep.finish()?;
+                // The edit that installs these is applied under the engine's
+                // cache, so a `CacheOnly` read of a value in them queues there.
+                for file in &blobs {
+                    file.attach(Arc::downgrade(&self.cache));
+                }
+                blobs
+            }
+            None => Vec::new(),
+        };
+
         let file_size = self.env.metadata(&sst_path)?.len;
+        let blob_bytes: u64 = blobs.iter().map(|blob| blob.len()).sum();
+        let bytes_written = file_size + blob_bytes;
         let num_entries = summary.num_entries;
 
         // Throttle background I/O so bursts of flush writes don't
         // starve foreground traffic: on a worker only, never on a
         // caller's call. Rate-limiting is opt-in via
         // `Options::rate_limiter`; a `None` limiter is a no-op.
-        crate::rate_limiter::throttle_background(self.options.rate_limiter.as_ref(), file_size)?;
+        crate::rate_limiter::throttle_background(
+            self.options.rate_limiter.as_ref(),
+            bytes_written,
+        )?;
 
         let reader = Arc::new(SsTableReader::open_with(
             &self.env,
@@ -389,6 +453,7 @@ impl Flusher {
                 num_entries,
                 global_seq: None,
                 deletions: Some(summary.deletions),
+                blob_files: summary.blob_files,
             },
             reader,
             summary.newest_seq,
@@ -403,10 +468,18 @@ impl Flusher {
         let seq = memtable
             .sealed_seq()
             .ok_or_else(|| std::io::Error::other("a memtable was flushed before it was sealed"))?;
-        let mut edits = vec![
-            VersionEdit::AddFile { level: 0, file },
-            VersionEdit::SetLastSeq(seq),
-        ];
+        // The blob files come first: the model's ordering has a version name
+        // every file a pointer it publishes can name, and one edit batch is
+        // what makes that true at once.
+        let mut edits: Vec<VersionEdit> = blobs
+            .iter()
+            .map(|blob| VersionEdit::AddBlobFile {
+                file: Arc::clone(blob),
+                size: blob.len(),
+            })
+            .collect();
+        edits.push(VersionEdit::AddFile { level: 0, file });
+        edits.push(VersionEdit::SetLastSeq(seq));
         // In the table's batch, so the log is skipped by recovery exactly
         // when the table is durable (E30).
         edits.extend(log_retirement::min_wal_id_after(&memtable).map(VersionEdit::SetMinWalId));
@@ -431,7 +504,7 @@ impl Flusher {
         // already see the updated tickers.
         if let Some(s) = self.options.statistics.as_deref() {
             s.add(crate::statistics::Ticker::FlushCount, 1);
-            s.add(crate::statistics::Ticker::FlushBytesWritten, file_size);
+            s.add(crate::statistics::Ticker::FlushBytesWritten, bytes_written);
             if s.timed()
                 && let Some(micros) = crate::env::elapsed_micros(&*self.env, flush_start)
             {
@@ -475,6 +548,7 @@ impl Flusher {
                 file_id,
                 file_path: sst_path.clone(),
                 file_size,
+                blob_bytes,
                 num_entries,
                 smallest_key: smallest,
                 largest_key: largest,
@@ -528,3 +602,15 @@ pub(crate) fn after_next_flush_install(hook: impl FnOnce() + 'static) {
 #[cfg(test)]
 #[path = "flush_window_tests.rs"]
 mod window_tests;
+
+#[cfg(test)]
+#[path = "flush_separation_tests.rs"]
+pub(crate) mod separation_tests;
+
+#[cfg(test)]
+#[path = "flush_separation_sync_tests.rs"]
+mod separation_sync_tests;
+
+#[cfg(test)]
+#[path = "flush_separation_fault_tests.rs"]
+mod separation_fault_tests;

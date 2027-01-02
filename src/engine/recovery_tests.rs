@@ -166,6 +166,24 @@ fn recovery_packs_small_records_into_four_host_writes() {
 }
 
 #[test]
+fn a_memtable_holding_a_blob_pointer_is_an_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("recovered.wal");
+    let memtable = MemTable::new(&Default::default()).unwrap();
+    // A flush creates a pointer while it writes a table, so a memtable never
+    // holds one; an entry of that type here came from somewhere else.
+    assert!(memtable.list().insert(
+        b"k",
+        1,
+        crate::engine::internal_key::VALUE_TYPE_BLOB_INDEX,
+        &[0u8; 29]
+    ));
+    let (mut wal, _recording) = recording_wal(&path);
+    let err = rewrite_recovered_memtable_to_wal(&memtable, &mut wal).unwrap_err();
+    assert!(err.to_string().contains("unknown value type 3"), "{err}");
+}
+
+#[test]
 fn empty_recovery_does_not_append_or_sync() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("recovered.wal");
