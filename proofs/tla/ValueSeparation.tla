@@ -928,10 +928,14 @@ CollectFile(f) ==
 RewriteManifest ==
   \* When: no power cut has happened yet,
   /\ ~replayed
-  \* The new records name what the image holds: the open version's files.
-  /\ manifest' = CASE Mutant = "RewriteDropsBlobFiles"  -> {}
-                   [] Mutant = "RewriteFollowsPointers" -> PointedFiles
-                   [] OTHER                             -> live
+  \* The new records name what the image holds, and each mutant builds its own:
+  /\ manifest' =
+       \* the bug that forgets the blob files names none of them,
+       CASE Mutant = "RewriteDropsBlobFiles" -> {}
+         \* the bug that follows the pointers names the files tables point into,
+         [] Mutant = "RewriteFollowsPointers" -> PointedFiles
+         \* and the design names the open version's files.
+         [] OTHER -> live
   \* Nothing else changes: a rewrite changes the records, not which files are
   \* live, so no version, pointer, snapshot or compaction moves.
   /\ UNCHANGED <<onDisk, pointers, inline, live, snapFiles, compacting, replayFiles, swept,
