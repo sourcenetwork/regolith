@@ -1,7 +1,7 @@
 //! A flush writes the values value separation separates into a blob file and
-//! leaves the pointer in the table in their place. Reading a value back is
-//! not wired yet, so these tests read the table's bytes and the manifest's
-//! records rather than a caller's `get`.
+//! leaves the pointer in the table in their place. These tests read the
+//! table's bytes and the manifest's records; reading a value back is tested in
+//! `blob_index_read_tests.rs`.
 
 use std::path::Path;
 use std::sync::Arc;

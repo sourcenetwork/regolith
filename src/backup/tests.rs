@@ -382,6 +382,86 @@ fn delete_backup_gcs_unreferenced_files() {
     assert_has(&reopened, "z", 200);
 }
 
+/// Deleting one backup leaves every blob file another backup lists, so a
+/// restore of the remaining backup still reads its separated values.
+#[test]
+fn deleting_a_backup_keeps_the_blob_files_another_one_lists() {
+    use crate::engine::seal::test_keys::TestKeys;
+
+    /// Write eight separated values under `prefix` and flush them.
+    fn put_round(db: &Db, prefix: &str, mark: u8, expected: &mut Vec<(Vec<u8>, Vec<u8>)>) {
+        for i in 0..8u8 {
+            let key = format!("{prefix}_{i:03}").into_bytes();
+            let value: Vec<u8> = (0..512u32)
+                .map(|b| (b as u8).wrapping_mul(7).wrapping_add(mark).wrapping_add(i))
+                .collect();
+            db.put(&key, &value).unwrap();
+            expected.push((key, value));
+        }
+        db.flush().unwrap();
+    }
+
+    for sealed in [false, true] {
+        let src_dir = TempDir::new().unwrap();
+        let bkp_dir = TempDir::new().unwrap();
+        let only_dir = TempDir::new().unwrap();
+        let tgt_dir = TempDir::new().unwrap();
+        let provider = || TestKeys::new(&[1, 2]) as Arc<dyn crate::KeyProvider>;
+        let base = || {
+            tiny_flush_opts()
+                .value_separation(true)
+                .value_separation_threshold(64)
+                .blob_file_size(1024)
+        };
+        let opts = || {
+            if sealed {
+                base().key_provider(provider())
+            } else {
+                base()
+            }
+        };
+        let db = Db::open(src_dir.path(), opts()).unwrap();
+        let mut expected = Vec::new();
+        put_round(&db, "a", 1, &mut expected);
+        let mut engine = BackupEngine::open(bkp_dir.path()).unwrap();
+        let id1 = engine.create_backup(&db).unwrap();
+
+        // Small values take the `a` keys' place, so a compaction drops the
+        // pointers they held and the blob files only backup 1 names die.
+        for i in 0..8u8 {
+            let key = format!("a_{i:03}").into_bytes();
+            let value = vec![b'a' + i; 16];
+            db.put(&key, &value).unwrap();
+            let at = expected.iter().position(|(k, _)| *k == key).unwrap();
+            expected[at].1 = value;
+        }
+        put_round(&db, "z", 2, &mut expected);
+        db.compact_range(None, None).wait().unwrap();
+        let id2 = engine.create_backup(&db).unwrap();
+
+        // A repository holding backup 2 alone is what the sweep should leave.
+        let mut only = BackupEngine::open(only_dir.path()).unwrap();
+        only.create_backup(&db).unwrap();
+
+        let both = shared_count(bkp_dir.path());
+        engine.delete_backup(id1).unwrap();
+        let left = shared_count(bkp_dir.path());
+        assert!(left < both, "backup 1 had no file of its own");
+        assert_eq!(left, shared_count(only_dir.path()), "sealed: {sealed}");
+        let key: Option<Arc<dyn crate::KeyProvider>> = if sealed { Some(provider()) } else { None };
+        engine.restore(id2, tgt_dir.path(), key).unwrap();
+        drop(db);
+        let restored = Db::open(tgt_dir.path(), opts()).unwrap();
+        for (key, value) in &expected {
+            assert_eq!(
+                restored.get(key).unwrap().as_deref(),
+                Some(&value[..]),
+                "{key:?}"
+            );
+        }
+    }
+}
+
 #[test]
 fn delete_only_backup_removes_all_shared() {
     let src_dir = TempDir::new().unwrap();

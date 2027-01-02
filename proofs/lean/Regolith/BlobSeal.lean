@@ -13,6 +13,15 @@ point read (`BlobSeal::open_header` and `BlobSeal::open_frame`), which reads
 the header, takes the key the header names, and opens the one record its
 pointer gives an offset for.
 
+Tiny example: blob file 7 is sealed under key 1. Its header takes 56 bytes, and
+two records follow: key `a` with the value `cat`, and key `b` with `dog`. Each
+is 20 plain bytes (a 16-byte record header, the key, the value) and 56 sealed
+ones, so `a` starts at 56 and `b` at 112. A pointer saying 112 opens `dog`. Now
+somebody copies the bytes of `a` over those of `b`. The pointer still says 112,
+but the tag was made for offset 56, so the read is refused instead of answering
+`cat`. Copied to offset 56 of blob file 8, whose header holds another salt, they
+are refused too.
+
 What must never happen: a record copied from another offset or another file
 must not open, and a record opened under a key other than the one that
 sealed it must not open. If the offset or the file's salt were not bound

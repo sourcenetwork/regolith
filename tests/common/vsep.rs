@@ -190,6 +190,16 @@ pub struct Cut {
 }
 
 impl Cut {
+    /// Whether bytes that no sync covers exist here: right after a write, or
+    /// right before the sync of a file. A power cut there has to lose some.
+    pub fn leaves_unsynced(&self) -> bool {
+        match self.die {
+            DieKind::Write => !self.before,
+            DieKind::Fsync => self.before && self.needle != "/blobs",
+            _ => false,
+        }
+    }
+
     pub fn trigger(&self) -> Trigger {
         Trigger::Syscall {
             kind: self.die.clone(),
@@ -525,12 +535,25 @@ pub fn run_cut(phase: &str, db_dir: &Path, cut: &Cut) -> ChildOutcome {
     out
 }
 
-pub fn cut_power(out: &ChildOutcome, tear: TearMode, strict_creates: bool) -> PowerLossReport {
+pub fn cut_power(
+    out: &ChildOutcome,
+    cut: &Cut,
+    tear: TearMode,
+    strict_creates: bool,
+) -> PowerLossReport {
     let mut opts = PowerLossOptions::default().tear(tear);
     if strict_creates {
         opts = opts.strict_creates();
     }
-    fault::simulate_power_loss_with(&out.spec.db_path, &out.journal, CutPoint::End, &opts)
+    let report =
+        fault::simulate_power_loss_with(&out.spec.db_path, &out.journal, CutPoint::End, &opts);
+    assert!(
+        report.discarded_anything() || !cut.leaves_unsynced(),
+        "{}, {tear:?}: the power cut lost nothing, so it only modelled a kill\n{}",
+        cut.name,
+        report.summary()
+    );
+    report
 }
 
 // ---- checks: #324 (reads resolve pointers) ---------------------------------------------------

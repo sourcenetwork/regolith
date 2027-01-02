@@ -1688,6 +1688,8 @@ tla:
     check MC_ValueSeparation_Red_ReadShadowedVersion   RED ReverseReturnsNewest
     check MC_ValueSeparation_Red_CacheOnlyReadsDevice  RED CacheOnlyReadsNothing
     check MC_ValueSeparation_Red_ReadHiddenValue       RED HiddenNeverRead
+    check MC_ValueSeparation_Red_RewriteFollowsPointers RED RewriteKeepsFiles
+    check MC_ValueSeparation_Red_CacheOnlyLengthReadsDevice RED CacheOnlyReadsNothing
     # A blob file goes once no table of the new version points into it: the
     # collector's id set is collected from every table of the new version
     # (VersionSet::apply, src/engine/manifest.rs), the RemoveBlobFile record

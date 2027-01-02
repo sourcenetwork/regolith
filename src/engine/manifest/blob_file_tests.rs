@@ -13,9 +13,9 @@ use crate::engine::blob::pointer::BlobPointer;
 use crate::engine::blob::write::BlobWriter;
 use crate::engine::blob::{blob_dir_for, blob_filename};
 
-/// One sealed blob file holding one separated value, as the unwired write
-/// path will leave it: the file's number, its published size, and the
-/// pointer and bytes a reader would resolve.
+/// One sealed blob file holding one separated value, as a flush leaves it:
+/// the file's number, its published size, and the pointer and bytes a reader
+/// would resolve.
 struct Sealed {
     number: u64,
     size: u64,
@@ -25,7 +25,7 @@ struct Sealed {
 }
 
 /// Seal a blob file `number` under `sst_dir`'s sibling `blobs` directory
-/// with one value in it, the way the write path will.
+/// with one value in it, the way a flush does.
 fn seal(sst_dir: &Path, number: u64) -> Sealed {
     let env = crate::env::std_env();
     let dir = blob_dir_for(sst_dir);

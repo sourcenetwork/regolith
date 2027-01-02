@@ -582,11 +582,10 @@ pub(crate) struct EngineOptions {
     pub(crate) read_only: bool,
     pub(crate) max_key_size: usize,
     pub(crate) max_value_size: usize,
-    // The four value-separation knobs below are carried here so the commit,
-    // read and compaction paths have them in hand the moment they are wired
-    // to `blob`. The flush path reads the first three; the sweeper that reads
-    // the last one is not wired yet, which is why it carries the allow that
-    // says so; delete an allow with the commit that first reads it.
+    // The four value-separation knobs below. A flush reads the first three;
+    // the sweeper that reads the last one is not written yet, which is why it
+    // carries the allow that says so; delete an allow with the commit that
+    // first reads it.
     /// Whether a large value is written to a blob file and replaced by a
     /// [`blob::pointer::BlobPointer`] in the tree. Off in every profile
     /// until a workload measures it on; see [`crate::Options`].

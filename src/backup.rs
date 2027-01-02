@@ -322,7 +322,12 @@ impl BackupEngine {
     ///   key, or a changed or moved byte) refuses with
     ///   [`Error::Corruption`], and so does a table whose footer does not
     ///   verify under the key it names: the provider has that key, but not
-    ///   the bytes that sealed the table.
+    ///   the bytes that sealed the table;
+    /// - a blob file keeps the key it was written under when a compaction
+    ///   moves its tables to a newer one, so a blob file whose header names
+    ///   a key the provider does not provide refuses with
+    ///   [`Error::UnknownKey`], and one whose header does not verify under
+    ///   the key it names refuses with [`Error::Corruption`].
     ///
     /// Each of these refusals comes before anything is written: the target
     /// is left as it was. With a provider the MANIFEST the restore writes is

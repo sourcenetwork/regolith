@@ -2,8 +2,10 @@
 //! resolution must never get wrong: an inline 29-byte value stays itself, and
 //! damaged bytes are corruption rather than data.
 
+use std::io;
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::{Body, Want};
 use crate::column_family::{DEFAULT_CF_ID, prefix_key};
@@ -14,7 +16,10 @@ use crate::engine::blob::record::RECORD_HEADER_LEN;
 use crate::engine::blob::{self, BLOB_POINTER_LEN, blob_filename};
 use crate::engine::internal_key::{VALUE_TYPE_BLOB_INDEX, VALUE_TYPE_MERGE, VALUE_TYPE_VALUE};
 use crate::engine::manifest::Version;
-use crate::env::{Env, MemEnv, WriteMode};
+use crate::env::{
+    Capabilities, DiskSpace, Env, FileLock, FileMeta, JoinHandle, LogFile, MemEnv, ReadDir,
+    ReadFile, WriteFile, WriteMode,
+};
 use crate::{Db, Error, MergeOperator, Options};
 
 /// Joins an operand onto the base, so every operand shows in the result.
@@ -1155,6 +1160,186 @@ fn a_cache_only_read_of_a_separated_value_completes_after_one_would_block() {
         snapshot.get(b"a-large").unwrap().as_deref(),
         Some(large.as_slice())
     );
+}
+
+/// An environment that counts every read of a `.blob` file that reaches the
+/// device, so a test can tell what a call read from what a poll read for it.
+#[derive(Debug)]
+struct BlobReads {
+    inner: Arc<dyn Env>,
+    reads: Arc<AtomicU64>,
+}
+
+impl BlobReads {
+    /// Over the standard environment, counting nothing yet.
+    fn new() -> Self {
+        Self {
+            inner: crate::env::std_env(),
+            reads: Arc::new(AtomicU64::new(0)),
+        }
+    }
+
+    /// Blob reads counted since the last reset.
+    fn reads(&self) -> u64 {
+        self.reads.load(Ordering::Relaxed)
+    }
+
+    fn reset(&self) {
+        self.reads.store(0, Ordering::Relaxed);
+    }
+}
+
+/// A blob file whose device reads are counted before they run.
+struct CountedRead {
+    file: Box<dyn ReadFile>,
+    reads: Arc<AtomicU64>,
+}
+
+impl ReadFile for CountedRead {
+    fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
+        self.reads.fetch_add(1, Ordering::Relaxed);
+        self.file.read_exact_at(offset, buf)
+    }
+
+    fn len(&self) -> io::Result<u64> {
+        self.file.len()
+    }
+}
+
+impl Env for BlobReads {
+    fn create_dir_all(&self, path: &Path) -> io::Result<()> {
+        self.inner.create_dir_all(path)
+    }
+    fn read_dir(&self, path: &Path) -> io::Result<ReadDir<'_>> {
+        self.inner.read_dir(path)
+    }
+    fn open_read(&self, path: &Path) -> io::Result<Box<dyn ReadFile>> {
+        let file = self.inner.open_read(path)?;
+        if path.extension().is_none_or(|ext| ext != "blob") {
+            return Ok(file);
+        }
+        Ok(Box::new(CountedRead {
+            file,
+            reads: Arc::clone(&self.reads),
+        }))
+    }
+    fn open_write(&self, path: &Path, mode: WriteMode) -> io::Result<Box<dyn WriteFile>> {
+        self.inner.open_write(path, mode)
+    }
+    fn open_log(&self, path: &Path, mode: WriteMode) -> io::Result<Box<dyn LogFile>> {
+        self.inner.open_log(path, mode)
+    }
+    fn metadata(&self, path: &Path) -> io::Result<FileMeta> {
+        self.inner.metadata(path)
+    }
+    fn remove_file(&self, path: &Path) -> io::Result<()> {
+        self.inner.remove_file(path)
+    }
+    fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
+        self.inner.rename(from, to)
+    }
+    fn hard_link(&self, src: &Path, dst: &Path) -> io::Result<()> {
+        self.inner.hard_link(src, dst)
+    }
+    fn sync_dir(&self, path: &Path) -> io::Result<()> {
+        self.inner.sync_dir(path)
+    }
+    fn lock_file(&self, path: &Path, exclusive: bool) -> io::Result<Box<dyn FileLock>> {
+        self.inner.lock_file(path, exclusive)
+    }
+    fn capabilities(&self) -> Capabilities {
+        self.inner.capabilities()
+    }
+    fn now_micros(&self) -> Option<u64> {
+        self.inner.now_micros()
+    }
+    fn unix_secs(&self) -> Option<u64> {
+        self.inner.unix_secs()
+    }
+    fn spawn(
+        &self,
+        name: &str,
+        body: Box<dyn FnOnce() + Send + 'static>,
+    ) -> io::Result<Box<dyn JoinHandle>> {
+        self.inner.spawn(name, body)
+    }
+    fn disk_space(&self, path: &Path) -> io::Result<Option<DiskSpace>> {
+        self.inner.disk_space(path)
+    }
+    fn drop_page_cache(&self, path: &Path) {
+        self.inner.drop_page_cache(path);
+    }
+}
+
+#[test]
+fn a_cache_only_length_read_of_a_sealed_value_waits_and_reads_no_device() {
+    use crate::engine::seal::test_keys::TestKeys;
+
+    let dir = tempfile::tempdir().unwrap();
+    let value = vec![b'L'; 4096];
+    let counts = Arc::new(BlobReads::new());
+    let opts = || {
+        separating()
+            .key_provider(TestKeys::new(&[1, 2]))
+            .blob_file_size(1024)
+            .env(Arc::clone(&counts) as Arc<dyn Env>)
+    };
+    {
+        let db = Db::open(dir.path(), opts()).unwrap();
+        db.put(b"a-large", &value).unwrap();
+        db.flush().unwrap();
+        db.close().unwrap();
+    }
+
+    // `get_size`, on a database opened afresh: the table's block, the frame
+    // prefix and the frame each wait, and none of their reads runs in the call.
+    {
+        let db = Db::open(dir.path(), opts()).unwrap();
+        let mut queue = db.io_queue();
+        let snapshot = db
+            .snapshot()
+            .with_read_mode(crate::ReadMode::CacheOnly(queue.id()));
+        counts.reset();
+        let size = wait_for(&counts, &mut queue, || snapshot.get_size(b"a-large"));
+        assert_eq!(size, Some(value.len()));
+        assert!(counts.reads() > 0, "get_size never waited on a blob read");
+    }
+
+    // `has`, the same way, on a database of its own.
+    {
+        let db = Db::open(dir.path(), opts()).unwrap();
+        let mut queue = db.io_queue();
+        let snapshot = db
+            .snapshot()
+            .with_read_mode(crate::ReadMode::CacheOnly(queue.id()));
+        counts.reset();
+        let has = wait_for(&counts, &mut queue, || snapshot.has(b"a-large"));
+        assert!(has);
+        assert!(counts.reads() > 0, "has never waited on a blob read");
+    }
+}
+
+/// Run `read` until it answers, polling `queue` on each wait. The calls may
+/// queue but must not read the device themselves: those reads run in the poll,
+/// so the count stays put across each call and rises after a wait.
+fn wait_for<T, F>(counts: &BlobReads, queue: &mut crate::IoQueue, read: F) -> T
+where
+    F: Fn() -> crate::Result<T>,
+{
+    let mut waits = 0;
+    loop {
+        let before = counts.reads();
+        let got = read();
+        assert_eq!(counts.reads(), before, "a call read the device itself");
+        match got {
+            Err(Error::WouldBlock(crate::WouldBlock::Io(_))) => {
+                waits += 1;
+                assert!(waits <= 100, "waited {waits} times");
+                queue.poll(crate::IoBudget::ALL);
+            }
+            other => return other.unwrap(),
+        }
+    }
 }
 
 type Rows = Vec<(Vec<u8>, Vec<u8>)>;

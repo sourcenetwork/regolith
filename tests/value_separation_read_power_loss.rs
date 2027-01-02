@@ -35,7 +35,7 @@ fn a_power_cut_in_a_flush_reads_back_every_value_with_separation_off_and_on() {
                 let tmp = TempDir::new().unwrap();
                 let db_dir = tmp.path().join("db");
                 let out = vsep::run_cut(vsep::WORKLOAD, &db_dir, &cut);
-                vsep::cut_power(&out, tear, false);
+                vsep::cut_power(&out, &cut, tear, false);
                 vsep::reopen_both_ways(&db_dir, &vsep::history(), &out.acked());
             }
         }
@@ -51,7 +51,7 @@ fn a_power_cut_in_a_compaction_copying_pointer_tables_keeps_every_value_readable
             let db_dir = tmp.path().join("db");
             vsep::prepare_for_compaction(&db_dir);
             let out = vsep::run_cut(vsep::COMPACT, &db_dir, &cut);
-            vsep::cut_power(&out, tear, false);
+            vsep::cut_power(&out, &cut, tear, false);
             vsep::reopen_both_ways(&db_dir, &vsep::history(), &all_acked());
             let db = Db::open(&db_dir, vsep::reopen_options()).unwrap();
             db.compact_range(None, None).wait().unwrap();
@@ -70,7 +70,7 @@ fn a_29_byte_inline_value_still_reads_as_itself_after_a_power_cut_mid_flush_with
             let db_dir = tmp.path().join("db");
             vsep::prepare_inline(&db_dir);
             let out = vsep::run_cut(vsep::TAIL, &db_dir, &cut);
-            vsep::cut_power(&out, tear, false);
+            vsep::cut_power(&out, &cut, tear, false);
             let mut acked: Vec<usize> = (0..vsep::TAIL_START).collect();
             acked.extend(out.acked());
             vsep::reopen_both_ways(&db_dir, &vsep::history(), &acked);

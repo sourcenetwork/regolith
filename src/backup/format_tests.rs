@@ -114,6 +114,10 @@ fn a_plaintext_backup_needs_no_key() {
         listing.objects,
         vec![(m.files[0].hash, 109), (m.files[1].hash, 112)]
     );
+    assert_eq!(
+        listing.blob_objects,
+        vec![(m.blob_files[0].hash, m.blob_files[0].file_size)]
+    );
 }
 
 #[test]
@@ -134,6 +138,8 @@ fn a_sealed_backup_round_trips_and_holds_no_key_range_in_plaintext() {
     assert_eq!(listing.created_at_unix, m.created_at_unix);
     let expected: Vec<_> = m.files.iter().map(|f| (f.hash, f.file_size)).collect();
     assert_eq!(listing.objects, expected);
+    let expected: Vec<_> = m.blob_files.iter().map(|b| (b.hash, b.file_size)).collect();
+    assert_eq!(listing.blob_objects, expected);
 }
 
 #[test]

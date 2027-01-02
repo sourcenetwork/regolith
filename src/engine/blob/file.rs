@@ -390,8 +390,16 @@ impl BlobReader {
     /// The plaintext record at `offset` in a sealed file, opened and returned.
     fn open_sealed_at(&self, seal: &BlobSeal, offset: u64) -> io::Result<Vec<u8>> {
         let ext = self.sealed_extent_at(offset)?;
-        let mut frame = vec![0u8; ext.total];
-        self.file.read_exact_at(offset, &mut frame)?;
+        let mut frame = if scope::current().is_none() {
+            let mut frame = vec![0u8; ext.total];
+            self.file.read_exact_at(offset, &mut frame)?;
+            frame
+        } else {
+            // Landed bytes are shared, so the frame opens in a copy of its
+            // own. The length is the whole record's, so a read `get` of the
+            // same record finds what this one landed.
+            self.bytes_at(offset, ext.total)?.to_vec()
+        };
         let plain = open_sealed(seal, &mut frame, offset, ext, self.file_number)?;
         Ok(frame[plain].to_vec())
     }

@@ -23,7 +23,7 @@ fn power_cut(cut: &vsep::Cut, tear: fault::TearMode, strict_creates: bool) {
     let tmp = TempDir::new().unwrap();
     let db_dir = tmp.path().join("db");
     let out = vsep::run_cut(vsep::WORKLOAD, &db_dir, cut);
-    let report = vsep::cut_power(&out, tear, strict_creates);
+    let report = vsep::cut_power(&out, cut, tear, strict_creates);
     let db = Db::open(&db_dir, vsep::reopen_options()).unwrap_or_else(|e| {
         panic!(
             "{}, {tear:?}: refuses to open after a power cut: {e}\n{}",
